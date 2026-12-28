@@ -1,33 +1,55 @@
-// Rescue only an existing timer on a smoothly moving, locally planar surface.
-// Comparing two NDC frames directly can mistake forward motion over the road for a new closer object.
-// Never seeds or renews a window, and never reads previous edits/changes NGX history.
-bool ContinueGhostSurface(float4 current, float4 old, float2 chosen, float tolerance, float precision, float gate)
+// Whether a pixel (`chosen`, with `current`) and a second place of the current frame lie on one smooth surface: near
+// depth is affine on a plane, so the midpoint's depth is the mean of both ends, and the motion field bends little.
+// Also returns what it read at both places. False too when either place cannot be read; `unread` says that was why.
+bool GhostSpanIsSmooth(float4 current, float2 chosen, float2 endPosition, float tolerance, float precision, float gate,
+                       out int2 endPixel, out float endZ, out float2 endMv, out int2 midPixel, out float midZ,
+                       out float2 midMv, out bool unread)
 {
-    float2 endPosition = chosen + current.zw;
-    float2 midPosition = chosen + current.zw * .5;
-    int2 endPixel = int2(round(endPosition)), midPixel = int2(round(midPosition));
+    unread = true;
+    endPixel = int2(round(endPosition));
+    midPixel = int2(round((chosen + endPosition) * .5));
+    endZ = midZ = 0;
+    endMv = midMv = 0;
     if (any(endPixel < 0) || any(midPixel < 0) || endPixel.x >= int(fullWidth) || endPixel.y >= int(fullHeight) ||
         midPixel.x >= int(fullWidth) || midPixel.y >= int(fullHeight))
         return false;
-    float endZ = Depth.Load(int3(endPixel, 0)), midZ = Depth.Load(int3(midPixel, 0));
+    endZ = Depth.Load(int3(endPixel, 0));
+    midZ = Depth.Load(int3(midPixel, 0));
     if (!isfinite(endZ) || !isfinite(midZ) || endZ < 0 || endZ > 1 || midZ < 0 || midZ > 1)
         return false;
     endZ = GhostNearDepth(endZ, inverted);
     midZ = GhostNearDepth(midZ, inverted);
     if (endZ <= 0 || midZ <= 0)
         return false;
+    // An intervening silhouette/depth step is not a continuous road. Near depth is affine on a plane.
+    if (abs(midZ - (current.x + endZ) * .5) > max(current.x, endZ) * min(tolerance * .25, .0125) + precision)
+    {
+        unread = false;
+        return false;
+    }
+    endMv = Motion.Load(int3(endPixel, 0));
+    midMv = Motion.Load(int3(midPixel, 0));
+    if (!all(isfinite(endMv)) || !all(isfinite(midMv)) || any(abs(endMv) >= 65504) || any(abs(midMv) >= 65504))
+        return false;
+    unread = false;
+    float2 curvature = midMv - (current.zw + endMv) * .5;
+    return dot(curvature, curvature) <= gate * gate * 4;
+}
+// Rescue only an existing timer on a smoothly moving, locally planar surface.
+// Comparing two NDC frames directly can mistake forward motion over the road for a new closer object.
+// Never seeds or renews a window, and never reads previous edits/changes NGX history.
+bool ContinueGhostSurface(float4 current, float4 old, float2 chosen, float tolerance, float precision, float gate)
+{
+    int2 endPixel, midPixel;
+    float endZ, midZ;
+    float2 endMv, midMv;
+    bool unread;
+    if (!GhostSpanIsSmooth(current, chosen, chosen + current.zw, tolerance, precision, gate, endPixel, endZ, endMv,
+                           midPixel, midZ, midMv, unread))
+        return false;
     // The old same-screen-depth shortcut is valid for a constant camera orientation.
     // Defer its failure: camera pitch changes the NDC depth plane even for the SAME road.
     bool oldDepthMismatch = abs(endZ - old.x) > max(endZ, old.x) * tolerance + precision;
-    // An intervening silhouette/depth step is not a continuous road. Near depth is affine on a plane.
-    if (abs(midZ - (current.x + endZ) * .5) > max(current.x, endZ) * min(tolerance * .25, .0125) + precision)
-        return false;
-    float2 endMv = Motion.Load(int3(endPixel, 0)), midMv = Motion.Load(int3(midPixel, 0));
-    if (!all(isfinite(endMv)) || !all(isfinite(midMv)) || any(abs(endMv) >= 65504) || any(abs(midMv) >= 65504))
-        return false;
-    float2 curvature = midMv - (current.zw + endMv) * .5;
-    if (dot(curvature, curvature) > gate * gate * 4)
-        return false;
     [branch] if (oldDepthMismatch)
     {
         // This is a small camera-orientation correction, not permission to inherit across a new depth layer.
