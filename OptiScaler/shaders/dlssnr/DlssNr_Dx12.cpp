@@ -7882,7 +7882,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
             if (g_nr.superiorResolve == Resolve::NoDepth)
                 SuperiorRun::Say(kNoDepth);
             else if (SuperiorRun::GetState().status == kNoDepth)
-                SuperiorRun::Say("");
+                SuperiorRun::Say(DlssNr::SuperiorScaling::StandingNote(g.PrivateReady(), g.preset, g.actualPreset));
         }
         else
         {

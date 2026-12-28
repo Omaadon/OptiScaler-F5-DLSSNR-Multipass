@@ -99,6 +99,8 @@ nr_spatial_dx12_gpu
 nr_spatial_mapping_smoke
 nr_status_steady_value_smoke
 nr_superior_at_native_smoke
+nr_superior_preset_smoke
+nr_superior_preset_sites_smoke
 nr_superior_transfer_log_smoke
 nr_superior_vk_rule_smoke
 nr_surface_formats_smoke

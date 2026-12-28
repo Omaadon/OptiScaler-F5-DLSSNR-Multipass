@@ -12,6 +12,9 @@
 #include <misc/CustomProviders.h>
 
 #include "detours/detours.h"
+#include "dlssnr/DlssNr_SuperiorScaling.h"
+
+#include <Psapi.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -595,6 +598,50 @@ struct CustomNgxModule
 
 class NVNGXProxy
 {
+  public:
+    // The DLSS SR NGX has loaded, as NVSDK_NGX_GetSnippetVersion packs it: the highest of every DLSS SR module in the
+    // process, wherever it came from (the game's, the ini's override, the driver's download or its override folder), as
+    // DLSSFeature::ReadVersion takes the highest. 0 = none loaded or not readable. Loads nothing.
+    static uint32_t LoadedDlssSnippetVersion()
+    {
+        std::vector<HMODULE> modules(1024);
+        DWORD needed = 0;
+        const auto size = [&] { return static_cast<DWORD>(modules.size() * sizeof(HMODULE)); };
+
+        if (!EnumProcessModules(GetCurrentProcess(), modules.data(), size(), &needed))
+            return 0;
+
+        if (needed > size())
+        {
+            modules.resize(needed / sizeof(HMODULE));
+            if (!EnumProcessModules(GetCurrentProcess(), modules.data(), size(), &needed))
+                return 0;
+        }
+
+        modules.resize(std::min<size_t>(modules.size(), needed / sizeof(HMODULE)));
+
+        // [Libraries] NvngxDlssPath may name a file of any name
+        std::wstring configured;
+        if (const auto& library = Config::Instance()->NVNGX_DLSS_Library; library.has_value())
+            configured = std::filesystem::path(library.value()).filename().wstring();
+
+        uint32_t highest = 0;
+        for (const auto module : modules)
+        {
+            wchar_t path[1024] {};
+            if (GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) == 0 ||
+                !DlssNr::SuperiorScaling::IsDlssSrModulePath(path, configured))
+                continue;
+
+            const auto version = (PFN_NVSDK_NGX_GetSnippetVersion) KernelBaseProxy::GetProcAddress_()(
+                module, "NVSDK_NGX_GetSnippetVersion");
+            if (version != nullptr)
+                highest = std::max(highest, version());
+        }
+
+        return highest;
+    }
+
   private:
     inline static NvngxModule _module;
 

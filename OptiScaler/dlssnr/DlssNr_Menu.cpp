@@ -6021,9 +6021,10 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                     if (Ui::Checkbox("Cheaper variant", &cheaper))
                         config->DlssNrSuperiorDirectSrPerf = cheaper;
                     HelpMarker(
-                        "Direct DLSS SR only. Uses the fastest DLSS model and a lighter finish, and leaves out the "
-                        "check that keeps untouched areas such as the HUD from changing. Faster, slightly less "
-                        "clean.");
+                        "Direct DLSS SR only. Asks for the fastest DLSS model, uses a lighter finish and leaves out "
+                        "the check that keeps untouched areas such as the HUD from changing. Faster, slightly less "
+                        "clean. Where this DLSS version does not have that model another one runs, and the status "
+                        "line names it.");
                     float sharpness = DlssNr::SuperiorScaling::DirectSrSharpness(
                         config->DlssNrSuperiorDirectSrSharpness.value_or_default());
                     if (Ui::SliderFloat("Direct DLSS SR sharpness", &sharpness, 0.0f, 1.0f, "%.2f"))
@@ -6039,7 +6040,13 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                         "Direct DLSS SR only. Adds a little local contrast taken from the game's own picture at screen "
                         "size, kept away from edges. 0 (default) adds nothing.");
                     const auto direct = DlssNr::SuperiorScaling::DirectSr();
-                    if (direct.running)
+                    // Preset 0: the DLSS refused the model asked for and runs its own
+                    if (direct.running && direct.preset == 0)
+                        ImGui::TextWrapped(
+                            "Direct DLSS SR is running: %ux%u to %ux%u, DLSS's own default model. Picture shift: %s.",
+                            direct.workW, direct.workH, direct.outW, direct.outH,
+                            Tr(DlssNr::SuperiorScaling::JitterWhyText(direct.jitter)));
+                    else if (direct.running)
                         ImGui::TextWrapped(
                             "Direct DLSS SR is running: %ux%u to %ux%u, DLSS model %u. Picture shift: %s.",
                             direct.workW, direct.workH, direct.outW, direct.outH, direct.preset,

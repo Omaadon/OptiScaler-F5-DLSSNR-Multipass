@@ -69,6 +69,7 @@ NVSDK_NGX_Handle* feature = nullptr;
 VkEvent created = VK_NULL_HANDLE;
 unsigned waited = 0, failures = 0;
 unsigned wantedPreset = 0, actualPreset = 0;
+uint32_t builtDlss = 0; // the DLSS version read at creation
 uint32_t builtW = 0, builtH = 0;
 bool builtInverted = false;
 std::atomic<bool> srUnavailable { false }; // no usable NGX DLSS SR here: not tried again until Superior is selected again
@@ -470,14 +471,34 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
         return false;
     }
 
+    // NGX's start has loaded the DLSS by now. `preset` stays the choice (wantedPreset, what a settings change is
+    // compared with); what is asked for and what runs follow from this DLSS's version (the D3D12 CreateTemporal rule).
+    const uint32_t dlss = NVNGXProxy::LoadedDlssSnippetVersion();
+    builtDlss = dlss;
+    const unsigned asked = Sup::RunnablePreset(dlss, preset, choice.cnn);
+    const unsigned running = Sup::RunningPreset(dlss, asked);
+    LOG_INFO("DLSS-NR Vulkan Superior Scaling: DLSS {}: preset {} wanted, {} asked for, {} expected to run (0 = its "
+             "default)",
+             Sup::DlssVersionText(dlss), preset, asked, running);
+    if (dlss == 0)
+    {
+        static std::once_flag unknown;
+        std::call_once(unknown,
+                       []
+                       {
+                           LOG_WARN("DLSS-NR Vulkan Superior Scaling: the DLSS version cannot be read; the model check "
+                                    "is off");
+                       });
+    }
+
     // Every pass it dispatches is built now: one that will not build is a private DLSS that cannot be made, said here.
     {
         std::vector<Blob> blobs { Blob::Generic,    Blob::CarrierDecode, Blob::LowSigned,
                                   Blob::ResolveHdr, Blob::ResolveSdr,    Blob::PrivateEncode };
-        if (!Sup::NeedsGhostField(preset))
+        if (!Sup::NeedsGhostField(running))
             for (const Blob b : { Blob::PrivateFade, Blob::CnnMotion })
                 blobs.push_back(b);
-        if (Sup::NeedsGhostField(preset))
+        if (Sup::NeedsGhostField(running))
             for (const Blob b : { Blob::GhostClear, Blob::GhostCoarse1, Blob::GhostCoarse2, Blob::GhostReference,
                                   Blob::GhostDilate, Blob::GhostBias, Blob::GhostDecodeSeed, Blob::GhostRingsInPlace })
                 blobs.push_back(b);
@@ -539,8 +560,8 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
     }
 
     SetCreationParameters(params, w, h, in.depthInverted);
-    result = CreateFeature(cmd, preset);
-    actualPreset = preset;
+    result = CreateFeature(cmd, asked);
+    actualPreset = running;
 
     if (result != NVSDK_NGX_Result_Success || feature == nullptr)
     {
@@ -548,9 +569,9 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
         if (feature != nullptr)
             parkedFeatures.push_back(feature);
         feature = nullptr;
-        // A runtime without the requested preset (newer 310.x DLLs dropped the CNN presets A-E): its default.
+        // The DLSS refused the creation with that hint: once more with its default.
         LOG_WARN("DLSS-NR Vulkan Superior Scaling: private DLSS preset {} unavailable ({:X}); using the runtime's default "
-                 "preset", preset, (unsigned) result);
+                 "preset", asked, (unsigned) result);
         actualPreset = 0;
         result = CreateFeature(cmd, NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
     }
@@ -761,6 +782,8 @@ void UpdateResident(VkCommandBuffer cmd, const Frame& in)
     if (!resident.attempted)
     {
         resident.attempted = true;
+        if (!Sup::WantsResidentCnnE(builtDlss, actualPreset))
+            return;
         if (NVNGXProxy::VULKAN_AllocateParameters()(&resident.params) != NVSDK_NGX_Result_Success ||
             resident.params == nullptr)
         {
@@ -1041,9 +1064,7 @@ OwnedImage* Step(VkCommandBuffer cmd, const Config& cfg, const Frame& in, OwnedI
         phase = Phase::Ready;
         resetNext = true;
         LOG_INFO("DLSS-NR Vulkan Superior Scaling: private DLSS preset {} ready", actualPreset);
-        Say(actualPreset == wantedPreset ? ""
-                                         : "This DLSS version does not have the selected model; it runs its own default "
-                                           "model instead.");
+        Say(Sup::StandingNote(true, wantedPreset, actualPreset));
     }
 
     // ---- Ready: encode, (field), evaluate, decode ----
@@ -1177,6 +1198,9 @@ OwnedImage* Step(VkCommandBuffer cmd, const Config& cfg, const Frame& in, OwnedI
         return nullptr;
     }
 
+    // A failed frame's line is over: back to what stands
+    if (failures != 0)
+        Say(Sup::StandingNote(phase == Phase::Ready, wantedPreset, actualPreset));
     failures = 0;
     resetNext = false;
     Transition(cmd, carrier, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
