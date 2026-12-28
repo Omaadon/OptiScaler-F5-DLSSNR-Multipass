@@ -1,13 +1,19 @@
 // WARP test (no GPU, safe while a game runs) for Superior Scaling's disocclusion field: the production compute blobs
 // (superior/precompile/private_ghost_*) with the constants from Fields.h, dispatched in the order of
-// superior/PrivateEffects.inl UpdateGhostHistory, on small scenes built here. 640x360, four depth texels per field texel.
+// superior/PrivateEffects.inl UpdateGhostHistory, on small scenes built here. Four depth texels per field texel.
+// The motion gate is 2.5 pixels at 1080p and scales with the height; a mark for ground that is not behind its occluder
+// opens above twice the gate.
 //   a) a camera follows a box: the box stands still on screen and the ground flows towards the camera past it. The
 //      ground coming out from under the box is as near as the box or nearer, so depth order alone does not show it was
-//      uncovered. At least 0.9 of those texels must be marked, and no new mark may start on open ground away from the
-//      box. Run with inverted and with normal depth.
+//      uncovered. Nearly all of it must be marked, and no new mark may start on open ground away from the box. Run
+//      with inverted and with normal depth at a fast step, and at 1920x1080 with the ground moving between two and four
+//      gates at the box's contact line.
 //   b) a box crossing a still wall, 5 and 20 pixels a frame: every uncovered wall texel is marked, and neither the
 //      box's leading edge nor wall that was never covered starts a mark.
 //   c) a still frame: nothing is marked.
+//   d) one scene per safeguard of the "uncovered beside a followed object" rule, in which only that safeguard keeps a
+//      mark from starting.
+//   e) a box starting from rest, a known side effect of the rule, pinned to its count.
 // "Starts a mark" is read from the state texture: the age field holds the full count only on the frame it was seeded.
 //
 //   vcvars64, then from the repo root:
@@ -66,7 +72,16 @@ static int g_fail = 0;
 
 namespace
 {
-constexpr int W = 640, H = 360, QW = W / 4, QH = H / 4;
+int W = 640, H = 360, QW = 160, QH = 90; // set per scene by Size()
+void Size(int w, int h)
+{
+    W = w;
+    H = h;
+    QW = w / 4;
+    QH = h / 4;
+}
+// Longer than the host test runner's per-test limit, so that limit is the only one a loaded machine can hit.
+constexpr DWORD kWaitMs = 600000;
 constexpr unsigned kFullAge = 18; // Fields::SetPrivateGhost's frame count
 constexpr UINT kSrv = 7, kUav = 2, kTable = kSrv + kUav + 1, kSlots = 8;
 constexpr auto Uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -199,7 +214,11 @@ struct Gpu
         queue->ExecuteCommandLists(1, lists);
         OK(queue->Signal(fence.Get(), ++serial));
         OK(fence->SetEventOnCompletion(serial, event));
-        CHECK(WaitForSingleObject(event, 60000) == WAIT_OBJECT_0);
+        if (WaitForSingleObject(event, kWaitMs) != WAIT_OBJECT_0)
+        {
+            std::printf("WARP timeout: the GPU fence did not signal within %lu s\n", kWaitMs / 1000);
+            std::exit(2);
+        }
         OK(allocator->Reset());
         OK(cmd->Reset(allocator.Get(), nullptr));
         slot = 0;
@@ -431,79 +450,90 @@ bool All(int qx, int qy, const std::function<bool(int, int)>& pred)
     return true;
 }
 
-// a) Camera 1.5 m high, 0.55 m of road per frame, a box 5 m ahead that keeps pace with the camera. Its body ends above
-// the road and two wheels reach down to it, so road also shows underneath.
-namespace follow
+// a) Camera 1.5 m high, a box 5 m ahead that keeps pace with the camera, `step` metres of road per frame. The box's body
+// ends above the road and two wheels reach down to it, so road also shows underneath. Sizes are for 640x360 times the
+// scale.
+struct Follow
 {
-constexpr float kFocal = 512, kCamera = 1.5f, kStep = .55f, kBox = 5, kNear = .1f;
-constexpr int kHorizon = 120;
-const int kBottom = kHorizon + int(kFocal * kCamera / kBox);
-constexpr int kLeft = 240, kRight = 400;
+    static constexpr float kCamera = 1.5f, kBox = 5, kNear = .1f;
+    float focal, step;
+    int horizon, bottom, left, right, height, clearance, wheel;
 
-bool InBox(int x, int y)
-{
-    const bool body = x >= kLeft && x < kRight && y >= kBottom - 110 && y < kBottom - 24;
-    const bool wheel = y >= kBottom - 24 && y < kBottom && ((x >= kLeft && x < kLeft + 40) || (x >= kRight - 40 && x < kRight));
-    return body || wheel;
-}
-
-Pixel At(int, int x, int y)
-{
-    Pixel p;
-    if (InBox(x, y))
+    Follow(int scale, float roadStep)
+        : focal(512.f * scale), step(roadStep), horizon(120 * scale),
+          bottom(horizon + int(focal * kCamera / kBox)), left(240 * scale), right(400 * scale), height(110 * scale),
+          clearance(24 * scale), wheel(40 * scale)
     {
-        p.inverseDepth = kNear / kBox;
-        p.box = true;
+    }
+
+    bool InBox(int x, int y) const
+    {
+        const bool body = x >= left && x < right && y >= bottom - height && y < bottom - clearance;
+        const bool wheels = y >= bottom - clearance && y < bottom &&
+                            ((x >= left && x < left + wheel) || (x >= right - wheel && x < right));
+        return body || wheels;
+    }
+
+    Pixel At(int x, int y) const
+    {
+        Pixel p;
+        if (InBox(x, y))
+        {
+            p.inverseDepth = kNear / kBox;
+            p.box = true;
+            return p;
+        }
+        if (y <= horizon)
+            return p; // sky
+        const float below = y + .5f - horizon, distance = focal * kCamera / below;
+        p.inverseDepth = kNear / distance;
+        const float scale = distance / (distance + step);
+        p.mx = (x + .5f - W / 2) * (scale - 1);
+        p.my = below * (scale - 1);
         return p;
     }
-    if (y <= kHorizon)
-        return p; // sky
-    const float below = y + .5f - kHorizon, distance = kFocal * kCamera / below;
-    p.inverseDepth = kNear / distance;
-    const float scale = distance / (distance + kStep);
-    p.mx = (x + .5f - W / 2) * (scale - 1);
-    p.my = below * (scale - 1);
-    return p;
-}
 
-// Road now, and the box a frame ago at the place it came from.
-bool Uncovered(int x, int y)
-{
-    const Pixel p = At(0, x, y);
-    if (p.box || p.inverseDepth <= 0)
-        return false;
-    return InBox(int(std::floor(x + .5f + p.mx)), int(std::floor(y + .5f + p.my)));
-}
-} // namespace follow
+    // Road now, and the box a frame ago at the place it came from.
+    bool Uncovered(int x, int y) const
+    {
+        const Pixel p = At(x, y);
+        if (p.box || p.inverseDepth <= 0)
+            return false;
+        return InBox(int(std::floor(x + .5f + p.mx)), int(std::floor(y + .5f + p.my)));
+    }
+};
 
-void FollowingCamera(Gpu& g, bool inverted)
+// minTruth: the scene must really hold uncovered ground. maxMarkedFar: carried marks on open ground, which flow down
+// the road with it for the mark's lifetime; a bound on how much wider the field may get.
+void FollowingCamera(Gpu& g, const Follow& scene, const char* name, bool inverted, int minTruth, int maxMarkedFar)
 {
-    using namespace follow;
-    const Result r = Run(g, At, 6, inverted);
+    const Result r = Run(g, [&](int, int x, int y) { return scene.At(x, y); }, 6, inverted);
     int truth = 0, marked = 0, seededFar = 0, markedFar = 0;
     for (int qy = 0; qy < QH; ++qy)
         for (int qx = 0; qx < QW; ++qx)
         {
             const size_t i = size_t(qy) * QW + qx;
-            if (All(qx, qy, Uncovered))
+            if (All(qx, qy, [&](int x, int y) { return scene.Uncovered(x, y); }))
             {
                 ++truth;
                 marked += r.field[i] > 0;
             }
-            const int x = qx * 4 + 2, y = qy * 4 + 2;
-            const int dx = std::max({ kLeft - x, x - kRight, 0 }), dy = std::max({ kBottom - 110 - y, y - kBottom, 0 });
-            if (std::max(dx, dy) > 64)
+            const int x = qx * 4 + 2, y = qy * 4 + 2, reach = W / 10;
+            const int dx = std::max({ scene.left - x, x - scene.right, 0 }),
+                      dy = std::max({ scene.bottom - scene.height - y, y - scene.bottom, 0 });
+            if (std::max(dx, dy) > reach)
             {
                 seededFar += r.age[i] == kFullAge;
                 markedFar += r.field[i] > 0;
             }
         }
     const float recall = truth ? float(marked) / truth : 0.f;
-    std::printf("a) following camera, %s depth: uncovered %d, recall %.3f; open ground: seeded %d, marked %d\n",
-                inverted ? "inverted" : "normal", truth, recall, seededFar, markedFar);
-    CHECK(truth >= 100);
-    CHECK(recall >= .9f);
+    std::printf("a) following camera, %s, %s depth: uncovered %d, recall %.3f; open ground: seeded %d, marked %d\n",
+                name, inverted ? "inverted" : "normal", truth, recall, seededFar, markedFar);
+    CHECK(truth >= minTruth);
+    CHECK(recall >= .97f);
     CHECK(seededFar == 0);
+    CHECK(markedFar <= maxMarkedFar);
 }
 
 // b) A box 5 m away moving right over a wall 10 m away.
@@ -566,20 +596,155 @@ void Still(Gpu& g, bool inverted)
     std::printf("c) still, %s depth: marked %d\n", inverted ? "inverted" : "normal", marked);
     CHECK(marked == 0);
 }
+// Field texels whose mark started on the last frame, among those inside the predicate.
+int Seeds(const Result& r, const std::function<bool(int, int)>& where)
+{
+    int n = 0;
+    for (int qy = 0; qy < QH; ++qy)
+        for (int qx = 0; qx < QW; ++qx)
+            n += r.age[size_t(qy) * QW + qx] == kFullAge && All(qx, qy, where);
+    return n;
+}
+const auto kAnywhere = [](int, int) { return true; };
+
+// d) Motion unchanged: a flat moving surface with 8 px stripes of 3 % more depth, moving 8 and 24 px in turn. What the
+// previous position held is at the same depth where its old motion would take it, and the stripes break the span in
+// between; only its motion, which is not the old one any more, keeps the surface from reading as uncovered.
+void UnevenSteps(Gpu& g)
+{
+    constexpr int kFrames = 7;
+    const Scene scene = [](int frame, int x, int y)
+    {
+        Pixel p;
+        // The content's offset on this frame: the motion says where each pixel was on the previous one.
+        int offset = 0;
+        for (int f = 1; f <= frame; ++f)
+            offset += (f & 1) ? 8 : 24;
+        p.inverseDepth = (((x + offset + 4096) / 8) & 1) ? .0103f : .01f;
+        p.mx = (frame & 1) ? 8.f : 24.f;
+        (void) y;
+        return p;
+    };
+    const Result r = Run(g, scene, kFrames, true);
+    const int seeds = Seeds(r, [](int x, int) { return x < W - 64; });
+    std::printf("d) uneven steps over depth stripes: seeded %d\n", seeds);
+    CHECK(seeds == 0);
+}
+
+// d) Depth unchanged: a box at rest jumps 20 px, the wall behind it 10 % farther. The box's own pixels look back at
+// where the box was, now wall standing still as the box did; only the wall's depth says it is something else. And e)
+// the same jump with the wall 2.5 % behind, inside the depth tolerance: the box's trailing strip does start marks. That
+// is accepted: it happens on the one frame an object starts from rest, and a tighter depth test loses the objects that
+// animate at half the frame rate.
+void StartFromRest(Gpu& g, float wall, int expectedOnBox)
+{
+    constexpr int kFrames = 6, kStart = 200, kWidth = 200, kTop = 100, kBottom = 260, kJump = 20;
+    auto inBox = [=](int frame, int x, int y)
+    {
+        const int left = kStart + (frame == kFrames - 1 ? kJump : 0);
+        return x >= left && x < left + kWidth && y >= kTop && y < kBottom;
+    };
+    const Scene scene = [=](int frame, int x, int y)
+    {
+        Pixel p;
+        p.box = inBox(frame, x, y);
+        p.inverseDepth = p.box ? .02f : wall;
+        p.mx = p.box && frame == kFrames - 1 ? float(-kJump) : 0.f;
+        return p;
+    };
+    const Result r = Run(g, scene, kFrames, true);
+    const int onBox = Seeds(r, [&](int x, int y) { return inBox(kFrames - 1, x, y); });
+    std::printf("e) start from rest, wall %.1f %% behind: seeded on the box %d\n", (.02f - wall) / .02f * 100, onBox);
+    CHECK(onBox == expectedOnBox);
+}
+
+// d) Smooth span: a flat still wall whose vectors turn noisy, 1.75 px on every fourth column beside 0.5 px (the gate is
+// 0.83 px here). What was at the previous position is still there and the noisy pixel moves unlike it, but the span
+// between the two is one smooth surface.
+// d) Unreadable span: 3.2 px on those columns, which the span test alone would call uncovered, with no valid depth at the
+// middle of the span. The control, the same vectors with valid depth, does start marks.
+// d) Middle depth: the noisy but smooth vectors again, with a 3 % farther column at the middle of the span: a depth
+// step between the two places, so they are not one surface and marks do start.
+enum class Middle
+{
+    Flat,
+    NoDepth,
+    Step
+};
+void NoisyWall(Gpu& g, float noise, float rest, Middle middle, bool expectSeeds)
+{
+    constexpr int kFrames = 6;
+    const Scene scene = [=](int frame, int x, int y)
+    {
+        Pixel p;
+        p.inverseDepth = .01f;
+        (void) y;
+        if (frame != kFrames - 1)
+            return p;
+        p.mx = x % 4 == 0 ? noise : rest;
+        if (middle == Middle::NoDepth && x % 4 == 2)
+            p.inverseDepth = 2.f; // outside 0..1: no depth
+        if (middle == Middle::Step && x % 4 == 1)
+            p.inverseDepth = .0097f;
+        return p;
+    };
+    const Result r = Run(g, scene, kFrames, true);
+    const int seeds = Seeds(r, [](int x, int) { return x < W - 16; });
+    const char* what = middle == Middle::NoDepth ? ", no depth at the middle of the span"
+                       : middle == Middle::Step  ? ", a depth step at the middle of the span"
+                                                 : "";
+    std::printf("d) noisy vectors %.2f / %.2f px on a flat wall%s: seeded %d\n", noise, rest, what, seeds);
+    CHECK(expectSeeds ? seeds > 1000 : seeds == 0);
+}
+
+// d) The gate: a box 3 % in front of a still wall moving 4 px a frame at 1920x1080, under twice the 2.5 px gate, where
+// depth order reads the wall as the same surface. No mark starts.
+void BelowTheGate(Gpu& g)
+{
+    Size(1920, 1080);
+    constexpr int kFrames = 6, kStart = 400, kWidth = 400, kTop = 200, kBottom = 600, kSpeed = 4;
+    const Scene scene = [](int frame, int x, int y)
+    {
+        Pixel p;
+        p.box = x >= kStart + frame * kSpeed && x < kStart + frame * kSpeed + kWidth && y >= kTop && y < kBottom;
+        p.inverseDepth = p.box ? .02f : .0194f;
+        p.mx = p.box ? float(-kSpeed) : 0.f;
+        return p;
+    };
+    const Result r = Run(g, scene, kFrames, true);
+    const int seeds = Seeds(r, kAnywhere);
+    std::printf("d) a box under twice the gate over a wall 3 %% behind: seeded %d\n", seeds);
+    CHECK(seeds == 0);
+    Size(640, 360);
+}
 } // namespace
 
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0); // a shader or driver crash must not swallow what was found
+    const ULONGLONG start = GetTickCount64();
     Gpu g;
     g.Init();
     for (bool inverted : { true, false })
     {
-        FollowingCamera(g, inverted);
+        FollowingCamera(g, Follow(1, .55f), "fast", inverted, 100, 500);
         Crossing(g, 5, inverted);
         Crossing(g, 20, inverted);
         Still(g, inverted);
     }
+    // 8.5 px at the contact line, between two and four times the 2.5 px gate.
+    Size(1920, 1080);
+    FollowingCamera(g, Follow(3, .094f), "slow", true, 100, 100);
+    Size(640, 360);
+    UnevenSteps(g);
+    StartFromRest(g, .018f, 0);
+    StartFromRest(g, .0195f, 200);
+    NoisyWall(g, 1.75f, .5f, Middle::Flat, false);
+    NoisyWall(g, 1.75f, .5f, Middle::Step, true);
+    NoisyWall(g, 3.2f, 0.f, Middle::NoDepth, false);
+    NoisyWall(g, 3.2f, 0.f, Middle::Flat, true);
+    BelowTheGate(g);
+    std::printf("%.1f s\n", (GetTickCount64() - start) / 1000.0);
     std::printf(g_fail ? "%d check(s) failed\n" : "superior ghost field: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

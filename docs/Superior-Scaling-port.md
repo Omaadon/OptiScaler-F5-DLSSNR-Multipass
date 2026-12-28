@@ -83,6 +83,16 @@ A camera that follows an object also uncovers ground that is as near as the obje
 does not show that. So a pixel is also marked as new when three things hold. It moves unlike what the last frame had
 at its previous position. That older surface is still there now, with the same depth and motion. The pixel and that
 surface do not form one smooth surface. Open ground with strong perspective motion fails the second or third test.
+
+This rule opens when the motion differs by more than twice the gate: 5 pixels at 1080p, 6.7 at 1440p. Below that,
+ground at the line where it meets the object can keep the old edit. A surface whose motion vectors jump by more than
+that from one pixel to the next can be marked too. The field on open ground is somewhat wider than before, because
+marks travel with the ground for as long as they live.
+
+One side effect is accepted. On the frame an object starts from rest, its own trailing edge can be marked when the
+surface behind it is within 5 percent of its depth. A tighter depth test would remove it, but it would also miss
+objects that animate at half the frame rate.
+
 The private features always request IsHDR, AutoExposure and MVLowRes with applicable reversed-depth flags.
 If the runtime rejects the requested model, the existing runtime-default retry applies. While a private feature is
 pending or unavailable, Superior reconstructs the current edit. This also applies when depth is missing.

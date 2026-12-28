@@ -1,10 +1,11 @@
 // Whether a pixel (`chosen`, with `current`) and a second place of the current frame lie on one smooth surface: near
 // depth is affine on a plane, so the midpoint's depth is the mean of both ends, and the motion field bends little.
-// Also returns what it read at both places. False too when either place cannot be read.
+// Also returns what it read at both places. False too when either place cannot be read; `unread` says that was why.
 bool GhostSpanIsSmooth(float4 current, float2 chosen, float2 endPosition, float tolerance, float precision, float gate,
                        out int2 endPixel, out float endZ, out float2 endMv, out int2 midPixel, out float midZ,
-                       out float2 midMv)
+                       out float2 midMv, out bool unread)
 {
+    unread = true;
     endPixel = int2(round(endPosition));
     midPixel = int2(round((chosen + endPosition) * .5));
     endZ = midZ = 0;
@@ -22,11 +23,15 @@ bool GhostSpanIsSmooth(float4 current, float2 chosen, float2 endPosition, float 
         return false;
     // An intervening silhouette/depth step is not a continuous road. Near depth is affine on a plane.
     if (abs(midZ - (current.x + endZ) * .5) > max(current.x, endZ) * min(tolerance * .25, .0125) + precision)
+    {
+        unread = false;
         return false;
+    }
     endMv = Motion.Load(int3(endPixel, 0));
     midMv = Motion.Load(int3(midPixel, 0));
     if (!all(isfinite(endMv)) || !all(isfinite(midMv)) || any(abs(endMv) >= 65504) || any(abs(midMv) >= 65504))
         return false;
+    unread = false;
     float2 curvature = midMv - (current.zw + endMv) * .5;
     return dot(curvature, curvature) <= gate * gate * 4;
 }
@@ -38,8 +43,9 @@ bool ContinueGhostSurface(float4 current, float4 old, float2 chosen, float toler
     int2 endPixel, midPixel;
     float endZ, midZ;
     float2 endMv, midMv;
+    bool unread;
     if (!GhostSpanIsSmooth(current, chosen, chosen + current.zw, tolerance, precision, gate, endPixel, endZ, endMv,
-                           midPixel, midZ, midMv))
+                           midPixel, midZ, midMv, unread))
         return false;
     // The old same-screen-depth shortcut is valid for a constant camera orientation.
     // Defer its failure: camera pitch changes the NDC depth plane even for the SAME road.
