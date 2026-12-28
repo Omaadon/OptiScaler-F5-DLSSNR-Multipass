@@ -41,8 +41,8 @@ static size_t Beg(GuideRing& ring, uint64_t cmd, uint64_t now, const FinishedGam
     return index;
 }
 
-// A successful submit of `cmd` on queue 1
-static bool Sub(GuideRing& ring, uint64_t cmd) { return ring.Submitted(cmd, 1, ++g_clock, 0); }
+// A successful submit of `cmd` on queue 1; present count 0: the age stays the recording's
+static bool Sub(GuideRing& ring, uint64_t cmd) { return ring.Submitted(cmd, 1, ++g_clock, 0, 0); }
 
 // A present with every submit so far visible and every capture ready
 static bool P(GuideRing& ring, uint64_t epoch, uint32_t w, uint32_t h, size_t& index, bool& reset)
@@ -243,14 +243,14 @@ int main()
         size_t index = 0;
         bool reset = false;
         Beg(ring, 1, 900, Frame(900));
-        CHECK(ring.Submitted(1, /*queue*/ 5, ++g_clock, /*value*/ 7));
+        CHECK(ring.Submitted(1, /*queue*/ 5, ++g_clock, /*value*/ 7, 0));
         uint64_t done = 6;
         const auto readyFor = [&](uint64_t presentQueue)
         { return [&done, presentQueue](const GuideRing::Slot& slot) { return slot.queue == presentQueue || done >= slot.value; }; };
         CHECK(ring.Pick(901, UINT64_MAX, 1920, 1080, index, reset, readyFor(9)) == PickResult::NotReady);
         CHECK(ring.Pick(901, UINT64_MAX, 1920, 1080, index, reset, readyFor(5)) == PickResult::Ready); // same queue
         Beg(ring, 2, 905, Frame(905));
-        CHECK(ring.Submitted(2, 5, ++g_clock, 8));
+        CHECK(ring.Submitted(2, 5, ++g_clock, 8, 0));
         done = 8;
         CHECK(ring.Pick(906, UINT64_MAX, 1920, 1080, index, reset, readyFor(9)) == PickResult::Ready);
         CHECK(ring.At(index).frame.captureEpoch == 905);
@@ -262,7 +262,7 @@ int main()
         size_t index = 0;
         bool reset = false;
         Beg(ring, 1, 910, Frame(910));
-        ring.Submitted(1, 5, ++g_clock, 3);
+        ring.Submitted(1, 5, ++g_clock, 3, 0);
         const auto never = [](const GuideRing::Slot&) { return false; };
         CHECK(ring.Pick(911, UINT64_MAX, 1920, 1080, index, reset, never) == PickResult::NotReady);
         CHECK(ring.Pick(911, UINT64_MAX, 1920, 1080, index, reset, never) == PickResult::NotReady);
@@ -275,9 +275,9 @@ int main()
         size_t index = 0;
         bool reset = false;
         Beg(ring, 1, 920, Frame(920));
-        ring.Submitted(1, 1, 100, 0); // frame N, submitted before the present
+        ring.Submitted(1, 1, 100, 0, 0); // frame N, submitted before the present
         Beg(ring, 2, 920, Frame(920));
-        ring.Submitted(2, 1, 105, 0); // frame N+1, submitted by another thread while present N runs
+        ring.Submitted(2, 1, 105, 0, 0); // frame N+1, submitted by another thread while present N runs
         const auto ok = [](const GuideRing::Slot&) { return true; };
         CHECK(ring.Pick(921, /*snapshot*/ 101, 1920, 1080, index, reset, ok) == PickResult::Ready);
         CHECK(ring.At(index).submitSerial == 100);                   // N's guides, not N+1's
@@ -286,13 +286,27 @@ int main()
         CHECK(ring.At(index).submitSerial == 105);
     }
 
+    // ---- a frame recorded ahead of its submit ages from the submit ----
+    {
+        GuideRing ring;
+        size_t index = 0;
+        bool reset = false;
+        Beg(ring, 1, 930, Frame(930));
+        CHECK(ring.Submitted(1, 1, ++g_clock, 0, /*now*/ 931));
+        CHECK(P(ring, 932, 1920, 1080, index, reset)); // two presents after the recording, one after the submit
+        CHECK(ring.At(index).frame.captureEpoch == 931);
+        Beg(ring, 2, 940, Frame(940));
+        CHECK(ring.Submitted(2, 1, ++g_clock, 0, 941));
+        CHECK(!P(ring, 943, 1920, 1080, index, reset)); // two after the submit: another frame's
+    }
+
     // ---- a size mismatch is named ----
     {
         GuideRing ring;
         size_t index = 0;
         bool reset = false;
         Beg(ring, 1, 930, Frame(930, false, 1280, 720));
-        ring.Submitted(1, 1, ++g_clock, 0);
+        ring.Submitted(1, 1, ++g_clock, 0, 0);
         const auto ok = [](const GuideRing::Slot&) { return true; };
         CHECK(ring.Pick(931, UINT64_MAX, 1920, 1080, index, reset, ok) == PickResult::SizeMismatch);
         CHECK(ring.mismatchWidth == 1280 && ring.mismatchHeight == 720);
@@ -310,7 +324,7 @@ int main()
         for (uint64_t i = 0; i < kSlots; ++i)
         {
             Beg(ring, 10 + i, 1000, Frame(1000));
-            ring.Submitted(10 + i, 3, ++g_clock, 100 + i);
+            ring.Submitted(10 + i, 3, ++g_clock, 100 + i, 0);
         }
 
         CHECK(!ring.Begin(99, 1000 + kReuseAge, Frame(1004), index, done)); // old enough, GPU not there
@@ -328,12 +342,12 @@ int main()
         size_t index = 0;
         bool reset = false;
         Beg(ring, 1, 1100, Frame(1100));
-        ring.Submitted(1, 4, ++g_clock, 55);
+        ring.Submitted(1, 4, ++g_clock, 55, 0);
         CHECK(!ring.DropByValue(4, 54)); // another value: untouched
         CHECK(ring.DropByValue(4, 55));
         CHECK(!P(ring, 1101, 1920, 1080, index, reset));
         Beg(ring, 2, 1101, Frame(1101));
-        ring.Submitted(2, 4, ++g_clock, 56);
+        ring.Submitted(2, 4, ++g_clock, 56, 0);
         ring.DropByValue(4, 56);
         // the dropped slot reports no value, so reuse of it does not wait for a signal that never comes
         CHECK(ring.At(1).value == 0 || ring.At(0).value == 0);

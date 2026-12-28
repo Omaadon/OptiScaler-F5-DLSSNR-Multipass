@@ -270,6 +270,46 @@ uint32_t PresentsPerGameFrame()
                                                 fg != nullptr ? fg->GetInterpolatedFrameCount() : 0);
 }
 
+// XeFG API outputs show frames from a thread of their own, which is what moves State::frameCount (FinishedStale). They
+// are the outputs whose finished picture is composed at the game's present also while they generate nothing.
+bool LatePresenter()
+{
+    return State::Instance().currentFG != nullptr && UsesXeFGApi(State::Instance().activeFgOutput);
+}
+
+// Presents without NR between two pictures that had it, by reason: a visible blink. In the log line of every 300 applied
+// pictures. A capture of another size or a pass that could not run has its own status line and is not counted here.
+struct Misses
+{
+    uint64_t noCapture = 0, tooOld = 0, stillRendering = 0;
+};
+Misses misses;
+Misses pendingMisses; // since the last applied picture; dropped when that turns out to be a menu or a loading screen
+inline constexpr uint64_t kMissWindow = 30; // presents
+
+// The caller holds g_nrMutex, as for NoteApplied
+void NoteMiss(uint64_t& pendingCount, const char* reason, uint64_t age = 0)
+{
+    const auto epoch = State::Instance().frameCount;
+    if (lastAppliedEpoch == 0 || epoch > lastAppliedEpoch + kMissWindow)
+        return;
+    ++pendingCount;
+    LOG_DEBUG("DLSS-NR finished picture: present {} shown without NR: {} (age {})", epoch, reason, age);
+}
+
+// NR ran on the capture of `captureEpoch`
+void NoteApplied(uint64_t captureEpoch)
+{
+    if (lastAppliedEpoch != 0 && captureEpoch <= lastAppliedEpoch + kMissWindow)
+    {
+        misses.noCapture += pendingMisses.noCapture;
+        misses.tooOld += pendingMisses.tooOld;
+        misses.stillRendering += pendingMisses.stillRendering;
+    }
+    pendingMisses = {};
+    lastAppliedEpoch = captureEpoch;
+}
+
 bool Clone(ComPtr<ID3D12Resource>& copy, ID3D12Resource* source, const D3D12_RESOURCE_DESC& want)
 {
     // Mips and array slices are fine: the copy keeps only the top level (CopyFinishedGuide).
@@ -567,6 +607,8 @@ void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* 
                 {
                     // Signal after ExecuteCommandLists, never when merely recording the copy.
                     slot.submitted = true;
+                    // The capture's age counts from here: a game may record its frame well before it submits it
+                    slot.frame.SubmissionEpoch = State::Instance().frameCount;
                     if (slot.expired) slot.pending = false; // still signal: protect an unsubmitted expired capture
                     slot.producerQueue = RealQueue(queue);
                     if (FAILED(queue->Signal(slot.fence.Get(), slot.ready)))
@@ -738,14 +780,17 @@ static FinishedPick SelectFinishedInput(ID3D12CommandQueue* queue, const D3D12_R
 {
     const auto epoch = State::Instance().frameCount;
     auto* presentQueue = Late::RealQueue(queue);
+    uint64_t staleAge = 0; // of a capture dropped here as too old; 0: none
     for (size_t i = 0; i < Late::slots.size(); ++i)
     {
         auto& slot = Late::slots[i];
         if (!slot.pending || slot.expired || !slot.submitted || (gameFrameHandoff && slot.serial > snapshot))
             continue;
         // Counted in presents, and frame generation adds some per game frame; a missed game frame is FinishedHistoryGap's job
-        if (!gameFrameHandoff && FinishedStale(epoch, slot.frame.SubmissionEpoch, Late::PresentsPerGameFrame()))
+        if (!gameFrameHandoff && FinishedStale(epoch, slot.frame.SubmissionEpoch, Late::PresentsPerGameFrame(),
+                                               Late::LatePresenter()))
         {
+            staleAge = epoch - slot.frame.SubmissionEpoch;
             Late::reset |= slot.frame.Reset; // dropped unapplied: keep the game's reset flag
             slot.expired = true;
             if (slot.submitted) slot.pending = false;
@@ -757,7 +802,10 @@ static FinishedPick SelectFinishedInput(ID3D12CommandQueue* queue, const D3D12_R
                       slot.submitted ? slot.fence->GetCompletedValue() : 0, slot.ready };
     }
     // No wait is queued here: a present on another queue waits on the slot's gate, under the watchdog (ApplyFinishedColor).
-    return PickFinishedInput(inputs.data(), inputs.size(), index);
+    const auto pick = PickFinishedInput(inputs.data(), inputs.size(), index);
+    if (pick == FinishedPick::None && staleAge != 0)
+        Late::NoteMiss(Late::pendingMisses.tooOld, "the only capture was too old", staleAge);
+    return pick;
 }
 
 // The caller holds g_nrMutex. Handoff callers read all swapchain metadata before entering
@@ -782,7 +830,10 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     // Before the early returns, so the settle sees every present, also those with nothing captured
     const bool gpuWaitAllowed = Late::GpuWaitAllowed(captured);
     if (!captured)
+    {
+        Late::NoteMiss(Late::pendingMisses.noCapture, "no submitted capture");
         return;
+    }
     Late::ComPtr<ID3D12Resource> color = picture;
     Late::ComPtr<ID3D12Device> currentDevice;
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&currentDevice))))
@@ -881,6 +932,7 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
             LOG_INFO("DLSS-NR finished picture: the game renders on a different queue than it presents on; "
                      "frames still rendering at present are skipped instead of waited for");
         }
+        Late::NoteMiss(Late::pendingMisses.stillRendering, "still rendering");
         // Say changes are logged: only after a sustained run, not on every alternation.
         if (++Late::stillRendering == 120)
             Late::Say("Skipping frames: the game's picture is still rendering when it is presented.");
@@ -1055,7 +1107,7 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
     const bool ran = slot.residualOnly ? appliedResidual : g_nr.successfulDispatches > before;
     Late::reset = !ran;
     if (ran)
-        Late::lastAppliedEpoch = slot.frame.SubmissionEpoch;
+        Late::NoteApplied(slot.frame.SubmissionEpoch);
     Late::Say(!Config::Instance()->DlssNrApplyModel.value_or_default() ? "NR changes are hidden."
               : ran ? (slot.residualOnly  ? "Applying the pre-SR changes to the finished picture."
                        : slot.flowMotion  ? "Applying Neural Rendering to the finished picture (motion: Optical F5Low)."
@@ -1063,9 +1115,12 @@ static void ApplyFinishedColor(ID3D12Resource* picture, ID3D12CommandQueue* queu
                                           : "Applying NR to the finished picture.")
                     : "Preparing NR for the finished picture.");
     if (ran && (++Late::successes == 1 || Late::successes % 300 == 0))
-        LOG_INFO("DLSS-NR finished picture: {} frames, {}x{}, FG {}", Late::successes,
-                 desc.Width, desc.Height, State::Instance().currentFG &&
-                 State::Instance().currentFG->IsActive() && !State::Instance().currentFG->IsPaused());
+        LOG_INFO("DLSS-NR finished picture: {} frames, {}x{}, FG {}; shown without NR so far: {} no capture, {} too old, "
+                 "{} still rendering",
+                 Late::successes, desc.Width, desc.Height,
+                 State::Instance().currentFG && State::Instance().currentFG->IsActive() &&
+                     !State::Instance().currentFG->IsPaused(),
+                 Late::misses.noCapture, Late::misses.tooOld, Late::misses.stillRendering);
 }
 
 DXGI_COLOR_SPACE_TYPE NativeInputColourSpace(IDXGISwapChain* swapchain, DXGI_FORMAT format)

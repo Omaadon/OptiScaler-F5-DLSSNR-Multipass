@@ -62,9 +62,15 @@ inline uint64_t FinishedPresentWindow(uint32_t presentsPerGameFrame)
     return presentsPerGameFrame <= 1 ? 1 : 2ull * presentsPerGameFrame - 1;
 }
 
-inline bool FinishedStale(uint64_t epoch, uint64_t captureEpoch, uint32_t presentsPerGameFrame)
+// `captureEpoch` is the count when the capture's command list was submitted, not when it was recorded: an engine that
+// records ahead of its submits made good captures look two presents old, and those pictures went out without
+// NR. `latePresenter`: the frame generation library presents on a thread of its own, so the count can move once more
+// between the submit and the game's present; only matters while it generates nothing (one present per game frame).
+inline bool FinishedStale(uint64_t epoch, uint64_t captureEpoch, uint32_t presentsPerGameFrame,
+                          bool latePresenter = false)
 {
-    return epoch < captureEpoch || epoch - captureEpoch > FinishedPresentWindow(presentsPerGameFrame);
+    const uint64_t slack = latePresenter && presentsPerGameFrame <= 1 ? 1 : 0;
+    return epoch < captureEpoch || epoch - captureEpoch > FinishedPresentWindow(presentsPerGameFrame) + slack;
 }
 
 // NR drops its history when nothing was applied yet (`lastAppliedEpoch` 0) or more than one game frame of presents

@@ -178,8 +178,9 @@ class GuideRing
 
     // The game's submit carrying `cmd` on `queue` returned success: what was recorded into it will run. `serial` is the
     // submit's number, `value` the timeline value the caller signals on `queue` right after (0: none). True when a slot
-    // was waiting for it.
-    bool Submitted(uint64_t cmd, uint64_t queue, uint64_t serial, uint64_t value)
+    // was waiting for it. `now`: the present count at the submit. A capture's age counts from there, as for the D3D12
+    // slots (FinishedStale): a game may record its frame well before it submits it.
+    bool Submitted(uint64_t cmd, uint64_t queue, uint64_t serial, uint64_t value, uint64_t now)
     {
         bool any = false;
 
@@ -192,6 +193,8 @@ class GuideRing
                 slot.cmd = 0;
                 slot.queue = queue;
                 slot.submitSerial = serial;
+                if (now > slot.frame.captureEpoch)
+                    slot.frame.captureEpoch = now;
                 slot.value = value;
                 any = true;
             }
