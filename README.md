@@ -26,8 +26,8 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 
 <table>
   <tr>
-    <td width="50%"><img src="images/readme/nba-off.jpg" alt="NBA 2K27 with Neural Rendering off"></td>
-    <td width="50%"><img src="images/readme/nba-on.jpg" alt="NBA 2K27 with Neural Rendering on"></td>
+    <td width="50%"><img src="images/readme/ff7-off.jpg" alt="Final Fantasy VII Rebirth with Neural Rendering off"></td>
+    <td width="50%"><img src="images/readme/ff7-on.jpg" alt="Final Fantasy VII Rebirth with Neural Rendering on"></td>
   </tr>
   <tr>
     <td align="center">Neural Rendering off</td>
@@ -35,7 +35,7 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
   </tr>
 </table>
 
-<p align="center"><sub>CAPTION: game, card, settings, version. Same frame, not edited.</sub></p>
+<p align="center"><sub>Final Fantasy VII Rebirth: the same frame with Neural Rendering off and on, cut from the full picture and not edited. How it looks depends on the game and your settings.</sub></p>
 
 ## What it does
 
