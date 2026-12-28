@@ -70,6 +70,61 @@ struct PrivatePresetChoice
 };
 inline bool PrivatePresetChanged(unsigned previous, unsigned requested) { return previous != requested; }
 
+// ---- Which preset the DLSS really runs ------------------------------------------------------------------------------
+// NGX accepts a hint for a preset the DLSS does not have: the creation succeeds and another preset runs, so the choice
+// above has to be checked against the loaded DLSS. A CNN D that was really K ran without the field above.
+
+// A DLSS SR version as NVSDK_NGX_GetSnippetVersion packs it. 0 = not known.
+constexpr uint32_t DlssVersion(unsigned major, unsigned minor, unsigned patch)
+{
+    return (major << 16) | (minor << 8) | patch;
+}
+// What the DLSS's own NGX log reported for each hint (tools/dlss_presets): D runs on 3.1.30, 3.5.0 and 310.9.0, not on
+// 310.4.0, 310.6.0, 310.7.0, 310.8.0, 310.9.1, 310.9.16; E not on 3.1.30, 3.5.0 (it arrived with 3.7) or 310.4.0; K not
+// on 3.1.30, 3.5.0 (it arrived with 310). A version not known, or outside those, is taken to have what is asked for.
+constexpr bool PresetAvailable(uint32_t version, unsigned preset)
+{
+    if (version == 0u)
+        return true;
+    if (preset == CnnD)
+        return version < DlssVersion(310, 4, 0) || version > DlssVersion(310, 9, 16) ||
+               version == DlssVersion(310, 9, 0);
+    if (preset == CnnE)
+        return version >= DlssVersion(3, 7, 0) &&
+               (version < DlssVersion(310, 4, 0) || version >= DlssVersion(310, 5, 0));
+    if (preset == TransformerK)
+        return version >= DlssVersion(310, 0, 0);
+    return true;
+}
+// The preset to ask the DLSS for. A CNN that is not there: D becomes E, and either becomes the Transformer where that
+// is what would run anyway. With neither, the wish stands and the DLSS runs its default.
+constexpr unsigned RunnablePreset(uint32_t version, unsigned wanted)
+{
+    if (wanted == NoPrivateDlss || PresetAvailable(version, wanted))
+        return wanted;
+    if (wanted == CnnD && PresetAvailable(version, CnnE))
+        return CnnE;
+    return PresetAvailable(version, TransformerK) ? TransformerK : wanted;
+}
+// The preset that runs when `asked` is hinted: 0 (the DLSS's default, unknown to us) where it is not there.
+constexpr unsigned RunningPreset(uint32_t version, unsigned asked)
+{
+    return PresetAvailable(version, asked) ? asked : 0u;
+}
+// The status line once the private DLSS is ready: empty when the chosen model runs.
+inline const char* RunningPresetNote(unsigned chosen, unsigned running)
+{
+    if (running == chosen)
+        return "";
+    if (chosen == CnnD && running == CnnE)
+        return "This DLSS version has no CNN model D. Running CNN E.";
+    if (chosen == CnnD && running == TransformerK)
+        return "This DLSS version has no CNN model D. Running the Transformer.";
+    if (chosen == CnnE && running == TransformerK)
+        return "This DLSS version has no CNN model E. Running the Transformer.";
+    return "This DLSS version does not have the selected model; it runs its own default model instead.";
+}
+
 // ---- Direct DLSS SR ([DlssNr] SuperiorMode = 0) ---------------------------------------------------------------------
 // Mode 1 (Residual DLAA) is the existing Superior Scaling; everything above this line is its own and unchanged. Mode 0
 // lets the private DLSS super-resolve the answer from the Model resolution to the output size instead of steadying it

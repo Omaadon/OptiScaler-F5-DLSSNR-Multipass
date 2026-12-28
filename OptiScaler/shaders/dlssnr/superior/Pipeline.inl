@@ -524,21 +524,28 @@ Created CreateTemporal(Generation& g, DlssNr_Dx12& shader, ID3D12GraphicsCommand
         return Created::FeatureFailed;
     }
     SetCreationParameters(g, g.parameters);
+    // NGX's start has loaded the DLSS by now. g.preset stays the choice (what a settings change is compared with);
+    // what is asked for and what runs follow from this DLSS's version.
+    const uint32_t dlss = NVNGXProxy::LoadedDlssSnippetVersion();
+    const unsigned asked = DlssNr::SuperiorScaling::RunnablePreset(dlss, g.preset);
     if (g.directSr)
-        LOG_INFO("Superior Scaling: creating private DLSS preset {} for Direct DLSS SR, {}x{} -> {}x{}", g.preset, w, h,
+        LOG_INFO("Superior Scaling: creating private DLSS preset {} for Direct DLSS SR, {}x{} -> {}x{}", asked, w, h,
                  g.width, g.height);
     else
-        LOG_INFO("Superior Scaling: creating private DLSS preset {}", g.preset);
+        LOG_INFO("Superior Scaling: creating private DLSS preset {}", asked);
+    if (asked != g.preset || DlssNr::SuperiorScaling::RunningPreset(dlss, asked) != g.preset)
+        LOG_INFO("Superior Scaling: DLSS {}.{}.{} has no preset {}", dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu,
+                 g.preset);
     Record(cmd);
-    auto result = CreateFeature(g.parameters, g.feature, cmd, g.preset);
-    g.actualPreset = g.preset;
+    auto result = CreateFeature(g.parameters, g.feature, cmd, asked);
+    g.actualPreset = DlssNr::SuperiorScaling::RunningPreset(dlss, asked);
     if (result != NVSDK_NGX_Result_Success || !g.feature)
     {
         // A runtime without the requested preset (newer 310.x DLLs dropped the CNN presets A-E): its default.
         static std::once_flag once;
         std::call_once(once, [&]
                        { LOG_WARN("Superior Scaling: private DLSS preset {} unavailable ({:X}); using the runtime's "
-                                  "default preset", g.preset, (unsigned) result); });
+                                  "default preset", asked, (unsigned) result); });
         g.actualPreset = 0;
         result = CreateFeature(g.parameters, g.feature, cmd, NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
     }
@@ -1006,9 +1013,7 @@ Began Begin(DlssNr_Dx12& shader, ID3D12GraphicsCommandList* cmd, ID3D12Device* d
         }
         g.waitedFrames = UINT_MAX;
         LOG_INFO("Superior Scaling: private DLSS preset {} ready after submission", g.actualPreset);
-        Say(g.actualPreset == g.preset ? ""
-                                       : "This DLSS version does not have the selected model; it runs its own default "
-                                         "model instead.");
+        Say(DlssNr::SuperiorScaling::RunningPresetNote(g.preset, g.actualPreset));
     }
     if (!g.directSr)
         UpdateResidentCnn(g, cmd, frame);

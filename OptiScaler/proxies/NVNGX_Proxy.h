@@ -595,6 +595,40 @@ struct CustomNgxModule
 
 class NVNGXProxy
 {
+  public:
+    // The DLSS SR NGX has loaded, as NVSDK_NGX_GetSnippetVersion packs it (the highest of the driver's own, the
+    // override and the game's, as DLSSFeature::ReadVersion does). 0 = none loaded or not readable. Loads nothing.
+    static uint32_t LoadedDlssSnippetVersion()
+    {
+        std::vector<std::wstring> names { L"nvngx_dlss.dll" };
+
+        if (!State::Instance().NGX_OTA_Dlss.empty())
+            names.push_back(string_to_wstring(State::Instance().NGX_OTA_Dlss));
+
+        const auto& library = Config::Instance()->NVNGX_DLSS_Library;
+        if (library.has_value())
+        {
+            const std::filesystem::path path(library.value());
+            if (path.has_filename())
+                names.push_back(path.filename().wstring());
+        }
+
+        uint32_t highest = 0;
+        for (const auto& name : names)
+        {
+            const HMODULE snippet = GetModuleHandleW(name.c_str());
+            if (snippet == nullptr)
+                continue;
+
+            const auto version = (PFN_NVSDK_NGX_GetSnippetVersion) KernelBaseProxy::GetProcAddress_()(
+                snippet, "NVSDK_NGX_GetSnippetVersion");
+            if (version != nullptr)
+                highest = std::max(highest, version());
+        }
+
+        return highest;
+    }
+
   private:
     inline static NvngxModule _module;
 
