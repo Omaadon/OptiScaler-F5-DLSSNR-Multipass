@@ -1039,7 +1039,7 @@
  "Direct DLSS SR only. Adds a little local contrast taken from the game's own picture at screen size, kept away from edges. 0 (default) adds nothing.": "仅用于直接 DLSS SR。加入少量取自游戏自身屏幕尺寸画面的局部对比度，并避开边缘。0（默认）不添加任何内容。",
  "Direct DLSS SR only. How much the enlarged detail is sharpened without ringing. 0 leaves it as the DLSS gave it. Default 0.65.": "仅用于直接 DLSS SR。放大后的细节锐化多少而不产生振铃。0 保留 DLSS 给出的原样。默认 0.65。",
  "Direct DLSS SR only. Moves what NR sees by a fraction of a pixel every frame so the DLSS can collect more detail over time. Off while the picture is held, under 40% Model resolution and when Neural Rendering runs before the game's upscaler.": "仅用于直接 DLSS SR。每帧把神经渲染看到的画面挪动不到一个像素，好让 DLSS 随时间收集更多细节。在画面被冻结时、模型分辨率低于 40% 时，以及神经渲染在游戏超分器之前运行时关闭。",
- "Direct DLSS SR only. Uses the fastest DLSS model and a lighter finish, and leaves out the check that keeps untouched areas such as the HUD from changing. Faster, slightly less clean.": "仅用于直接 DLSS SR。使用最快的 DLSS 模型和更轻的收尾处理，并省去防止 HUD 等未改动区域发生变化的检查。更快，画面略欠干净。",
+ "Direct DLSS SR only. Asks for the fastest DLSS model, uses a lighter finish and leaves out the check that keeps untouched areas such as the HUD from changing. Faster, slightly less clean. Where this DLSS version does not have that model another one runs, and the status line names it.": "仅用于直接 DLSS SR。请求最快的 DLSS 模型，使用更轻的收尾处理，并省去防止 HUD 等未改动区域发生变化的检查。更快，画面略欠干净。如果此 DLSS 版本没有该模型，则会运行另一个模型，状态行会写明是哪一个。",
  "Direct DLSS SR sharpness": "直接 DLSS SR 锐度",
  "Direct3D 12 only": "仅 Direct3D 12",
  "Direct3D 12 only: not available on this API": "仅 Direct3D 12：此 API 上不可用",

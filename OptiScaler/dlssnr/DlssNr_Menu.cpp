@@ -6021,9 +6021,10 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                     if (Ui::Checkbox("Cheaper variant", &cheaper))
                         config->DlssNrSuperiorDirectSrPerf = cheaper;
                     HelpMarker(
-                        "Direct DLSS SR only. Uses the fastest DLSS model and a lighter finish, and leaves out the "
-                        "check that keeps untouched areas such as the HUD from changing. Faster, slightly less "
-                        "clean.");
+                        "Direct DLSS SR only. Asks for the fastest DLSS model, uses a lighter finish and leaves out "
+                        "the check that keeps untouched areas such as the HUD from changing. Faster, slightly less "
+                        "clean. Where this DLSS version does not have that model another one runs, and the status "
+                        "line names it.");
                     float sharpness = DlssNr::SuperiorScaling::DirectSrSharpness(
                         config->DlssNrSuperiorDirectSrSharpness.value_or_default());
                     if (Ui::SliderFloat("Direct DLSS SR sharpness", &sharpness, 0.0f, 1.0f, "%.2f"))
