@@ -79,6 +79,13 @@ There is a guide for each kind of game:
 
 The setup is not signed, so Windows may warn you. [More about the setup](installer/README.md).
 
+**Video guide** by [WiNWiNTips](https://www.youtube.com/@WinWinTips55) on YouTube, who walks through the setup program:
+
+<p align="center">
+  <a href="https://youtu.be/lmv3UsBwUAk"><img src="https://i.ytimg.com/vi/lmv3UsBwUAk/maxresdefault.jpg" alt="Video guide by WiNWiNTips: Easy Installer, DLSS 5 and Frame Generation, DX11, DX12, Vulkan" width="60%"></a>
+  <br><sub>Watch on YouTube: "Easy Installer | DLSS 5 &amp; Frame Generation | DX11, DX 12, Vulkan" by WiNWiNTips. Thank you!</sub>
+</p>
+
 <details>
 <summary>Install by hand</summary>
 
