@@ -1,57 +1,113 @@
-# OptiScaler Neural Rendering
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/readme/banner-dark.png">
+    <img src="images/readme/banner-light.png" alt="OptiScaler-F5: Neural Rendering and frame generation for PC games" width="100%">
+  </picture>
+</p>
 
-A game mod that uses NVIDIA AI to change lighting, detail and colour. You can adjust the look and how much performance the effect costs.
+<p align="center">
+  <a href="https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest"><img src="https://img.shields.io/github/v/release/janblade/OptiScaler-F5-DLSSNR-Multipass?label=latest&color=12808c" alt="Latest release"></a>
+  <a href="https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases"><img src="https://img.shields.io/github/downloads/janblade/OptiScaler-F5-DLSSNR-Multipass/total?label=downloads&color=12808c" alt="Downloads"></a>
+  <a href="https://discord.gg/xzkNNwxbZu"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/janblade/OptiScaler-F5-DLSSNR-Multipass?color=12808c" alt="Licence"></a>
+</p>
 
-This is an experimental community version of OptiScaler. Results and game support vary.
+A game mod that uses NVIDIA's Neural Rendering AI to change lighting, detail and colour in PC games, and adds frame generation. You choose the look and how much performance it costs.
 
-**[Download the latest version](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest)** · [Setup guide](INSTALL-DLSSNR.md) · [What's new](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases) · [Nightly test build](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/tag/nightly) · [Discord](https://discord.gg/xzkNNwxbZu)
+This is an experimental community version of [OptiScaler](https://github.com/optiscaler/OptiScaler). Results and game support vary.
 
-## What you can change
+<p align="center">
+  <b><a href="https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest">Download</a></b> ·
+  <a href="INSTALL-DLSSNR.md">Setup guide</a> ·
+  <a href="https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases">What's new</a> ·
+  <a href="https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/tag/nightly">Nightly test build</a> ·
+  <a href="https://discord.gg/xzkNNwxbZu">Discord</a>
+</p>
 
-- Adjust the strength, lighting, detail and colour of the effect.
-- Use separate settings for skin and scenery.
-- Run the effect before or after the game's upscaling.
-- Apply NR to the finished picture to help with green noise. Works with frame generation on or off in native DirectX 12 games, including HDR.
-- Apply it more than once, with different settings each time. Extra passes cost more performance.
-- Lower the model resolution to reduce the performance cost.
-- Use Superior Scaling (Upscale Mode) to enlarge reduced-resolution NR with a private DLSS that steadies it over time (DirectX 12, NVIDIA DLSS).
-- Use the small **Compact view** of the menu, pick a [theme](docs/THEMES.md), or switch the menu to Simplified Chinese.
-- Switch plugins on or off on the **Plugins** page: see which `*.asi` plugins loaded or failed, disable one without touching the file, and turn the built-in multi frame generation unlock on per GPU family (off by default, no extra file needed). Changes apply at the next start. See [Plugins page](docs/PLUGINS.md).
+<table>
+  <tr>
+    <td width="50%"><img src="images/readme/nba-off.jpg" alt="NBA 2K27 with Neural Rendering off"></td>
+    <td width="50%"><img src="images/readme/nba-on.jpg" alt="NBA 2K27 with Neural Rendering on"></td>
+  </tr>
+  <tr>
+    <td align="center">Neural Rendering off</td>
+    <td align="center">Neural Rendering on</td>
+  </tr>
+</table>
 
-## What you need
+<p align="center"><sub>CAPTION: game, card, settings, version. Same frame, not edited.</sub></p>
 
-An NVIDIA RTX 20, 30, 40 or 50-series GPU and a supported 64-bit game. Older cards can be much slower.
+## What it does
 
-Download the NVIDIA model file, `nvngx_dlssnr.dll`, separately. The file you need depends on your GPU. The [setup guide](INSTALL-DLSSNR.md#choose-the-correct-runtime) explains which one to use and how to check it.
+**Neural Rendering, your way.** Set the strength, lighting, detail and colour. Use separate settings for skin and scenery. Run it before or after the game's upscaling, or on the finished picture. Apply it more than once with different settings, and lower the model resolution when it costs too much.
+
+**Games without DLSS.** Many DirectX 11 and Vulkan games, and emulators, have no upscaler to hook into. There OptiScaler-F5 estimates motion from the finished picture itself (**Optical F5Low**), so Neural Rendering and frame generation still work.
+
+**Frame generation.** **F5Low** is our own frame generation, up to 6x, on NVIDIA cards. OptiScaler's FSR, XeFG and DLSS frame generation outputs are here too. [How to turn it on](docs/F5LOW-FRAME-GENERATION.md).
+
+**A menu that fits.** A small **Compact view** with the settings used most, five [themes](docs/THEMES.md) (or your own), a [Plugins page](docs/PLUGINS.md), and Simplified Chinese.
+
+<p align="center">
+  <img src="images/readme/themes.png" alt="The Compact view in the Tech, Deep Space, Grimoire, Street and White Armour themes" width="100%">
+  <br><sub>The Compact view in the five themes that come with it (drawn by the theme preview tool, with sample values).</sub>
+</p>
+
+## Works with
+
+| | NVIDIA RTX 20, 30, 40, 50 | AMD and Intel |
+|---|---|---|
+| Neural Rendering | Yes | Experimental, with the optional vendor-neutral file |
+| F5Low frame generation | Yes | No |
+
+There is a guide for each kind of game:
+
+| Game uses | Guide |
+|---|---|
+| DirectX 12 | [Setup guide](INSTALL-DLSSNR.md) |
+| DirectX 11, 64-bit | [Games without DLSS](docs/SETUP-DX11.md) |
+| Vulkan, emulators | [Vulkan games and emulators](docs/SETUP-VULKAN.md) |
+| dxvk | [dxvk](docs/SETUP-DXVK.md) |
+
+64-bit games only. Older cards can be much slower. Avoid anti-cheat-protected multiplayer games.
 
 ## Install on Windows
 
-**The easy way:** download `OptiScaler-F5-Setup.exe` from the [latest release](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest) and run it. It gets the release and the model file for your card, shows every change first, backs up what it replaces, and can remove everything again. It is not signed, so Windows may warn you. [More about the setup](installer/README.md).
+1. Download `OptiScaler-F5-Setup.exe` from the [latest release](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest) and run it.
+2. Pick your game. The setup gets the release and the model file for your card, shows every change first, and backs up what it replaces. It can remove everything again.
+3. Start the game, select DLSS, and press **Insert** to open the menu. Enable Neural Rendering and start with one pass.
 
-By hand:
+The setup is not signed, so Windows may warn you. [More about the setup](installer/README.md).
+
+<details>
+<summary>Install by hand</summary>
 
 1. Close the game and back up any existing mod files.
 2. Download the release ZIP and extract **all files** beside the game's executable.
-3. Add the model file described above to the same folder.
+3. Add the NVIDIA model file, `nvngx_dlssnr.dll`, to the same folder. It is a separate download and depends on your card: see [which one to use](INSTALL-DLSSNR.md#choose-the-correct-runtime).
 4. Run `setup_windows.bat` and choose **NVIDIA** when asked.
 5. Start the game, select DLSS, then press **Insert** to open OptiScaler. Enable Neural Rendering and start with one pass.
 
-See the [setup guide](INSTALL-DLSSNR.md) for game-specific steps and troubleshooting.
+</details>
 
 ## Keep in mind
 
 - Neural Rendering costs performance and can cause flicker or other visual problems. Using it before Ray Reconstruction is still experimental.
-- The optional **hybrid mode** is for RTX 50 GPUs. Its files are included. Loading may pause the game and look like a freeze; please wait.
-- Avoid anti-cheat-protected multiplayer games.
-- On Radeon, the package includes an optional [FSR 4 shader override installer](docs/FSR4-OVERRIDES.md). It downloads the GPU-appropriate prebuilt DLL (`exact`, `lossy`, `lite` or `lite-lossy`) with SHA-256 checking and a reversible backup. Single-player games only; not for RX 9000.
+- The optional **hybrid mode** is for RTX 50 cards. Loading may pause the game and look like a freeze; please wait.
+- On Radeon, the package includes an optional [FSR 4 shader override installer](docs/FSR4-OVERRIDES.md). Single-player games only; not for RX 9000.
 
-For frame generation, see the [setup notes](docs/DLSS-FRAME-GENERATION.md). More setup guides: [ReShade](docs/SETUP-RESHADE.md) · [Vulkan games and emulators](docs/SETUP-VULKAN.md) · [dxvk](docs/SETUP-DXVK.md) · [DirectX 11 games without DLSS](docs/SETUP-DX11.md). For bugs, [open an issue](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/issues) with your game, GPU, settings and `OptiScaler.log`. For questions and help, join the [Discord server](https://discord.gg/xzkNNwxbZu).
+## Help and guides
+
+[Troubleshooting](TROUBLESHOOTING.md) · [Frame generation files](docs/DLSS-FRAME-GENERATION.md) · [ReShade](docs/SETUP-RESHADE.md) · [Plugins](docs/PLUGINS.md) · [Themes](docs/THEMES.md)
+
+For bugs, [open an issue](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/issues) with your game, card, settings and `OptiScaler.log`. For questions, join the [Discord server](https://discord.gg/xzkNNwxbZu).
 
 ## Credits
 
 Built on [OptiScaler](https://github.com/optiscaler/OptiScaler) and [Dagherbou's Neural Rendering fork](https://github.com/Dagherbou/OptiScaler_DLSSNR), with colour processing from [RenoDX](https://github.com/clshortfuse/renodx).
 
 [Full credits](docs/CREDITS.md) · [Licence](LICENSE) · [OptiScaler documentation](https://github.com/optiscaler/OptiScaler/wiki)
+
+This project is not affiliated with NVIDIA, Intel or AMD. No NVIDIA model files are included.
 
 ## Support
 
