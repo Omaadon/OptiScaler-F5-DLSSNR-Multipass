@@ -43,7 +43,7 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 
 **Games without DLSS.** Many DirectX 11 and Vulkan games, and emulators, have no upscaler to hook into. There OptiScaler-F5 estimates motion from the finished picture itself (**Optical F5Low**), so Neural Rendering and frame generation still work.
 
-**Frame generation.** **F5Low** is our own frame generation, up to 6x, on NVIDIA cards. OptiScaler's FSR, XeFG and DLSS frame generation outputs are here too. [How to turn it on](docs/F5LOW-FRAME-GENERATION.md).
+**Frame generation.** **F5Low** is our own frame generation, up to 6x, on NVIDIA cards. The FSR, XeFG and DLSS frame generation outputs of upstream OptiScaler are still there; those are their work, not ours. [How to turn it on](docs/F5LOW-FRAME-GENERATION.md).
 
 **A menu that fits.** A small **Compact view** with the settings used most, five [themes](docs/THEMES.md) (or your own), a [Plugins page](docs/PLUGINS.md), and Simplified Chinese.
 
@@ -57,7 +57,8 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 | | NVIDIA RTX 20, 30, 40, 50 | AMD and Intel |
 |---|---|---|
 | Neural Rendering | Yes | Experimental and little tested, with the optional vendor-neutral file |
-| F5Low frame generation | Yes | No |
+| F5Low frame generation (ours) | Yes | No |
+| XeFG and FSR frame generation (from OptiScaler) | Yes | Yes, not tested by us on these cards |
 
 There is a guide for each kind of game:
 
