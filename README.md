@@ -60,21 +60,12 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 | F5Low frame generation (ours) | Yes | No |
 | XeFG and FSR frame generation (from OptiScaler) | Yes | Yes |
 
-There is a guide for each kind of game:
-
-| Game uses | Guide |
-|---|---|
-| DirectX 12 | [Setup guide](INSTALL-DLSSNR.md) |
-| DirectX 11, 64-bit | [DirectX 11 games](docs/SETUP-DX11.md) |
-| Vulkan, emulators | [Vulkan games and emulators](docs/SETUP-VULKAN.md) |
-| dxvk | [dxvk](docs/SETUP-DXVK.md) |
-
 64-bit games only. Older cards can be much slower. Avoid anti-cheat-protected multiplayer games.
 
 ## Install on Windows
 
 1. Download `OptiScaler-F5-Setup.exe` from the [latest release](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest) and run it.
-2. Pick your game and its kind (DirectX 12, DirectX 11, Vulkan or dxvk). The setup can download the release and the model file for your card. It shows every change first, backs up what it replaces, and can take OptiScaler-F5 out again.
+2. Pick your game and its kind: DirectX 12, DirectX 11, Vulkan or dxvk, each with its own preset. The setup can download the release and the model file for your card. It shows every change first, backs up what it replaces, and can take OptiScaler-F5 out again.
 3. Start the game and press **Insert** to open the menu. If the game has DLSS, select it in the game first. Enable Neural Rendering and start with one pass.
 
 The setup is not signed, so Windows may warn you. [More about the setup](installer/README.md).
@@ -94,6 +85,15 @@ The setup is not signed, so Windows may warn you. [More about the setup](install
 3. Add the NVIDIA model file, `nvngx_dlssnr.dll`, to the same folder. It is a separate download and depends on your card: see [which one to use](INSTALL-DLSSNR.md#choose-the-correct-runtime).
 4. Run `setup_windows.bat` and choose **NVIDIA** when asked.
 5. Start the game, select DLSS, then press **Insert** to open OptiScaler. Enable Neural Rendering and start with one pass.
+
+The setup program has a preset for each of these. By hand, each kind of game has its own guide:
+
+| Game uses | Guide |
+|---|---|
+| DirectX 12 | [Setup guide](INSTALL-DLSSNR.md) |
+| DirectX 11, 64-bit | [DirectX 11 games](docs/SETUP-DX11.md) |
+| Vulkan, emulators | [Vulkan games and emulators](docs/SETUP-VULKAN.md) |
+| dxvk | [dxvk](docs/SETUP-DXVK.md) |
 
 </details>
 
