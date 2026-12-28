@@ -69,6 +69,7 @@ NVSDK_NGX_Handle* feature = nullptr;
 VkEvent created = VK_NULL_HANDLE;
 unsigned waited = 0, failures = 0;
 unsigned wantedPreset = 0, actualPreset = 0;
+uint32_t builtDlss = 0; // the DLSS version read at creation
 uint32_t builtW = 0, builtH = 0;
 bool builtInverted = false;
 std::atomic<bool> srUnavailable { false }; // no usable NGX DLSS SR here: not tried again until Superior is selected again
@@ -473,12 +474,22 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
     // NGX's start has loaded the DLSS by now. `preset` stays the choice (wantedPreset, what a settings change is
     // compared with); what is asked for and what runs follow from this DLSS's version (the D3D12 CreateTemporal rule).
     const uint32_t dlss = NVNGXProxy::LoadedDlssSnippetVersion();
-    const unsigned asked = Sup::RunnablePreset(dlss, preset);
+    builtDlss = dlss;
+    const unsigned asked = Sup::RunnablePreset(dlss, preset, choice.cnn);
     const unsigned running = Sup::RunningPreset(dlss, asked);
-    if (asked != preset || running != preset)
-        LOG_INFO("DLSS-NR Vulkan Superior Scaling: DLSS {}.{}.{}: preset {} wanted, {} asked for, {} runs (0 = its "
-                 "default)",
-                 dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu, preset, asked, running);
+    LOG_INFO("DLSS-NR Vulkan Superior Scaling: DLSS {}: preset {} wanted, {} asked for, {} expected to run (0 = its "
+             "default)",
+             Sup::DlssVersionText(dlss), preset, asked, running);
+    if (dlss == 0)
+    {
+        static std::once_flag unknown;
+        std::call_once(unknown,
+                       []
+                       {
+                           LOG_WARN("DLSS-NR Vulkan Superior Scaling: the DLSS version cannot be read; the model check "
+                                    "is off");
+                       });
+    }
 
     // Every pass it dispatches is built now: one that will not build is a private DLSS that cannot be made, said here.
     {
@@ -558,7 +569,7 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
         if (feature != nullptr)
             parkedFeatures.push_back(feature);
         feature = nullptr;
-        // A runtime without the requested preset (newer 310.x DLLs dropped the CNN presets A-E): its default.
+        // The DLSS refused the creation with that hint: once more with its default.
         LOG_WARN("DLSS-NR Vulkan Superior Scaling: private DLSS preset {} unavailable ({:X}); using the runtime's default "
                  "preset", asked, (unsigned) result);
         actualPreset = 0;
@@ -771,7 +782,7 @@ void UpdateResident(VkCommandBuffer cmd, const Frame& in)
     if (!resident.attempted)
     {
         resident.attempted = true;
-        if (!Sup::WantsResidentCnnE(NVNGXProxy::LoadedDlssSnippetVersion(), actualPreset))
+        if (!Sup::WantsResidentCnnE(builtDlss, actualPreset))
             return;
         if (NVNGXProxy::VULKAN_AllocateParameters()(&resident.params) != NVSDK_NGX_Result_Success ||
             resident.params == nullptr)
@@ -1053,7 +1064,7 @@ OwnedImage* Step(VkCommandBuffer cmd, const Config& cfg, const Frame& in, OwnedI
         phase = Phase::Ready;
         resetNext = true;
         LOG_INFO("DLSS-NR Vulkan Superior Scaling: private DLSS preset {} ready", actualPreset);
-        Say(Sup::RunningPresetNote(wantedPreset, actualPreset));
+        Say(Sup::StandingNote(true, wantedPreset, actualPreset));
     }
 
     // ---- Ready: encode, (field), evaluate, decode ----
@@ -1187,6 +1198,9 @@ OwnedImage* Step(VkCommandBuffer cmd, const Config& cfg, const Frame& in, OwnedI
         return nullptr;
     }
 
+    // A failed frame's line is over: back to what stands
+    if (failures != 0)
+        Say(Sup::StandingNote(phase == Phase::Ready, wantedPreset, actualPreset));
     failures = 0;
     resetNext = false;
     Transition(cmd, carrier, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

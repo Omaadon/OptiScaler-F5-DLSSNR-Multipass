@@ -6039,7 +6039,13 @@ static void RenderOutputPage(Config* config, float menuResScale, const NrCommon&
                         "Direct DLSS SR only. Adds a little local contrast taken from the game's own picture at screen "
                         "size, kept away from edges. 0 (default) adds nothing.");
                     const auto direct = DlssNr::SuperiorScaling::DirectSr();
-                    if (direct.running)
+                    // Preset 0: the DLSS refused the model asked for and runs its own
+                    if (direct.running && direct.preset == 0)
+                        ImGui::TextWrapped(
+                            "Direct DLSS SR is running: %ux%u to %ux%u, DLSS's own default model. Picture shift: %s.",
+                            direct.workW, direct.workH, direct.outW, direct.outH,
+                            Tr(DlssNr::SuperiorScaling::JitterWhyText(direct.jitter)));
+                    else if (direct.running)
                         ImGui::TextWrapped(
                             "Direct DLSS SR is running: %ux%u to %ux%u, DLSS model %u. Picture shift: %s.",
                             direct.workW, direct.workH, direct.outW, direct.outH, direct.preset,

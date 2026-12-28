@@ -620,12 +620,17 @@ class NVNGXProxy
 
         modules.resize(std::min<size_t>(modules.size(), needed / sizeof(HMODULE)));
 
+        // [Libraries] NvngxDlssPath may name a file of any name
+        std::wstring configured;
+        if (const auto& library = Config::Instance()->NVNGX_DLSS_Library; library.has_value())
+            configured = std::filesystem::path(library.value()).filename().wstring();
+
         uint32_t highest = 0;
         for (const auto module : modules)
         {
             wchar_t path[1024] {};
             if (GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) == 0 ||
-                !DlssNr::SuperiorScaling::IsDlssSrModulePath(path))
+                !DlssNr::SuperiorScaling::IsDlssSrModulePath(path, configured))
                 continue;
 
             const auto version = (PFN_NVSDK_NGX_GetSnippetVersion) KernelBaseProxy::GetProcAddress_()(

@@ -3,19 +3,22 @@
 // The table in DlssNr_SuperiorScaling.h (PresetAvailable) comes from this, and after the three hints it checks that
 // table against the DLSS: what RunnablePreset asks for must be what RunningPreset says the DLSS's log reports.
 //
-//   dlss_presets <installed _nvngx.dll> <folder holding your own nvngx_dlss.dll>
+//   dlss_presets <installed _nvngx.dll> <folder holding your own nvngx_dlss.dll> <log folder>
 //
-// Reads the DLSS in place: nothing is copied, downloaded or injected into a game. NGX writes its own logs into the
-// working directory, so run it from an empty one.
+// Reads the DLSS in place: nothing is copied, downloaded or injected into a game. ngx.log and whatever NGX writes go
+// into the log folder. Exit code: 0 the rule agrees, 2 it differs, 3 not measured (no DLSS version, a failed creation
+// or no model line in the log), 1 the probe could not run (more than one DLSS SR loaded included).
 //   cl /std:c++20 /EHsc /O2 /I external/nvngx_dlss_sdk tools/dlss_presets/dlss_presets.cpp d3d12.lib dxgi.lib
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <psapi.h>
 #include <wrl/client.h>
 #include <nvsdk_ngx.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include "../../OptiScaler/dlssnr/DlssNr_SuperiorScaling.h"
@@ -36,13 +39,14 @@ template <class T> static T proc(HMODULE m, const char* name)
 
 // The preset letter the DLSS's last DLAA line named (0: it wrote none).
 static char g_reported = 0;
+static std::filesystem::path g_logFolder;
 
 // The lines that say which snippet was loaded and which preset runs; everything goes to ngx.log.
 static void NVSDK_CONV NgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature)
 {
     static FILE* log = nullptr;
     if (!log)
-        fopen_s(&log, "ngx.log", "w");
+        _wfopen_s(&log, (g_logFolder / L"ngx.log").c_str(), L"w");
     if (log)
     {
         std::fputs(message, log);
@@ -60,22 +64,39 @@ static void NVSDK_CONV NgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSD
         std::printf("  log: %s%s", message, std::strchr(message, '\n') ? "" : "\n");
 }
 
+// The version of the loaded DLSS SR, found as OptiScaler finds it. Two of them would leave it open which one the log's
+// lines are from, so that fails the run.
 static unsigned Loaded(const char* when)
 {
-    const HMODULE snippet = GetModuleHandleW(L"nvngx_dlss.dll");
-    using Version = unsigned (*)();
-    const auto version = snippet ? reinterpret_cast<Version>(GetProcAddress(snippet, "NVSDK_NGX_GetSnippetVersion"))
-                                 : nullptr;
-    const unsigned v = version ? version() : 0u;
-    std::printf("module %s: %s, snippet version %u.%u.%u\n", when, snippet ? "loaded" : "not loaded", v >> 16,
-                (v >> 8) & 0xffu, v & 0xffu);
-    return v;
+    HMODULE modules[1024];
+    DWORD needed = 0;
+    expect(EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed) != 0, "module list");
+    expect(needed <= sizeof(modules), "too many modules");
+
+    unsigned found = 0, count = 0;
+    for (DWORD i = 0; i < needed / sizeof(HMODULE); ++i)
+    {
+        wchar_t path[1024] {};
+        if (!GetModuleFileNameW(modules[i], path, 1024) || !Sup::IsDlssSrModulePath(path))
+            continue;
+        using Version = unsigned (*)();
+        const auto version = reinterpret_cast<Version>(GetProcAddress(modules[i], "NVSDK_NGX_GetSnippetVersion"));
+        found = version ? version() : 0u;
+        ++count;
+        std::printf("module %s: %ls, snippet version %s\n", when, path, Sup::DlssVersionText(found).c_str());
+    }
+    if (!count)
+        std::printf("module %s: no DLSS SR loaded\n", when);
+    expect(count <= 1, "more than one DLSS SR module is loaded");
+    return found;
 }
 
 int wmain(int argc, wchar_t** argv)
 try
 {
-    expect(argc == 3, "usage: dlss_presets <_nvngx.dll> <nvngx_dlss.dll folder>");
+    expect(argc == 4, "usage: dlss_presets <_nvngx.dll> <nvngx_dlss.dll folder> <log folder>");
+    g_logFolder = argv[3];
+    std::filesystem::create_directories(g_logFolder);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     HMODULE module = LoadLibraryW(argv[1]);
     expect(module != nullptr, "LoadLibrary _nvngx.dll");
@@ -110,7 +131,7 @@ try
     info.LoggingInfo.LoggingCallback = NgxLog;
     info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
     info.LoggingInfo.DisableOtherLoggingSinks = true;
-    expect(init(0x24480451, L".", device.Get(), NVSDK_NGX_Version_API, &info) == NVSDK_NGX_Result_Success, "NGX init");
+    expect(init(0x24480451, g_logFolder.c_str(), device.Get(), NVSDK_NGX_Version_API, &info) == NVSDK_NGX_Result_Success, "NGX init");
     const unsigned dlss = Loaded("after NGX init");
 
     ComPtr<ID3D12CommandQueue> queue;
@@ -128,6 +149,7 @@ try
     UINT64 serial = 0;
 
     // Superior's Residual DLAA creation at 1280x720 (Pipeline.inl SetCreationParameters) with this preset hinted.
+    // True when the feature was created and the DLSS's log named a model for it
     const auto Hint = [&](unsigned value)
     {
         g_reported = 0;
@@ -159,29 +181,45 @@ try
         if (feature)
             release(feature);
         destroy(p);
+        return result == NVSDK_NGX_Result_Success && g_reported != 0;
     };
     const auto Letter = [](unsigned preset) { return preset ? char('A' + preset - 1) : '-'; };
 
+    int unmeasured = 0;
     for (const unsigned preset : { Sup::CnnD, Sup::CnnE, Sup::TransformerK })
     {
         std::printf("== hint %c\n", Letter(preset));
-        Hint(preset);
+        const bool measured = Hint(preset);
+        if (!measured)
+            std::printf("  NOT MEASURED\n");
+        unmeasured += !measured;
     }
 
+    // Each choice as Superior makes it: the wanted model, and the CNN that stands in for the Transformer
+    constexpr unsigned kChoices[][2] = { { Sup::CnnD, Sup::CnnD },
+                                         { Sup::CnnE, Sup::CnnE },
+                                         { Sup::TransformerK, Sup::CnnD },
+                                         { Sup::TransformerK, Sup::CnnE } };
     int wrong = 0;
-    for (const unsigned wanted : { Sup::CnnD, Sup::CnnE, Sup::TransformerK })
+    for (const auto& [wanted, cnn] : kChoices)
     {
-        const unsigned asked = Sup::RunnablePreset(dlss, wanted), running = Sup::RunningPreset(dlss, asked);
-        std::printf("== rule: wanted %c, asks %c, says running %c\n", Letter(wanted), Letter(asked), Letter(running));
-        Hint(asked);
+        const unsigned asked = Sup::RunnablePreset(dlss, wanted, cnn), running = Sup::RunningPreset(dlss, asked);
+        std::printf("== rule: wanted %c (CNN %c), asks %c, expects %c\n", Letter(wanted), Letter(cnn), Letter(asked),
+                    Letter(running));
+        if (!Hint(asked) || !dlss)
+        {
+            std::printf("  NOT MEASURED\n");
+            ++unmeasured;
+            continue;
+        }
         // running 0 (the DLSS's own default): the DLSS must not have taken the hint.
-        const bool ok = !g_reported || (running ? g_reported == Letter(running) : g_reported != Letter(asked));
-        std::printf("  %s: the DLSS reports %c\n", ok ? "agrees" : "DIFFERS", g_reported ? g_reported : '?');
+        const bool ok = running ? g_reported == Letter(running) : g_reported != Letter(asked);
+        std::printf("  %s: the DLSS reports %c\n", ok ? "agrees" : "DIFFERS", g_reported);
         wrong += !ok;
     }
-    std::printf("rule %s\n", wrong ? "DIFFERS" : "agrees");
+    std::printf("rule %s\n", wrong ? "DIFFERS" : unmeasured ? "NOT MEASURED" : "agrees");
     CloseHandle(event);
-    return wrong ? 2 : 0;
+    return wrong ? 2 : unmeasured ? 3 : 0;
 }
 catch (const std::exception& e)
 {

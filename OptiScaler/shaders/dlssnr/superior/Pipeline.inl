@@ -95,6 +95,9 @@ struct Generation
     // the generation's life; a mode switch drops it (selectionChanged in Begin) and builds a new one.
     bool directSr = false, directSrPerf = false;
     unsigned actualPreset = 0;
+    // The CNN that runs if the Transformer is wanted and the DLSS has none; the DLSS version read at creation.
+    unsigned cnnPick = DlssNr::SuperiorScaling::CnnD;
+    uint32_t dlssVersion = 0;
     Private::Fade presetFade;
     std::shared_ptr<ResidentCnn> resident;
     std::unique_ptr<MotionProbe> motionProbe;
@@ -527,22 +530,28 @@ Created CreateTemporal(Generation& g, DlssNr_Dx12& shader, ID3D12GraphicsCommand
     // NGX's start has loaded the DLSS by now. g.preset stays the choice (what a settings change is compared with);
     // what is asked for and what runs follow from this DLSS's version.
     const uint32_t dlss = NVNGXProxy::LoadedDlssSnippetVersion();
-    const unsigned asked = DlssNr::SuperiorScaling::RunnablePreset(dlss, g.preset);
+    g.dlssVersion = dlss;
+    const unsigned asked = DlssNr::SuperiorScaling::RunnablePreset(dlss, g.preset, g.cnnPick);
     if (g.directSr)
         LOG_INFO("Superior Scaling: creating private DLSS preset {} for Direct DLSS SR, {}x{} -> {}x{}", asked, w, h,
                  g.width, g.height);
     else
         LOG_INFO("Superior Scaling: creating private DLSS preset {}", asked);
     const unsigned running = DlssNr::SuperiorScaling::RunningPreset(dlss, asked);
-    if (asked != g.preset || running != g.preset)
-        LOG_INFO("Superior Scaling: DLSS {}.{}.{}: preset {} wanted, {} asked for, {} runs (0 = its default)",
-                 dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu, g.preset, asked, running);
+    LOG_INFO("Superior Scaling: DLSS {}: preset {} wanted, {} asked for, {} expected to run (0 = its default)",
+             DlssNr::SuperiorScaling::DlssVersionText(dlss), g.preset, asked, running);
+    if (dlss == 0)
+    {
+        static std::once_flag unknown;
+        std::call_once(unknown, []
+                       { LOG_WARN("Superior Scaling: the DLSS version cannot be read; the model check is off"); });
+    }
     Record(cmd);
     auto result = CreateFeature(g.parameters, g.feature, cmd, asked);
     g.actualPreset = running;
     if (result != NVSDK_NGX_Result_Success || !g.feature)
     {
-        // A runtime without the requested preset (newer 310.x DLLs dropped the CNN presets A-E): its default.
+        // The DLSS refused the creation with that hint: once more with its default.
         static std::once_flag once;
         std::call_once(once, [&]
                        { LOG_WARN("Superior Scaling: private DLSS preset {} unavailable ({:X}); using the runtime's "
@@ -755,9 +764,9 @@ ID3D12Resource* Stabilize(Generation& g, DlssNr_Dx12& shader, ID3D12GraphicsComm
     // Transformer reuses one disocclusion field for the bias before DLSS and the repair after it. CNN keeps its
     // D/E route without allocating or dispatching the ghost field; its steady-state cost stays unchanged.
     // Direct DLSS SR still hands K the bias mask before the evaluate; the repair after it works on a Model-resolution
-    // carrier and Direct DLSS SR's output is the output size, so there is none (the cheaper variant runs CNN D without any).
-    const bool repair = g.directSr ? DlssNr::SuperiorScaling::DirectSrNeedsGhostField(g.actualPreset, g.directSrPerf)
-                                   : DlssNr::SuperiorScaling::NeedsGhostField(g.actualPreset);
+    // carrier and Direct DLSS SR's output is the output size, so there is none. It follows the model that runs: the
+    // cheaper variant asks for a CNN and has no field, unless the DLSS has none and runs the Transformer.
+    const bool repair = DlssNr::SuperiorScaling::NeedsGhostField(g.actualPreset);
     ID3D12Resource* bias = repair ? GhostBiasMask(g, shader, cmd, temporalDepth, proxy, answer, frame,
                                                 reset || g.reset, packedDepthPrecision)
                                  : nullptr;
@@ -925,6 +934,7 @@ Began Begin(DlssNr_Dx12& shader, ID3D12GraphicsCommandList* cmd, ID3D12Device* d
         if (layout)
             g.layout = *layout;
         g.preset = preset;
+        g.cnnPick = wantDirectSr ? DirectSrPreset(CnnPreference, directSrPerf) : PresetChoice().cnn;
     }
     auto& g = *state.current;
     // Allocator tracking (an earlier retire of the private DLSS) while one is wanted, exists or retires. A session only
@@ -1014,7 +1024,7 @@ Began Begin(DlssNr_Dx12& shader, ID3D12GraphicsCommandList* cmd, ID3D12Device* d
         }
         g.waitedFrames = UINT_MAX;
         LOG_INFO("Superior Scaling: private DLSS preset {} ready after submission", g.actualPreset);
-        Say(DlssNr::SuperiorScaling::RunningPresetNote(g.preset, g.actualPreset));
+        Say(DlssNr::SuperiorScaling::StandingNote(true, g.preset, g.actualPreset));
     }
     if (!g.directSr)
         UpdateResidentCnn(g, cmd, frame);

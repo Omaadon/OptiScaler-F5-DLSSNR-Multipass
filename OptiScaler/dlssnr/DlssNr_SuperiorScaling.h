@@ -52,7 +52,8 @@ inline float GuidedRange(float scale)
 // device or runtime). Recreating resources must not unlatch it.
 struct PrivatePresetChoice
 {
-    unsigned preference = 0, selected = CnnD;
+    // cnn: what a CNN preference would pick at the same scale, for a Transformer wanted from a DLSS that has none.
+    unsigned preference = 0, selected = CnnD, cnn = CnnD;
     float manualScale = 0.f;
     bool automatic = false, valid = false;
     unsigned Select(unsigned saved, bool isAuto, float configuredScale, float effectiveScale)
@@ -65,6 +66,7 @@ struct PrivatePresetChoice
             automatic = isAuto;
             manualScale = configuredScale;
             selected = PrivatePreset(wanted, GuidedRange(effectiveScale));
+            cnn = PrivatePreset(CnnPreference, GuidedRange(effectiveScale));
             valid = true;
         }
         return selected;
@@ -82,44 +84,61 @@ constexpr uint32_t DlssVersion(unsigned major, unsigned minor, unsigned patch)
     return (major << 16) | (minor << 8) | patch;
 }
 // PresetAvailable's table. "measured": the DLSS's own NGX log named the preset that ran (tools/dlss_presets; run it on
-// every new DLSS version). "cautious": not measured. A preset wrongly taken to be there runs something else unnoticed
-// (the Transformer without its field under a CNN's name); one wrongly taken to be missing only costs the D/E switch.
+// every new DLSS version). "assumed": not measured. From 310.4 on, a preset wrongly taken to be there runs something
+// else unnoticed (the Transformer without its field under a CNN's name) while one wrongly taken to be missing only
+// costs the D/E switch, so an assumed row says no when in doubt.
 //
-//   version                   D    E    K    source
-//   3.1.30, 3.5.0             yes  no   no   measured
-//   3.7 to below 310          yes  yes  no   cautious (E arrived with 3.7)
-//   310.0 to 310.3            no   no   yes  cautious
-//   310.4.0                   no   no   yes  measured
-//   310.4.x, 310.5.x          no   no   yes  cautious
-//   310.6.0, .7.0, .8.0       no   yes  yes  measured
-//   310.9.0                   yes  yes  yes  measured
-//   310.9.1, 310.9.16         no   yes  yes  measured
-//   any other 310.6 and up    no   yes  yes  cautious, newer versions too
-//   not known (0)             yes  yes  yes  as before this rule existed
+//   version                        D    E    K    source
+//   below 3.1.30                   yes  no   no   assumed (2.2.6's log names no preset)
+//   3.1.30, 3.5.0                  yes  no   no   measured
+//   3.5.1 to 3.6                   yes  no   no   assumed
+//   3.7 to below 310               yes  yes  no   assumed, no such DLSS found (E arrived with 3.7)
+//   310.0 to 310.3                 handled as not known, see below
+//   310.4.0                        no   no   yes  measured
+//   310.4.1 and up, 310.5.x        no   no   yes  assumed
+//   310.5.2                        yes  yes  yes  measured
+//   310.6.0, .7.0, .8.0            no   yes  yes  measured
+//   310.9.0                        yes  yes  yes  measured
+//   310.9.1, 310.9.16              no   yes  yes  measured
+//   any other 310.6 and up         no   yes  yes  assumed, newer versions too
+//   not known (0), 310.0 to 310.3  yes  yes  yes  as before this rule existed
+//
+// 310.0 to 310.3: the SDK of that time (external/nvngx_dlss_sdk/nvsdk_ngx_defs.h) lists D and E as usable and K as not,
+// which is the opposite of what 310.4 and later do. Nothing measured them, so the rule stays out of their way.
 constexpr bool PresetAvailable(uint32_t version, unsigned preset)
 {
-    if (version == 0u)
+    if (version == 0u || (version >= DlssVersion(310, 0, 0) && version < DlssVersion(310, 4, 0)))
         return true;
     const bool transformerEra = version >= DlssVersion(310, 0, 0);
     if (preset == CnnD)
-        return !transformerEra || version == DlssVersion(310, 9, 0);
+        return !transformerEra || version == DlssVersion(310, 5, 2) || version == DlssVersion(310, 9, 0);
     if (preset == CnnE)
-        return transformerEra ? version >= DlssVersion(310, 6, 0) : version >= DlssVersion(3, 7, 0);
+    {
+        if (!transformerEra)
+            return version >= DlssVersion(3, 7, 0);
+        return version >= DlssVersion(310, 6, 0) || version == DlssVersion(310, 5, 2);
+    }
     if (preset == TransformerK)
         return transformerEra;
     return true;
 }
-// The preset to ask the DLSS for. A CNN that is not there: D becomes E, and either becomes the Transformer where that
-// is what would run anyway. With neither, the wish stands and the DLSS runs its default.
-constexpr unsigned RunnablePreset(uint32_t version, unsigned wanted)
+// The preset to ask the DLSS for. cnnPick is the CNN (D or E) this run would have used under a CNN preference: it is
+// what runs when the Transformer is wanted from a DLSS that has none. A CNN that is not there: the other CNN under
+// the same name, or the Transformer where that is what would run anyway (D to E first).
+constexpr unsigned RunnablePreset(uint32_t version, unsigned wanted, unsigned cnnPick)
 {
     if (wanted == NoPrivateDlss || PresetAvailable(version, wanted))
         return wanted;
-    if (wanted == CnnD && PresetAvailable(version, CnnE))
+    const unsigned cnn = wanted == TransformerK ? cnnPick : wanted;
+    if (PresetAvailable(version, cnn))
+        return cnn;
+    if (cnn == CnnD && PresetAvailable(version, CnnE))
         return CnnE;
-    return PresetAvailable(version, TransformerK) ? TransformerK : wanted;
+    if (PresetAvailable(version, TransformerK))
+        return TransformerK;
+    return PresetAvailable(version, CnnD) ? CnnD : cnn;
 }
-// The preset that runs when `asked` is hinted: 0 (the DLSS's default, unknown to us) where it is not there.
+// The preset expected to run when `asked` is hinted: 0 (the DLSS's default, unknown to us) where it is not there.
 constexpr unsigned RunningPreset(uint32_t version, unsigned asked)
 {
     return PresetAvailable(version, asked) ? asked : 0u;
@@ -130,31 +149,53 @@ constexpr bool WantsResidentCnnE(uint32_t version, unsigned running)
 {
     return running == CnnD && PresetAvailable(version, CnnE);
 }
-// Whether a loaded module's file is a DLSS SR: the dll by its own name (the game's, or the ini's override), or a file
-// of any name in the driver's download folders (models\dlss\versions, models\dlss_override\versions). Not DLSS-D or -G.
-inline bool IsDlssSrModulePath(std::wstring_view path)
+// A DLSS SR version for the log.
+inline std::string DlssVersionText(uint32_t version)
 {
-    std::wstring p(path);
-    for (auto& c : p)
-        c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
+    if (version == 0u)
+        return "unknown";
+    return std::to_string(version >> 16) + "." + std::to_string((version >> 8) & 0xffu) + "." +
+           std::to_string(version & 0xffu);
+}
+// Whether a loaded module's file is a DLSS SR: the dll by its own name, the file [Libraries] NvngxDlssPath names
+// (configuredName, a file name without folders; it may be called anything), or a file in the driver's download folders
+// (models\dlss\versions, models\dlss_override\versions). Any other nvngx_*.dll (DLSS-D, DLSS-G) is not one.
+inline bool IsDlssSrModulePath(std::wstring_view path, std::wstring_view configuredName = {})
+{
+    const auto lower = [](std::wstring_view text)
+    {
+        std::wstring s(text);
+        for (auto& c : s)
+            c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
+        return s;
+    };
+    const std::wstring p = lower(path);
     const auto slash = p.find_last_of(L'\\');
-    if (std::wstring_view(p).substr(slash == std::wstring::npos ? 0 : slash + 1) == L"nvngx_dlss.dll")
+    const std::wstring_view name = std::wstring_view(p).substr(slash == std::wstring::npos ? 0 : slash + 1);
+    if (name == L"nvngx_dlss.dll" || (!configuredName.empty() && name == lower(configuredName)))
         return true;
+    if (name.size() >= 10 && name.substr(0, 6) == L"nvngx_" && name.substr(name.size() - 4) == L".dll")
+        return false;
     return p.find(L"\\dlss\\versions\\") != std::wstring::npos ||
            p.find(L"\\dlss_override\\versions\\") != std::wstring::npos;
 }
-// The status line once the private DLSS is ready: empty when the chosen model runs.
+// The status line once the private DLSS is ready: empty when the chosen model runs, and when one CNN stands in for the
+// other (the menu only knows "CNN", so the log has that).
 inline const char* RunningPresetNote(unsigned chosen, unsigned running)
 {
-    if (running == chosen)
+    const auto isCnn = [](unsigned preset) { return preset == CnnD || preset == CnnE; };
+    if (running == chosen || (isCnn(chosen) && isCnn(running)))
         return "";
-    if (chosen == CnnD && running == CnnE)
-        return "This DLSS version has no CNN model D. Running CNN E.";
-    if (chosen == CnnD && running == TransformerK)
-        return "This DLSS version has no CNN model D. Running the Transformer.";
-    if (chosen == CnnE && running == TransformerK)
-        return "This DLSS version has no CNN model E. Running the Transformer.";
+    if (isCnn(chosen) && running == TransformerK)
+        return "This DLSS version has no CNN model. The Transformer runs instead.";
+    if (chosen == TransformerK && isCnn(running))
+        return "This DLSS version has no Transformer model. The CNN runs instead.";
     return "This DLSS version does not have the selected model; it runs its own default model instead.";
+}
+// What the status line goes back to when a passing message (no depth, a failed frame) is over.
+inline const char* StandingNote(bool ready, unsigned chosen, unsigned running)
+{
+    return ready ? RunningPresetNote(chosen, running) : "";
 }
 
 // ---- Direct DLSS SR ([DlssNr] SuperiorMode = 0) ---------------------------------------------------------------------
@@ -263,11 +304,6 @@ inline unsigned DirectSrPreset(unsigned saved, bool perf)
     if (perf)
         return CnnD;
     return preference == CnnPreference ? CnnE : preference;
-}
-// The disocclusion field (Transformer K only) costs a pass the cheaper variant leaves out.
-constexpr bool DirectSrNeedsGhostField(unsigned actualPreset, bool perf)
-{
-    return !perf && actualPreset == TransformerK;
 }
 // NGX's PerfQualityValue for the creation of a feature that upscales work -> out: 0 max performance, 1 balanced,
 // 2 max quality, 3 ultra performance, 5 DLAA (UltraQuality is left out on purpose).

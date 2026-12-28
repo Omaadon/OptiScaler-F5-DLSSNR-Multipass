@@ -100,23 +100,32 @@ is the live shader compiled with `superior/HostResolve.hlsli` (`host_resolve_*`,
 A DLSS does not refuse a request for a model it does not have. It runs another model and reports success. So the loaded
 DLSS version decides what Superior asks for.
 
-- CNN D missing: CNN E runs. If E is missing too, the Transformer runs.
-- CNN E missing: the Transformer runs. A DLSS with neither E nor the Transformer runs its own default.
-- The disocclusion field is on whenever the Transformer is what runs.
+- CNN D missing: CNN E runs. CNN E missing: CNN D runs. Both missing: the Transformer runs.
+- Transformer chosen on a DLSS that has none (below 310): the CNN runs instead, D or E picked as for a CNN preference.
+  This replaces "Transformer asked for, another model ran with the Transformer's repair". The saved setting stays.
+- The disocclusion field is on whenever the Transformer is what runs, the cheaper Direct DLSS SR variant included, and
+  off whenever a CNN runs.
 - The resident CNN E and the motion probe exist only where the DLSS has an E.
-- The menu says when the chosen model is not there.
-- A version that cannot be read behaves as if it had everything.
+- The menu says when the chosen kind (CNN or Transformer) is not there. One CNN standing in for the other is only
+  logged. The log names the version and the model expected to run once per creation.
+- A version that cannot be read, and 310.0 to 310.3, behave as if the DLSS had everything, as before this rule. The
+  SDK of that time lists D and E as usable and K as not, and nothing here measured them.
+- An override in the driver (the NVIDIA app) can still make another model run than this table says (not checked).
 
-| DLSS version | CNN D | CNN E | Transformer K |
-|---|---|---|---|
-| 3.1.30, 3.5.0 | yes | no | no |
-| 310.4.0 | no | no | yes |
-| 310.6.0, 310.7.0, 310.8.0 | no | yes | yes |
-| 310.9.0 | yes | yes | yes |
-| 310.9.1, 310.9.16 | no | yes | yes |
-
-These rows are measured. Other versions are not, and get the careful answer: 310 and newer have no D, 310.6 and newer
-have E, 310.0 to 310.5 have no E. From 3.7 up to 310, D and E are assumed and the Transformer is not.
+| DLSS version | CNN D | CNN E | Transformer K | Source |
+|---|---|---|---|---|
+| below 3.1.30 | yes | no | no | assumed |
+| 3.1.30, 3.5.0 | yes | no | no | measured |
+| 3.5.1 to 3.6 | yes | no | no | assumed |
+| 3.7 to below 310 | yes | yes | no | assumed, no 3.7 to 3.9 DLSS found |
+| 310.0 to 310.3 | yes | yes | yes | assumed (as before this rule) |
+| 310.4.0 | no | no | yes | measured |
+| other 310.4 and 310.5 versions | no | no | yes | assumed |
+| 310.5.2 | yes | yes | yes | measured |
+| 310.6.0, 310.7.0, 310.8.0 | no | yes | yes | measured |
+| 310.9.0 | yes | yes | yes | measured |
+| 310.9.1, 310.9.16 | no | yes | yes | measured |
+| any other 310.6 and newer | no | yes | yes | assumed |
 
 Run `tools/dlss_presets` on each new DLSS version, then update this table and `PresetAvailable`.
 
@@ -359,7 +368,8 @@ line says Direct DLSS SR is starting.
 
 Model and cost: a CNN preference runs preset E (no resident second feature, no motion probe), Transformer stays K (the bias
 mask before the DLSS is kept; the disocclusion repair after it is not, it works at the Model resolution), the cheaper variant
-runs CNN D. The DLSS quality value follows the Model resolution (62% and up Quality, 54% and up Balanced, 40% and up Performance,
+runs CNN D (on a DLSS without that model another one runs, see "Which model the DLSS really runs"; the bias mask
+follows the Transformer). The DLSS quality value follows the Model resolution (62% and up Quality, 54% and up Balanced, 40% and up Performance,
 below that Ultra Performance). The jitter is an R2 sequence, full strength from 65% Model resolution, shrinking to about a third at 40%,
 off under 40%, at 100% and above, while the picture is held, when Neural Rendering runs before the game's upscaler and when more
 than one Neural Rendering pass runs (the later passes read the jittered picture against an unjittered guide).

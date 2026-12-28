@@ -520,8 +520,7 @@ int main() {
             require(DirectSrPreset(1, false) == CnnE && DirectSrPreset(11, false) == TransformerK);
             require(DirectSrPreset(1, true) == CnnD && DirectSrPreset(11, true) == CnnD);
             require(DirectSrPreset(0, false) == NoPrivateDlss && DirectSrPreset(0, true) == NoPrivateDlss);
-            require(DirectSrNeedsGhostField(TransformerK, false) && !DirectSrNeedsGhostField(TransformerK, true));
-            require(!DirectSrNeedsGhostField(CnnE, false) && !DirectSrNeedsGhostField(CnnD, false));
+            require(NeedsGhostField(TransformerK) && !NeedsGhostField(CnnE) && !NeedsGhostField(CnnD));
 
             // NGX quality value for work -> output.
             require(DirectSrPerfQuality(2496, 1404, 3840, 2160) == 2);  // 65%
