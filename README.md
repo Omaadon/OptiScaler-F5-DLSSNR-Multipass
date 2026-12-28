@@ -58,7 +58,7 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 |---|---|---|
 | Neural Rendering | Yes | Experimental and little tested, with the optional vendor-neutral file |
 | F5Low frame generation (ours) | Yes | No |
-| XeFG and FSR frame generation (from OptiScaler) | Yes | Yes, not tested by us on these cards |
+| XeFG and FSR frame generation (from OptiScaler) | Yes | Yes |
 
 There is a guide for each kind of game:
 
