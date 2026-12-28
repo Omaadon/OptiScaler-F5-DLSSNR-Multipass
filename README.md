@@ -56,7 +56,7 @@ This is an experimental community version of [OptiScaler](https://github.com/opt
 
 | | NVIDIA RTX 20, 30, 40, 50 | AMD and Intel |
 |---|---|---|
-| Neural Rendering | Yes | Experimental, with the optional vendor-neutral file |
+| Neural Rendering | Yes | Experimental and little tested, with the optional vendor-neutral file |
 | F5Low frame generation | Yes | No |
 
 There is a guide for each kind of game:
@@ -64,7 +64,7 @@ There is a guide for each kind of game:
 | Game uses | Guide |
 |---|---|
 | DirectX 12 | [Setup guide](INSTALL-DLSSNR.md) |
-| DirectX 11, 64-bit | [Games without DLSS](docs/SETUP-DX11.md) |
+| DirectX 11, 64-bit | [DirectX 11 games](docs/SETUP-DX11.md) |
 | Vulkan, emulators | [Vulkan games and emulators](docs/SETUP-VULKAN.md) |
 | dxvk | [dxvk](docs/SETUP-DXVK.md) |
 
@@ -73,8 +73,8 @@ There is a guide for each kind of game:
 ## Install on Windows
 
 1. Download `OptiScaler-F5-Setup.exe` from the [latest release](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/latest) and run it.
-2. Pick your game. The setup gets the release and the model file for your card, shows every change first, and backs up what it replaces. It can remove everything again.
-3. Start the game, select DLSS, and press **Insert** to open the menu. Enable Neural Rendering and start with one pass.
+2. Pick your game and its kind (DirectX 12, DirectX 11, Vulkan or dxvk). The setup can download the release and the model file for your card. It shows every change first, backs up what it replaces, and can take OptiScaler-F5 out again.
+3. Start the game and press **Insert** to open the menu. If the game has DLSS, select it in the game first. Enable Neural Rendering and start with one pass.
 
 The setup is not signed, so Windows may warn you. [More about the setup](installer/README.md).
 

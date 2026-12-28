@@ -32,6 +32,8 @@ def panel(exe, theme, work):
 
 
 def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
     exe = sys.argv[1]
     with tempfile.TemporaryDirectory() as folder:
         panels = [panel(exe, theme, pathlib.Path(folder)) for theme in THEMES]
