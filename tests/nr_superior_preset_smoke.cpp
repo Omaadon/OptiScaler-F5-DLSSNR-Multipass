@@ -32,6 +32,7 @@ int main()
         bool d, e, k;
     };
     const Row rows[] = {
+        // Measured.
         { "3.1.30", DlssVersion(3, 1, 30), true, false, false },
         { "3.5.0", DlssVersion(3, 5, 0), true, false, false },
         { "310.4.0", DlssVersion(310, 4, 0), false, false, true },
@@ -41,11 +42,15 @@ int main()
         { "310.9.0", DlssVersion(310, 9, 0), true, true, true },
         { "310.9.1", DlssVersion(310, 9, 1), false, true, true },
         { "310.9.16", DlssVersion(310, 9, 16), false, true, true },
-        // Not measured, or not readable: assumed to have what is asked for, as before this rule existed.
-        { "unknown", 0u, true, true, true },
+        // Not measured: the cautious default.
         { "3.7.0", DlssVersion(3, 7, 0), true, true, false },
-        { "310.1.0", DlssVersion(310, 1, 0), true, true, true },
-        { "311.0.0", DlssVersion(311, 0, 0), true, true, true },
+        { "310.1.0", DlssVersion(310, 1, 0), false, false, true },
+        { "310.2.0", DlssVersion(310, 2, 0), false, false, true },
+        { "310.5.2", DlssVersion(310, 5, 2), false, false, true },
+        { "310.9.17", DlssVersion(310, 9, 17), false, true, true },
+        { "311.0.0", DlssVersion(311, 0, 0), false, true, true },
+        // Not readable: assumed to have what is asked for, as before this rule existed.
+        { "unknown", 0u, true, true, true },
     };
     for (const auto& r : rows)
     {
@@ -79,6 +84,24 @@ int main()
     Check(RunnablePreset(old, E) == E && RunningPreset(old, E) == 0u, "E before 3.7 runs the default");
     Check(RunnablePreset(old, K) == K && RunningPreset(old, K) == 0u, "K before 310 runs the default");
     Check(!NeedsGhostField(RunningPreset(old, K)), "no field for a CNN default");
+
+    // The resident CNN E (and its motion probe) of a CNN D run: only where there is an E.
+    Check(!WantsResidentCnnE(DlssVersion(3, 5, 0), D) && !WantsResidentCnnE(DlssVersion(3, 1, 30), D),
+          "no resident E before 3.7");
+    Check(WantsResidentCnnE(DlssVersion(310, 9, 0), D) && WantsResidentCnnE(0u, D), "resident E where there is one");
+    Check(!WantsResidentCnnE(newest, E) && !WantsResidentCnnE(newest, K) && !WantsResidentCnnE(0u, 0u),
+          "only beside a CNN D");
+
+    // Which loaded modules are a DLSS SR, whatever folder they came from.
+    Check(IsDlssSrModulePath(L"C:\\Some\\Folder\\NVNGX_DLSS.dll"), "the dll by name");
+    Check(IsDlssSrModulePath(L"nvngx_dlss.dll"), "a bare name");
+    Check(IsDlssSrModulePath(L"C:\\ProgramData\\NVIDIA\\NGX\\models\\dlss\\versions\\1\\files\\160_X.bin"),
+          "the driver's download");
+    Check(IsDlssSrModulePath(L"c:/programdata/nvidia/ngx/models//dlss_override/versions/1/files/160_X"),
+          "the driver's override");
+    Check(!IsDlssSrModulePath(L"C:\\x\\nvngx_dlssd.dll") && !IsDlssSrModulePath(L"C:\\x\\nvngx_dlssg.dll") &&
+              !IsDlssSrModulePath(L"C:\\n\\models\\dlssd\\versions\\1\\files\\160_X.bin"),
+          "not DLSS-D or DLSS-G");
 
     // No DLSS stays No DLSS.
     Check(RunnablePreset(newest, NoPrivateDlss) == NoPrivateDlss && RunningPreset(newest, 0u) == 0u, "No DLSS");

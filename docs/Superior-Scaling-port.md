@@ -95,6 +95,31 @@ inter-pass passes (34, 36) use it only if their own PSO cannot be created. The f
 is the live shader compiled with `superior/HostResolve.hlsli` (`host_resolve_*`, `host_normal_*`,
 `host_cached_*`), so composition and exposure fixes do reach Superior's final image.
 
+### Which model the DLSS really runs
+
+A DLSS does not refuse a request for a model it does not have. It runs another model and reports success. So the loaded
+DLSS version decides what Superior asks for.
+
+- CNN D missing: CNN E runs. If E is missing too, the Transformer runs.
+- CNN E missing: the Transformer runs. A DLSS with neither E nor the Transformer runs its own default.
+- The disocclusion field is on whenever the Transformer is what runs.
+- The resident CNN E and the motion probe exist only where the DLSS has an E.
+- The menu says when the chosen model is not there.
+- A version that cannot be read behaves as if it had everything.
+
+| DLSS version | CNN D | CNN E | Transformer K |
+|---|---|---|---|
+| 3.1.30, 3.5.0 | yes | no | no |
+| 310.4.0 | no | no | yes |
+| 310.6.0, 310.7.0, 310.8.0 | no | yes | yes |
+| 310.9.0 | yes | yes | yes |
+| 310.9.1, 310.9.16 | no | yes | yes |
+
+These rows are measured. Other versions are not, and get the careful answer: 310 and newer have no D, 310.6 and newer
+have E, 310.0 to 310.5 have no E. From 3.7 up to 310, D and E are assumed and the Transformer is not.
+
+Run `tools/dlss_presets` on each new DLSS version, then update this table and `PresetAvailable`.
+
 ### Carrier encoding limits
 
 The private carrier stores `clamp(0.5 + NR - proxy, 0, 65504)` in RGBA16F with the subtraction performed

@@ -475,9 +475,10 @@ bool Create(VkCommandBuffer cmd, const Frame& in, unsigned preset)
     const uint32_t dlss = NVNGXProxy::LoadedDlssSnippetVersion();
     const unsigned asked = Sup::RunnablePreset(dlss, preset);
     const unsigned running = Sup::RunningPreset(dlss, asked);
-    if (running != preset)
-        LOG_INFO("DLSS-NR Vulkan Superior Scaling: DLSS {}.{}.{} has no preset {}", dlss >> 16, (dlss >> 8) & 0xffu,
-                 dlss & 0xffu, preset);
+    if (asked != preset || running != preset)
+        LOG_INFO("DLSS-NR Vulkan Superior Scaling: DLSS {}.{}.{}: preset {} wanted, {} asked for, {} runs (0 = its "
+                 "default)",
+                 dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu, preset, asked, running);
 
     // Every pass it dispatches is built now: one that will not build is a private DLSS that cannot be made, said here.
     {
@@ -770,6 +771,8 @@ void UpdateResident(VkCommandBuffer cmd, const Frame& in)
     if (!resident.attempted)
     {
         resident.attempted = true;
+        if (!Sup::WantsResidentCnnE(NVNGXProxy::LoadedDlssSnippetVersion(), actualPreset))
+            return;
         if (NVNGXProxy::VULKAN_AllocateParameters()(&resident.params) != NVSDK_NGX_Result_Success ||
             resident.params == nullptr)
         {

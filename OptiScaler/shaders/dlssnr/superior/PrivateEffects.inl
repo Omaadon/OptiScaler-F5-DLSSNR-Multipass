@@ -7,6 +7,8 @@ void UpdateResidentCnn(Generation& g, ID3D12GraphicsCommandList* cmd, const Dlss
     if (!g.residentAttempted)
     {
         g.residentAttempted = true;
+        if (!WantsResidentCnnE(NVNGXProxy::LoadedDlssSnippetVersion(), g.actualPreset))
+            return;
         auto resident = std::make_shared<ResidentCnn>();
         resident->ngxEpoch = g.ngxEpoch;
         if (NVNGXProxy::D3D12_AllocateParameters()(&resident->parameters) != NVSDK_NGX_Result_Success ||

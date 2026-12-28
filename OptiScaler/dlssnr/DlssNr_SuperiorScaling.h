@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <string>
+#include <string_view>
 #include "DlssNr_GuidedShaping.h"
 #include "DlssNr_InterPassSchedule.h"
 
@@ -79,21 +81,32 @@ constexpr uint32_t DlssVersion(unsigned major, unsigned minor, unsigned patch)
 {
     return (major << 16) | (minor << 8) | patch;
 }
-// What the DLSS's own NGX log reported for each hint (tools/dlss_presets): D runs on 3.1.30, 3.5.0 and 310.9.0, not on
-// 310.4.0, 310.6.0, 310.7.0, 310.8.0, 310.9.1, 310.9.16; E not on 3.1.30, 3.5.0 (it arrived with 3.7) or 310.4.0; K not
-// on 3.1.30, 3.5.0 (it arrived with 310). A version not known, or outside those, is taken to have what is asked for.
+// PresetAvailable's table. "measured": the DLSS's own NGX log named the preset that ran (tools/dlss_presets; run it on
+// every new DLSS version). "cautious": not measured. A preset wrongly taken to be there runs something else unnoticed
+// (the Transformer without its field under a CNN's name); one wrongly taken to be missing only costs the D/E switch.
+//
+//   version                   D    E    K    source
+//   3.1.30, 3.5.0             yes  no   no   measured
+//   3.7 to below 310          yes  yes  no   cautious (E arrived with 3.7)
+//   310.0 to 310.3            no   no   yes  cautious
+//   310.4.0                   no   no   yes  measured
+//   310.4.x, 310.5.x          no   no   yes  cautious
+//   310.6.0, .7.0, .8.0       no   yes  yes  measured
+//   310.9.0                   yes  yes  yes  measured
+//   310.9.1, 310.9.16         no   yes  yes  measured
+//   any other 310.6 and up    no   yes  yes  cautious, newer versions too
+//   not known (0)             yes  yes  yes  as before this rule existed
 constexpr bool PresetAvailable(uint32_t version, unsigned preset)
 {
     if (version == 0u)
         return true;
+    const bool transformerEra = version >= DlssVersion(310, 0, 0);
     if (preset == CnnD)
-        return version < DlssVersion(310, 4, 0) || version > DlssVersion(310, 9, 16) ||
-               version == DlssVersion(310, 9, 0);
+        return !transformerEra || version == DlssVersion(310, 9, 0);
     if (preset == CnnE)
-        return version >= DlssVersion(3, 7, 0) &&
-               (version < DlssVersion(310, 4, 0) || version >= DlssVersion(310, 5, 0));
+        return transformerEra ? version >= DlssVersion(310, 6, 0) : version >= DlssVersion(3, 7, 0);
     if (preset == TransformerK)
-        return version >= DlssVersion(310, 0, 0);
+        return transformerEra;
     return true;
 }
 // The preset to ask the DLSS for. A CNN that is not there: D becomes E, and either becomes the Transformer where that
@@ -110,6 +123,25 @@ constexpr unsigned RunnablePreset(uint32_t version, unsigned wanted)
 constexpr unsigned RunningPreset(uint32_t version, unsigned asked)
 {
     return PresetAvailable(version, asked) ? asked : 0u;
+}
+// Whether a CNN D run keeps the resident CNN E (and with it the motion probe) for still pictures. A DLSS without E
+// would run something else under its name.
+constexpr bool WantsResidentCnnE(uint32_t version, unsigned running)
+{
+    return running == CnnD && PresetAvailable(version, CnnE);
+}
+// Whether a loaded module's file is a DLSS SR: the dll by its own name (the game's, or the ini's override), or a file
+// of any name in the driver's download folders (models\dlss\versions, models\dlss_override\versions). Not DLSS-D or -G.
+inline bool IsDlssSrModulePath(std::wstring_view path)
+{
+    std::wstring p(path);
+    for (auto& c : p)
+        c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
+    const auto slash = p.find_last_of(L'\\');
+    if (std::wstring_view(p).substr(slash == std::wstring::npos ? 0 : slash + 1) == L"nvngx_dlss.dll")
+        return true;
+    return p.find(L"\\dlss\\versions\\") != std::wstring::npos ||
+           p.find(L"\\dlss_override\\versions\\") != std::wstring::npos;
 }
 // The status line once the private DLSS is ready: empty when the chosen model runs.
 inline const char* RunningPresetNote(unsigned chosen, unsigned running)

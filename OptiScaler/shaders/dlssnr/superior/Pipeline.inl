@@ -533,12 +533,13 @@ Created CreateTemporal(Generation& g, DlssNr_Dx12& shader, ID3D12GraphicsCommand
                  g.width, g.height);
     else
         LOG_INFO("Superior Scaling: creating private DLSS preset {}", asked);
-    if (asked != g.preset || DlssNr::SuperiorScaling::RunningPreset(dlss, asked) != g.preset)
-        LOG_INFO("Superior Scaling: DLSS {}.{}.{} has no preset {}", dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu,
-                 g.preset);
+    const unsigned running = DlssNr::SuperiorScaling::RunningPreset(dlss, asked);
+    if (asked != g.preset || running != g.preset)
+        LOG_INFO("Superior Scaling: DLSS {}.{}.{}: preset {} wanted, {} asked for, {} runs (0 = its default)",
+                 dlss >> 16, (dlss >> 8) & 0xffu, dlss & 0xffu, g.preset, asked, running);
     Record(cmd);
     auto result = CreateFeature(g.parameters, g.feature, cmd, asked);
-    g.actualPreset = DlssNr::SuperiorScaling::RunningPreset(dlss, asked);
+    g.actualPreset = running;
     if (result != NVSDK_NGX_Result_Success || !g.feature)
     {
         // A runtime without the requested preset (newer 310.x DLLs dropped the CNN presets A-E): its default.

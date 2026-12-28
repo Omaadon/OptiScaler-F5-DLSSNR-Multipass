@@ -12,6 +12,9 @@
 #include <misc/CustomProviders.h>
 
 #include "detours/detours.h"
+#include "dlssnr/DlssNr_SuperiorScaling.h"
+
+#include <Psapi.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -596,32 +599,37 @@ struct CustomNgxModule
 class NVNGXProxy
 {
   public:
-    // The DLSS SR NGX has loaded, as NVSDK_NGX_GetSnippetVersion packs it (the highest of the driver's own, the
-    // override and the game's, as DLSSFeature::ReadVersion does). 0 = none loaded or not readable. Loads nothing.
+    // The DLSS SR NGX has loaded, as NVSDK_NGX_GetSnippetVersion packs it: the highest of every DLSS SR module in the
+    // process, wherever it came from (the game's, the ini's override, the driver's download or its override folder), as
+    // DLSSFeature::ReadVersion takes the highest. 0 = none loaded or not readable. Loads nothing.
     static uint32_t LoadedDlssSnippetVersion()
     {
-        std::vector<std::wstring> names { L"nvngx_dlss.dll" };
+        std::vector<HMODULE> modules(1024);
+        DWORD needed = 0;
+        const auto size = [&] { return static_cast<DWORD>(modules.size() * sizeof(HMODULE)); };
 
-        if (!State::Instance().NGX_OTA_Dlss.empty())
-            names.push_back(string_to_wstring(State::Instance().NGX_OTA_Dlss));
+        if (!EnumProcessModules(GetCurrentProcess(), modules.data(), size(), &needed))
+            return 0;
 
-        const auto& library = Config::Instance()->NVNGX_DLSS_Library;
-        if (library.has_value())
+        if (needed > size())
         {
-            const std::filesystem::path path(library.value());
-            if (path.has_filename())
-                names.push_back(path.filename().wstring());
+            modules.resize(needed / sizeof(HMODULE));
+            if (!EnumProcessModules(GetCurrentProcess(), modules.data(), size(), &needed))
+                return 0;
         }
 
+        modules.resize(std::min<size_t>(modules.size(), needed / sizeof(HMODULE)));
+
         uint32_t highest = 0;
-        for (const auto& name : names)
+        for (const auto module : modules)
         {
-            const HMODULE snippet = GetModuleHandleW(name.c_str());
-            if (snippet == nullptr)
+            wchar_t path[1024] {};
+            if (GetModuleFileNameW(module, path, static_cast<DWORD>(std::size(path))) == 0 ||
+                !DlssNr::SuperiorScaling::IsDlssSrModulePath(path))
                 continue;
 
             const auto version = (PFN_NVSDK_NGX_GetSnippetVersion) KernelBaseProxy::GetProcAddress_()(
-                snippet, "NVSDK_NGX_GetSnippetVersion");
+                module, "NVSDK_NGX_GetSnippetVersion");
             if (version != nullptr)
                 highest = std::max(highest, version());
         }
