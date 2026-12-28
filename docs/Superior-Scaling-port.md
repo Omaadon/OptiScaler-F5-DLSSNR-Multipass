@@ -78,6 +78,11 @@ the old occluder's edit by colour on its own. Transformer keeps the repair after
 The field is built once per frame and reused by the pre-DLSS bias and post-DLSS repair, including reset frames.
 The relative motion gate is 2.5 pixels in 1080p-height units. One coarse texel of expansion is followed by output
 evidence filtering at 0.18 and three coarse boundary rings. K does not sample motion for CNN switching.
+
+A camera that follows an object also uncovers ground that is as near as the object, or nearer. Depth order alone
+does not show that. So a pixel is also marked as new when three things hold. It moves unlike what the last frame had
+at its previous position. That older surface is still there now, with the same depth and motion. The pixel and that
+surface do not form one smooth surface. Open ground with strong perspective motion fails the second or third test.
 The private features always request IsHDR, AutoExposure and MVLowRes with applicable reversed-depth flags.
 If the runtime rejects the requested model, the existing runtime-default retry applies. While a private feature is
 pending or unavailable, Superior reconstructs the current edit. This also applies when depth is missing.

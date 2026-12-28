@@ -167,6 +167,36 @@ bool Inside(int2 p) { return all(p >= 0) && p.x < int(width) && p.y < int(height
             return;
         }
     }
+    // Uncovered, whichever side is nearer: what the previous position held is still there, unchanged, yet this pixel
+    // moves unlike it and is not part of its surface. Road coming out from under an object that a camera follows is as
+    // near as what covered it, or nearer, which the depth order below reads as the same surface or a new foreground.
+    // One exit after the block: with returns inside it WARP never finished compiling the pipeline.
+    bool uncovered = false;
+    [branch] if (errorSquared > gateSquared * 4)
+    {
+        float2 there = (previousPos + .5) * DLSSNR_GHOST_STEP - .5 - old.zw; // where that occupant is now
+        int2 source = int2(round(there));
+        if (all(source >= 0) && source.x < int(fullWidth) && source.y < int(fullHeight))
+        {
+            float nearZ = GhostNearDepth(Depth.Load(int3(source, 0)), inverted);
+            float2 occupant = Motion.Load(int3(source, 0));
+            float2 change = occupant - old.zw;
+            if (nearZ > 0 && abs(nearZ - old.x) <= old.x * tolerance + precision && all(isfinite(occupant)) &&
+                all(abs(occupant) < 65504) && dot(change, change) <= gateSquared)
+            {
+                int2 endPixel, midPixel;
+                float endZ, midZ;
+                float2 endMv, midMv;
+                uncovered = !GhostSpanIsSmooth(current, chosen, there, tolerance, precision, gate, endPixel, endZ,
+                                               endMv, midPixel, midZ, midMv);
+            }
+        }
+    }
+    if (uncovered)
+    {
+        StoreAge(p, packed, nFrames);
+        return;
+    }
     if (current.x > old.x * (1 + tolerance) + precision)
     {
         StoreAge(p, packed, 0);
