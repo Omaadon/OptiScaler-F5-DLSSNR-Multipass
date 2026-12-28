@@ -22,7 +22,8 @@ struct FinishedGameFrame
     uint32_t depthBaseX = 0, depthBaseY = 0;
     uint32_t motionBaseX = 0, motionBaseY = 0;
     float mvScaleX = 1.0f, mvScaleY = 1.0f;
-    uint64_t captureEpoch = 0; // State::vulkanPresentCount when the game's command buffer was recorded
+    uint64_t captureEpoch =
+        0; // State::vulkanPresentCount when the game's command buffer was submitted (recorded, until then)
 };
 
 // [DlssNr] MotionSource=optical on a native Vulkan game (DlssNr_OpticalMotion.h, ApplyFinishedGameGuides): Optical

@@ -103,6 +103,9 @@ int main() try
     Expect(!FinishedStale(16, 10, 6) && !FinishedStale(21, 10, 6) && FinishedStale(22, 10, 6),
            "x6: age 6 and 11 fresh, age 12 stale");
     Expect(FinishedStale(9, 10, 1) && FinishedStale(9, 10, 6), "A capture from the future is stale");
+    // A frame generation library that presents on its own thread: one more present, only while it generates nothing.
+    Expect(!FinishedStale(12, 10, 1, true) && FinishedStale(13, 10, 1, true), "x1, late presenter: age 2 fresh, 3 stale");
+    Expect(!FinishedStale(19, 10, 5, true) && FinishedStale(20, 10, 5, true), "x5, late presenter: window unchanged");
     // History gap: a step of up to two game frames of presents keeps NR's history, a longer one drops it.
     Expect(!FinishedHistoryGap(10, 12, 1) && FinishedHistoryGap(10, 13, 1), "x1: step 2 fine, 3 resets");
     Expect(!FinishedHistoryGap(10, 14, 2) && FinishedHistoryGap(10, 15, 2), "x2: step 4 fine, 5 resets");

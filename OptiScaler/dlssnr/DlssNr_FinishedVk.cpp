@@ -1033,7 +1033,7 @@ void AfterSubmitBuffers(VkQueue queue, const VkCommandBuffer* buffers, uint32_t 
     const uint64_t value = timeline != nullptr ? timeline->value + 1 : 0;
 
     for (uint32_t i = 0; i < count; ++i)
-        g_ring.Submitted(Handle(buffers[i]), queueId, serial, value);
+        g_ring.Submitted(Handle(buffers[i]), queueId, serial, value, PresentNow());
 
     PublishArmed();
 

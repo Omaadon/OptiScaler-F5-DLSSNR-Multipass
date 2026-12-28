@@ -59,6 +59,7 @@ if "StreamlinePicture::NativeFgRunning()" not in entry[:cut]:
     raise RuntimeError("Native-input FG guard moved out of the tested entry")
 write("FinishedNativeEntry.inl", entry[:cut] + "    return true; // stop before device/NR work\n}\n")
 write("FinishedSubmit.inl", function(late, "void Submitted("))
+write("FinishedMisses.inl", function(late, "struct Misses") + ";\nMisses misses, pendingMisses;\ninline constexpr uint64_t kMissWindow = 30;\n" + function(late, "void NoteMiss(") + function(late, "void NoteApplied("))
 write("FinishedSelect.inl", function(late, "static FinishedPick SelectFinishedInput("))
 write("FinishedEnd.inl", function(late, "void FinishedPictureUnavailable(") + function(late, "uint64_t BeginStreamlinePicture(") + function(late, "void EndStreamlinePicture("))
 encode = function(late, "static void RecordPqEncode(")

@@ -4,6 +4,8 @@
 #include "../../OptiScaler/shaders/dlssnr/DlssNr_FinishedReady.h"
 #include "../../OptiScaler/dlssnr/DlssNr_StreamlinePicture.h"
 
+#define LOG_DEBUG(...) ((void) 0)
+
 // Compile the production routing entry points with a composition observer, using real DXGI buffers.
 using Microsoft::WRL::ComPtr;
 static void Check(HRESULT hr)
@@ -100,6 +102,9 @@ bool reset = false;
 uint32_t presentsPerGameFrame = 1; // stands in for the frame generation multiplier
 uint32_t PresentsPerGameFrame() { return presentsPerGameFrame; }
 uint64_t lastAppliedEpoch = 0;
+bool latePresenter = false; // stands in for an XeFG API output, which presents on its own thread
+bool LatePresenter() { return latePresenter; }
+#include "FinishedMisses.inl"
 uint64_t successes = 0, lastApplicationSuccesses = 0;
 std::string status;
 void Say(const char* message) { status = message; }
@@ -279,6 +284,37 @@ try
     Expect(expireAt(94, false), "x3: a capture 6 presents old stayed eligible");
     DlssNr::Late::presentsPerGameFrame = 1;
     Expect(expireAt(98, false), "x1: a capture 2 presents old stayed eligible");
+    DlssNr::Late::latePresenter = true;
+    Expect(!expireAt(98, false) && expireAt(97, false), "x1, late presenter: not exactly one more present of slack");
+    DlssNr::Late::latePresenter = false;
+    // An engine that records ahead: recorded at present 97, submitted at 99, shown at 100. The age counts from the submit.
+    DlssNr::Late::lastAppliedEpoch = 99;
+    DlssNr::Late::pendingMisses = {};
+    const auto shownAfterSubmitAt = [&](uint64_t submitEpoch)
+    {
+        slots[0].pending = true;
+        slots[0].submitted = slots[0].expired = false;
+        slots[0].frame.SubmissionEpoch = 97;
+        slots[0].producer = reinterpret_cast<ID3D12CommandList*>(uintptr_t(2));
+        slots[0].ready++;
+        ID3D12CommandList* recorded[] = { slots[0].producer };
+        State::Instance().frameCount = submitEpoch;
+        DlssNr::Late::Submitted(queue.Get(), 1, recorded);
+        State::Instance().frameCount = 100;
+        return select(false) == DlssNr::FinishedPick::Ready && index == 0;
+    };
+    Expect(shownAfterSubmitAt(99) && DlssNr::Late::pendingMisses.tooOld == 0,
+           "A capture recorded early but submitted in time was dropped");
+    Expect(!shownAfterSubmitAt(98) && DlssNr::Late::pendingMisses.tooOld == 1,
+           "A capture submitted two presents ago was used, or its miss not counted");
+    // A miss counts once a picture follows soon; the presents of a menu do not.
+    DlssNr::Late::NoteApplied(101);
+    Expect(DlssNr::Late::misses.tooOld == 1 && DlssNr::Late::pendingMisses.tooOld == 0, "A blink was not counted");
+    for (State::Instance().frameCount = 102; State::Instance().frameCount < 200; ++State::Instance().frameCount)
+        DlssNr::Late::NoteMiss(DlssNr::Late::pendingMisses.noCapture, "menu");
+    DlssNr::Late::NoteApplied(200);
+    Expect(DlssNr::Late::misses.noCapture == 0, "A menu was counted as blinks");
+    State::Instance().frameCount = 100;
     slots[0].frame.Reset = false;
     slots[0].pending = true;
     slots[0].expired = false;
