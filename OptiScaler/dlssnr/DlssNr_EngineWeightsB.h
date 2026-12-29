@@ -1,10 +1,11 @@
 #pragma once
-// [DlssNr] WeightsSetB on an INT8 engine set: makes the folder the plugin reads Model B from out of a weights set's INT8
-// file. That file is a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records; the result
-// (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the result>\, as int8_set<number>.bin and .txt
-// with a copy of the kernel set's modelB_i8.plan. All of it runs on the engine check's worker thread (DlssNr_Engine.h)
-// and stops when that check is cancelled. No config and no graphics API: tests/nr_engine_state_smoke.cpp runs it on real
-// folders. The rules (names, numbers, words) are in DlssNr_EngineRules.h.
+// [DlssNr] WeightsSetB on an INT8 engine set: makes the folder the plugin reads Model B from out of a weights set's
+// INT8 file. That file is a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records; the
+// result (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the result>\, as int8_set<number>.bin
+// and .txt with a copy of the kernel set's modelB_i8.plan. All of it runs on the engine check's worker thread
+// (DlssNr_Engine.h) and stops when that check is cancelled. No config and no graphics API:
+// tests/nr_engine_weights_b_smoke.cpp runs it on real folders. The rules (names, numbers, words) are in
+// DlssNr_EngineRules.h.
 //
 // The cache is only trusted by content: the unpacked records are read once per session and must have the size and CRC32
 // the difference file names; after that their size and write time stand for them (EngineRules::VerifiedSets), as for
@@ -282,7 +283,8 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     if (!ReadSmall(job.ownDir / RecordsName(job.stockNumber, ".txt"), cancel, ownList) ||
         !ReadSmall(job.ownDir / "modelB_i8.plan", cancel, plan))
         return end(State::CannotUnpack, "the kernel set's own Model B files could not be read");
-    const auto text = [](const Bytes& b) { return std::string_view(reinterpret_cast<const char*>(b.data()), b.size()); };
+    const auto text = [](const Bytes& b)
+    { return std::string_view(reinterpret_cast<const char*>(b.data()), b.size()); };
     if (!ReadSmall(job.choice.folder / listName, cancel, list) ||
         !EngineRules::RecordsListFits(text(list), text(ownList)))
         return end(State::Damaged, listName + " does not fit the kernel set's records");
@@ -335,8 +337,8 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         if (work->status != WeightsDiff::Status::Ok)
         {
             // No memory or no unpacker is this PC's fault, not the file's
-            const bool system = work->status == WeightsDiff::Status::OutOfMemory ||
-                                work->status == WeightsDiff::Status::CannotUnpack;
+            const bool system =
+                work->status == WeightsDiff::Status::OutOfMemory || work->status == WeightsDiff::Status::CannotUnpack;
             return end(system ? State::CannotUnpack : State::Damaged,
                        diffName + ": " + WeightsDiff::Reason(work->status) +
                            (work->osError != 0 ? " (error " + std::to_string(work->osError) + ")" : std::string()));
