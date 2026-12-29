@@ -152,6 +152,10 @@ struct Side
 struct ListState
 {
     fsr1::Work* work = nullptr;
+    fsr1::Work* sharpen = nullptr;
+    ID3D12Resource* copyAfterDraw = nullptr;
+    D3D12_RESOURCE_STATES copyState {};
+    bool jitterChosen = false;
     uint64_t frame = 0;
     float jitterX = 0, jitterY = 0;
     bool moved = false;

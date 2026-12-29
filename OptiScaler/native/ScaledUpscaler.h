@@ -41,6 +41,7 @@ class ScaledUpscaler
     bool Accepts(UINT width, UINT height) const;
     UINT DescriptorCount() const { return _descriptors; }
     IFeature_Dx12* Feature() const { return _feature.get(); }
+    NVNGX_Parameters* Parameters() const { return _params.get(); }
     ID3D12Resource* Output() const { return _output.Get(); }
     bool Record(ID3D12GraphicsCommandList* list, const NativeFrame& frame, const OpticalFlowDx12::Region& region,
                 Descriptors descriptors);

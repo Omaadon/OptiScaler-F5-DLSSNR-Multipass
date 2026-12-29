@@ -6,6 +6,8 @@
 #include <d3dx/d3dx12.h>
 #include <dxgi1_4.h>
 #include <hooks/ListHooks.h>
+#include <framegen/IFGFeature_Dx12.h>
+#include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <magic_enum.hpp>
 #include <resource_tracking/GenericDepth_Dx12.h>
 
@@ -130,8 +132,10 @@ struct Work
     Work* next = nullptr;
     ComPtr<Resource> depth;
     UINT64 number = 0;
-    std::atomic<bool> live {}, executed {};
-    bool expired = false;
+    std::atomic<UINT> live {};
+    std::atomic<bool> executed {};
+    int fgIndex = -1;
+    std::atomic<bool> expired {};
     void Predicate(List* list, bool game);
 };
 
@@ -240,6 +244,7 @@ struct Generation
     Ledger ledger;
     NativeProducer producer;
     ScaledUpscaler scaler;
+    std::shared_ptr<void> fgOwner = std::make_shared<int>();
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<List> preparation;
     ComPtr<ID3D12Fence> prepared;
@@ -266,7 +271,7 @@ struct Generation
     }
     bool Done()
     {
-        if (open || prepared || lost)
+        if (open || prepared || lost || fgOwner.use_count() > 1 || State::Instance().currentFeature == scaler.Feature())
             return false;
         Submission lock;
         for (auto* b = blocks.get(); b; b = b->next.get())
@@ -316,7 +321,8 @@ struct Generation
                         w.number = ++*clock;
                         w.executed = false;
                         w.expired = false;
-                        w.live = true;
+                        w.live = 1;
+                        w.fgIndex = -1;
                         b->values[&w - b->work] = 1;
                         if (!cuts[slot])
                             cuts[slot] = free;
@@ -375,38 +381,61 @@ struct Generation
     }
 };
 
+static constinit std::atomic<Work*> pending {};
+static constinit std::atomic<UINT64> hudless {}, feeds {}, missingHud {}, delivered {};
+static constinit std::atomic<const char*> snapshot { "waiting for EASU" };
+static constinit std::atomic<bool> jitter {};
+static constinit std::atomic<const void*> currentInput {};
+bool Owns(const void* feature) { return feature && feature == currentInput.load(); }
+static void Drop(Work* w)
+{
+    if (!w)
+        return;
+    auto* g = w->block->owner;
+    if (--w->live == 0)
+        --g->open;
+}
+
 void ReleaseRecording(const void* list)
 {
     auto* s = lists.Find(list);
     if (!s)
         return;
+    Drop(std::exchange(s->sharpen, nullptr));
     for (auto* w = std::exchange(s->work, nullptr); w;)
     {
         auto* g = w->block->owner;
         auto* next = w->next;
         if (!w->executed && !w->expired)
             g->reset = true;
-        w->live = false;
-        --g->open;
+        Drop(w);
         w = next;
     }
 }
 
 void STDMETHODCALLTYPE Execute(Queue* queue, UINT count, ID3D12CommandList* const* batch)
 {
-    auto work = [&](UINT i)
-    {
-        auto* s = lists.Find(batch[i]);
-        return s ? s->work : nullptr;
-    };
+    auto state = [&](UINT i) { return lists.Find(batch[i]); };
     UINT start = 0;
-    while (start < count && !work(start))
-        ++start;
+    for (; start < count; ++start)
+        if (auto* s = state(start); s && (s->work || s->sharpen))
+            break;
     if (start == count)
         return executeOriginal(queue, count, batch);
     Submission lock;
-    for (UINT i = start; i < count; ++i)
-        for (auto* w = work(i); w; w = w->next)
+    auto visit = [&](auto fn)
+    {
+        for (UINT i = start; i < count; ++i)
+            if (auto* s = state(i))
+            {
+                for (auto* w = s->work; w; w = w->next)
+                    fn(w, true);
+                if (s->sharpen)
+                    fn(s->sharpen, false);
+            }
+    };
+    visit(
+        [&](Work* w, bool primary)
         {
             auto& b = *w->block;
             auto& g = *b.owner;
@@ -414,9 +443,11 @@ void STDMETHODCALLTYPE Execute(Queue* queue, UINT count, ID3D12CommandList* cons
             {
                 b.values[w - b.work] = 0;
                 w->expired = true;
-                if (!w->executed)
+                if (primary && !w->executed)
                     ++beforeFirst;
             }
+            if (!primary)
+                return;
             if (w->expired)
             {
                 ++stale;
@@ -427,12 +458,14 @@ void STDMETHODCALLTYPE Execute(Queue* queue, UINT count, ID3D12CommandList* cons
                 ++replays;
                 g.reset = true;
             }
-        }
+        });
     executeOriginal(queue, count, batch);
-    for (UINT i = start; i < count; ++i)
-        for (auto* w = work(i); w; w = w->next)
+    visit(
+        [&](Work* w, bool)
+        {
             if (!w->block->Signal(queue, *w, w->block->owner->key.device))
                 lost = true;
+        });
 }
 
 // Only Present owns generations. Recording pins the published pointer before releasing publication.
@@ -454,8 +487,80 @@ static void Stop(const char* reason)
         LOG_WARN("FSR1: disabled for this configuration: {}", reason);
 }
 
+static void Feed(List* list, Generation& g, Work& w)
+{
+    auto& state = State::Instance();
+    currentInput = static_cast<IFeature*>(g.scaler.Feature());
+    state.currentFeature = g.scaler.Feature();
+    auto* fg = state.currentFG;
+    if (!fg || state.activeFgInput != FGInput::Upscaler || state.isShuttingDown || !Config::Instance()->IsFGEnabled())
+        return;
+    UpscalerInputsDx12::Init(g.key.device);
+    constexpr auto source = UpscalerInputsDx12::Source::Spatial;
+    UpscalerInputsDx12::UpscaleStart(list, g.scaler.Parameters(), g.scaler.Feature(), source);
+    fg->PinInput(g.fgOwner);
+    UpscalerInputsDx12::UpscaleEnd(list, g.scaler.Parameters(), g.scaler.Feature(), source);
+    ++feeds;
+    if (!Config::Instance()->FGDisableHudless.value_or_default() && fg->IsActive() && !fg->IsPaused())
+    {
+        w.fgIndex = fg->GetIndex();
+        ++w.live;
+        if (auto* missed = pending.exchange(&w))
+        {
+            ++missingHud;
+            Drop(missed);
+        }
+    }
+}
+
+void HandHudless(List* list, ListState& s)
+{
+    auto* resource = std::exchange(s.copyAfterDraw, nullptr);
+    auto& state = State::Instance();
+    auto* fg = state.currentFG;
+    if (!resource || !fg || !fg->IsActive() || fg->IsPaused() || state.isShuttingDown || s.predicated || s.inRenderPass)
+        return;
+    auto* w = pending.exchange(nullptr);
+    if (!w)
+        return;
+    const auto desc = resource->GetDesc();
+    const auto& g = *w->block->owner;
+    if (g.key.device != s.device || desc.Width != g.key.outputWidth || desc.Height != g.key.outputHeight ||
+        (s.work != w && s.sharpen))
+    {
+        ++missingHud;
+        Drop(w);
+        return;
+    }
+    if (s.work == w)
+        Drop(w);
+    else
+        s.sharpen = w; // A separate RCAS list keeps the original predication cell through its own fence.
+    Dx12Resource image {};
+    image.type = FG_ResourceType::HudlessColor;
+    image.cmdList = list;
+    image.state = s.copyState;
+    image.resource = resource;
+    image.width = desc.Width;
+    image.height = desc.Height;
+    image.frameIndex = w->fgIndex;
+    image.validity = FG_ResourceValidity::ValidButMakeCopy;
+    w->Predicate(list, false);
+    if (fg->SetResource(&image))
+        ++hudless;
+    else
+        ++missingHud;
+    list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+}
+
 void Replace(List* list, ListState& s, const Plan& p)
 {
+    auto& state = State::Instance();
+    if (state.isShuttingDown || (state.currentFG && state.currentFG->Mutex.getOwner() == 1))
+    {
+        ++transitional;
+        return;
+    }
     const UINT width = p.inputRect.right - p.inputRect.left, height = p.inputRect.bottom - p.inputRect.top;
     auto backend = Config::Instance()->Dx12Upscaler.value_or_default();
     if (backend == Upscaler::DLSSD)
@@ -547,7 +652,9 @@ void Replace(List* list, ListState& s, const Plan& p)
         for (auto& barrier : barriers)
             std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(2, barriers);
+        Feed(list, *g, *w);
         ++replaced;
+        ++delivered;
     }
     else
     {
@@ -590,6 +697,8 @@ struct Session
     UINT64 options = 0, changed = 0, last = 0, failures[3] {};
     UINT streak = 0, attempts = 0;
     bool enabled = false, running = false, limited = false, reclaimable = false;
+    bool hdr = false, fgRunning = false, lastTransition = true, switching = false;
+    UINT64 fgActive = 0, fgPauses = 0, fgDefects = 0;
     void Publish(Generation* g)
     {
         std::lock_guard lock(publication);
@@ -687,15 +796,17 @@ struct Session
                 Defect(frame, n, text);
             else
                 transitional += n;
-            if (why != Refusal::NoTls && why != Refusal::InputUnresolved && why != Refusal::OutputUnresolved &&
-                why != Refusal::Incomplete && why != Refusal::InputState && why != Refusal::Constants &&
-                why != Refusal::RectUnknown)
+            if (why == Refusal::Settings)
+                Stop("requires the overlay menu, Output Scaling off and Magnifier off");
+            else if (why != Refusal::NoTls && why != Refusal::InputUnresolved && why != Refusal::OutputUnresolved &&
+                     why != Refusal::Incomplete && why != Refusal::InputState && why != Refusal::Constants &&
+                     why != Refusal::RectUnknown)
                 Stop(text);
         }
         // A submitted expired draw might be visible; only a game capture can establish that it was presented.
         Defect(frame, stale.exchange(0), "late submission");
     }
-    bool Advance(Queue* queue, UINT64 frame, UINT64 passes, bool enable)
+    bool Advance(Queue* queue, UINT64 frame, UINT64 passes, bool enable, bool highRange)
     {
         Key key;
         UINT count;
@@ -712,6 +823,7 @@ struct Session
             Publish(nullptr);
             return false;
         }
+        switching = !running || !passes || (count && !served);
         const auto settings = Options();
         if (other && other->Ready() && other->Done() &&
             (other->unsafe || !enable || !other->Fits(key) || other->options != settings ||
@@ -724,8 +836,9 @@ struct Session
                 limited = false;
             }
         }
-        if (settings != options || enable != enabled || (limited && count && !(key == denied)))
+        if (settings != options || enable != enabled || highRange != hdr || (limited && count && !(key == denied)))
         {
+            hdr = highRange;
             enabled = enable;
             options = settings;
             limited = false;
@@ -739,6 +852,8 @@ struct Session
             ++frames;
         }
         Rejections(frame);
+        if (enabled && hdr)
+            Stop("hdr-unknown");
         if (!running)
         {
             attempts += UINT(passes);
@@ -749,6 +864,10 @@ struct Session
         {
             Publish(nullptr);
             running = false;
+            auto& current = State::Instance().currentFeature;
+            if ((active && current == active->scaler.Feature()) || (other && current == other->scaler.Feature()))
+                current = nullptr;
+            currentInput = nullptr;
             if (active && active->Done())
                 active.reset();
             return false;
@@ -814,15 +933,53 @@ struct Session
     }
 };
 
-bool Present(Queue* queue, UINT64 frame, UINT64 passes, bool enabled)
+const char* Snapshot() { return snapshot.load(); }
+bool JitterEnabled() { return jitter && !off.load(); }
+
+bool Present(Queue* queue, UINT64 frame, UINT64 passes, bool enabled, bool hdr)
 {
     // D3D12 objects cannot be released by a static destructor under the loader lock.
     static Session* session = new Session;
-    const bool own = session->Advance(queue, frame, passes, enabled);
+    if (auto* missed = pending.exchange(nullptr))
+    {
+        ++missingHud;
+        Drop(missed);
+    }
+    const bool own = session->Advance(queue, frame, passes, enabled, hdr);
+    const bool transition = !own || session->switching;
+    jitter = own && session->running && passes && session->active && !session->active->unsafe;
+    snapshot = off.load() ? off.load() : !enabled ? "off" : transition ? "transition" : "active";
+    auto* fg = State::Instance().currentFG;
+    const auto recorded = delivered.exchange(0);
+    const bool running =
+        fg && fg->IsActive() && !fg->IsPaused() && State::Instance().activeFgInput == FGInput::Upscaler;
+    if (session->fgRunning && running && !recorded && !transition)
+    {
+        ++session->fgDefects;
+        LOG_WARN("FSR1: no FG input outside a transition");
+    }
+    if (running)
+        ++session->fgActive;
+    else if (session->fgRunning)
+    {
+        if (transition || session->lastTransition)
+            ++session->fgPauses;
+        else
+        {
+            ++session->fgDefects;
+            LOG_WARN("FSR1: frame generation stopped outside a transition");
+        }
+    }
+    session->fgRunning = running;
+    session->lastTransition = transition;
     if (frame % 600 == 0)
     {
         auto* a = session->active.get();
         auto* b = session->other.get();
+        LOG_INFO("FSR1: FG active={} pauses during transition={} unexpected stops={} feeds={} HUD-less delivered={} "
+                 "missed={}",
+                 std::exchange(session->fgActive, 0), std::exchange(session->fgPauses, 0),
+                 std::exchange(session->fgDefects, 0), feeds.exchange(0), hudless.exchange(0), missingHud.exchange(0));
         LOG_INFO(
             "FSR1: presents={} EASU={} replaced={} transition={} defects={} reused rects={} max in flight={} "
             "replay={} expired={} expired before first={} generations={} previous={} recordings={} local delta={} MiB",

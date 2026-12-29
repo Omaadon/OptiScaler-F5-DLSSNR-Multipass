@@ -314,6 +314,7 @@ void IFGFeature_Dx12::NewFrame()
     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
 
     _frameResources[fIndex].clear();
+    _inputOwner[fIndex].reset();
     _lastFGFramePresentId = _fgFramePresentId;
 }
 
@@ -337,7 +338,10 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
 
         // Frame resources can point at the released copies
         if (released)
+        {
             _frameResources[i].clear();
+            _inputOwner[i].reset();
+        }
     }
 
     _mvFlip.reset();

@@ -34,8 +34,8 @@ constexpr float kPreviewMaxSpeed = 24.0f; // pixels per frame that show as full 
 // Only runs at exit (the drivers are statics): the look's pass is leaked, not torn down under the loader lock
 NativeDriver::~NativeDriver() { _fakeHdr.release(); }
 
-NativeDriver::NativeDriver(const char* tag, const char* readyNote, bool opticalForGame)
-    : _tag(tag), _readyNote(readyNote), _opticalForGame(opticalForGame)
+NativeDriver::NativeDriver(const char* tag, const char* readyNote, Motion motion)
+    : _tag(tag), _readyNote(readyNote), _opticalForGame(motion == Motion::OpticalForGame)
 {
 }
 

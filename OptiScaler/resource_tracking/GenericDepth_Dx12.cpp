@@ -856,7 +856,7 @@ void Install(ID3D12Device* device)
     g_core.Start([](const std::string& line) { LOG_INFO("{}", line); });
     g_installed = true;
     if (g_spatial)
-        LOG_INFO("FSR1: detection only, D3D12 list hooks installed. Game draws are unchanged.");
+        LOG_INFO("FSR1: D3D12 replacement hooks installed, waiting for a compatible EASU pass");
     LOG_INFO("Depth finder: observing the game's depth buffers{}, after {} frames of warm-up; it stands down if the game "
              "makes an upscaler call",
              g_overlayOn.load() ? " (the overlay's copy is recorded into the game's command list)"
@@ -922,7 +922,8 @@ void OnPresent(IDXGISwapChain* swapChain)
         }
 
         g_slotsUsed = 0;
-        g_core.SetSnapshotsWanted(g_overlayOn.load() || Config::Instance()->DlssNrNativeMotion.value_or_default());
+        g_core.SetSnapshotsWanted(g_overlayOn.load() || Config::Instance()->DlssNrNativeMotion.value_or_default() ||
+                                  (g_spatial && Config::Instance()->ReplaceGameFsr1.value_or_default()));
     }
 
     // Part two in the core: counts the present, stands down or wakes, and picks once the warm-up is over.

@@ -2,6 +2,7 @@
 #include "SpatialPass_Dx12.h"
 #include "GenericDepth_Dx12.h"
 #include <Config.h>
+#include <dlssnr/DlssNr_StreamlinePicture.h>
 #include <State.h>
 #include <Util.h>
 #include <framegen/IFGFeature_Dx12.h>
@@ -27,6 +28,7 @@ constinit std::atomic<uint64_t> frame { 1 }, easu {}, rcas {}, inferred {}, reso
     geometry {};
 constinit std::atomic<uint64_t> rejected[size_t(Refusal::Count)] {};
 constinit std::atomic<UINT> renderWidth {}, renderHeight {};
+constinit std::atomic<UINT> displayWidth {};
 constinit std::atomic<DXGI_FORMAT> depthFormat {};
 
 struct Mapped
@@ -450,6 +452,29 @@ Refusal Validate(const ListState& s, Facts& f, Plan& plan)
     return why;
 }
 
+void ChooseJitter(ListState& s)
+{
+    if (s.jitterChosen)
+        return;
+    s.jitterChosen = true;
+    if (!JitterEnabled() || motionVectors || !Config::Instance()->ReplaceGameFsr1.value_or_default())
+        return;
+    const double ratio = double(displayWidth.load()) / std::max(1u, renderWidth.load());
+    const auto phase = UINT(frame.load() % std::max(1u, UINT(8 * ratio * ratio))) + 1;
+    auto halton = [&](UINT base)
+    {
+        float fraction = 1.f, value = -.5f;
+        for (auto i = phase; i; i /= base)
+        {
+            fraction /= float(base);
+            value += fraction * float(i % base);
+        }
+        return value;
+    };
+    s.jitterX = halton(2);
+    s.jitterY = halton(3);
+}
+
 void Detect(List* list, ListState& s, Facts f)
 {
     Pipeline p;
@@ -515,7 +540,11 @@ void Detect(List* list, ListState& s, Facts f)
         auto* expected = pendingHudless.load();
         if (expected && lastPass == now && (expected == f.input.resource || s.lastOutput == expected) &&
             f.output.resource && !s.inRenderPass && pendingHudless.compare_exchange_strong(expected, nullptr))
+        {
             ++hudless;
+            s.copyAfterDraw = f.output.resource;
+            s.copyState = compute ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
         return;
     }
     if (s.frame != now)
@@ -533,8 +562,12 @@ void Detect(List* list, ListState& s, Facts f)
                      f.outputDesc.Width, f.outputDesc.Height, int(f.output.format), int(depthFormat.load()));
         return;
     }
+    // A separate upscale list uses the same phase as the scene lists recorded for this present.
+    if (geometry)
+        ChooseJitter(s);
     const UINT w = plan.inputRect.right - plan.inputRect.left, h = plan.inputRect.bottom - plan.inputRect.top;
     const bool changed = renderWidth.exchange(w) != w;
+    displayWidth = plan.box.right;
     const bool resized = renderHeight.exchange(h) != h;
     plan.jitterX = s.jitterX;
     plan.jitterY = s.jitterY;
@@ -546,10 +579,14 @@ void Detect(List* list, ListState& s, Facts f)
                  plan.inputRect.top, plan.inputRect.right, plan.inputRect.bottom, plan.box.right, plan.box.bottom,
                  int(plan.output.format), int(depthFormat.load()), plan.constantsUsed, p.infer, plan.jitterX,
                  plan.jitterY);
-    s.lastOutput = plan.output.resource;
-    lastPass = now;
-    pendingHudless = s.lastOutput;
+    auto* previous = s.work;
     Replace(list, s, plan);
+    if (s.work != previous)
+    {
+        s.lastOutput = plan.output.resource;
+        lastPass = now;
+        pendingHudless = s.lastOutput;
+    }
 }
 
 void Scene(List* list, ListState& s, bool drawGeometry)
@@ -561,8 +598,8 @@ void Scene(List* list, ListState& s, bool drawGeometry)
     {
         ++geometry;
         depthFormat = s.dsv.format;
+        ChooseJitter(s);
     }
-    // Detection never changes a viewport. A replacement supplies the offset on the first scene draw.
     const bool move = scene && !motionVectors && (s.jitterX || s.jitterY);
     if (move == s.moved)
         return;
@@ -612,6 +649,8 @@ template <typename Hook, auto Update> void Observe()
         next(list, args...);
         if (s && s->work != prior)
             list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        if (s && s->copyAfterDraw)
+            HandHudless(list, *s);
     };
 }
 
@@ -868,7 +907,14 @@ LONG Attach(ID3D12Device* device, List* list)
     return status == NO_ERROR ? ObserveLists(list) : status;
 }
 
-bool OnPresent(ID3D12CommandQueue* queue)
+const char* Status()
+{
+    return executeOriginal && GenericDepthDx12::Installed() ? Snapshot() : "off (restart to install hooks)";
+}
+
+bool Owns(const void* feature) { return native::fsr1::Owns(feature); }
+
+bool OnPresent(ID3D12CommandQueue* queue, bool hdr)
 {
     if (!GenericDepthDx12::Installed() || !executeOriginal)
         return false;
@@ -900,6 +946,6 @@ bool OnPresent(ID3D12CommandQueue* queue)
     ID3D12CommandQueue* real = nullptr;
     if (queue && Util::CheckForRealObject(__FUNCTION__, queue, reinterpret_cast<IUnknown**>(&real)))
         queue = real;
-    return Present(queue, now, passes, enabled);
+    return Present(queue, now, passes, enabled && !DlssNr::StreamlinePicture::NativeFgRunning(), hdr);
 }
 } // namespace SpatialPassDx12

@@ -91,6 +91,7 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     std::unordered_map<FG_ResourceType, Dx12Resource> _frameResources[BUFFER_COUNT] {};
     std::unordered_map<FG_ResourceType, ID3D12Resource*> _resourceCopy[BUFFER_COUNT] {};
     std::shared_mutex _resourceMutex[BUFFER_COUNT];
+    std::shared_ptr<void> _inputOwner[BUFFER_COUNT];
 
     std::unique_ptr<RF_Dx12> _mvFlip;
     std::unique_ptr<RF_Dx12> _depthFlip;
@@ -138,6 +139,12 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     virtual void EvaluateState(ID3D12Device* device, FG_Constants& fgConstants) = 0;
 
     virtual bool SetResource(Dx12Resource* inputResource) = 0;
+    void PinInput(const std::shared_ptr<void>& owner)
+    {
+        const auto i = GetIndex();
+        std::unique_lock lock(_resourceMutex[i]);
+        _inputOwner[i] = owner;
+    }
     virtual void SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue) = 0;
 
     ID3D12GraphicsCommandList* GetUICommandList(int index = -1);
