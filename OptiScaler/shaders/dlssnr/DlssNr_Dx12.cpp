@@ -2745,7 +2745,7 @@ void SelectWeights(const Config& cfg, bool primary = false)
     // With an engine set latched the Preset A weights name is the engine's (Original, 2xPass, 3xPass): the plugin gets
     // its number, the DLL gets none (a pass the engine does not run uses Base kernels and the stock Preset A weights).
     // The Preset B weights set is still handed to the DLL for the passes it runs; a Preset B pass on the engine uses
-    // the set's own Model B weights and never reads it.
+    // that set's INT8 file or the kernel set's own Model B weights (Engine::OnLatch).
     const bool engineSet = DlssNr::Engine::EngineSetLatched();
     NoteModelDllVersion();
     DlssNr::Weights::Select(g_nr.weightsSelect, engineSet ? std::string() : cfg.DlssNrWeightsSetA.value_or_default(),
@@ -3317,7 +3317,9 @@ void LatchKernelSet(const Config& cfg)
     // been put there since)
     DlssNr::Engine::OnLatch(DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
                             DlssNr::KernelSet::Root(), cfg.DlssNrWeightsSetA.value_or_default(),
-                            (latch.switched && DlssNr::Engine::NeedsRetry()) || DlssNr::Engine::TakeRetryRequest());
+                            (latch.switched && DlssNr::Engine::NeedsRetry()) || DlssNr::Engine::TakeRetryRequest(),
+                            { cfg.DlssNrWeightsSetB.value_or_default(),
+                              DlssNr::Weights::Folder(cfg.DlssNrWeightsSetB.value_or_default()) });
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).

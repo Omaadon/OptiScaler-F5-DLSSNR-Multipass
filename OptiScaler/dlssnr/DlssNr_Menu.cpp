@@ -730,6 +730,48 @@ static const char* ModelWeightsCardWarning(Config* config)
     return nullptr;
 }
 
+// The passes on Preset B or Default, by who runs them (passes 4 and up use Pass 1's preset; the driver proxy runs one
+// pass), and what became of the Preset B weights set on the engine set. The Status page shows the same words.
+struct ModelBUse
+{
+    bool onEngine = false; // the engine set's Model B: its own weights, or the weights set's INT8 file
+    bool onDll = false;    // the weights set's file for the DLL
+    std::string line;      // about the engine's passes ("" = nothing to say)
+    bool warns = false;
+};
+
+static unsigned PassesWithOwnPreset(Config* config)
+{
+    const unsigned passes =
+        config->DlssNrUseProxy.value_or_default() ? 1u : std::max(1u, config->DlssNrPasses.value_or_default());
+    return std::min(passes, 3u);
+}
+
+static ModelBUse ReadModelBUse(Config* config)
+{
+    using namespace DlssNr::EngineRules;
+    const WeightsBState state = DlssNr::Engine::WeightsBNow(config->DlssNrWeightsSetB.value_or_default());
+    ModelBUse use;
+    for (unsigned pass = 0; pass < PassesWithOwnPreset(config); ++pass)
+    {
+        const unsigned preset = DlssNr::Profiles::PassPreset(*config, pass);
+        if (preset == 1u)
+            continue;
+        // While the files are read no pass runs on the engine yet: the ones that will count
+        const bool engine =
+            state == WeightsBState::Reading
+                ? ModelFor({ true, true, true, DlssNr::Engine::Route().DllHasSmall() }, preset) == Net::B
+                : DlssNr::Engine::PassOnEngine(preset);
+        (engine ? use.onEngine : use.onDll) = true;
+    }
+    if (use.onEngine)
+    {
+        use.line = WeightsBLine(state, DlssNr::Engine::LatchedSetName());
+        use.warns = WeightsBWarns(state);
+    }
+    return use;
+}
+
 // cardHelp: the card's one HelpMarker, drawn on the first combo's line
 // kernelSetLine: the Kernels page says in one line of its own what became of this model's set under the active kernel
 // set, so the outcome line below stays out
@@ -752,10 +794,15 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
         scanned[slot] = current;
         scannedModels[slot] = current.empty() ? DlssNr::WeightsRules::Models {} : ScanWeightsSet(current);
     }
+    // On an INT8 set that runs Model B, the file that counts for Preset B is the INT8 one
+    const bool int8B = !modelA && DlssNr::Engine::LatchedHasModelB();
     std::string shown = stock;
     if (!current.empty())
-        shown =
-            (modelA ? scannedModels[slot].a : scannedModels[slot].b) ? current : current + " (no file for this model)";
+    {
+        const auto& models = scannedModels[slot];
+        const bool hasFile = modelA ? models.a : int8B ? models.b8 : models.b;
+        shown = hasFile ? current : current + (int8B ? " (no INT8 file)" : " (no file for this model)");
+    }
 
     const char* label = modelA ? "Preset A weights" : "Preset B weights";
     if (Ui::BeginCombo(label, shown.c_str()))
@@ -777,8 +824,13 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
         if (ImGui::Selectable(stock.c_str(), current.empty()))
             option = std::string();
         for (const auto& name : DlssNr::WeightsRules::ListFor(sets, modelA))
-            if (ImGui::Selectable(name.c_str(), name == current))
+        {
+            const auto isIt = [&](const auto& set) { return set.name == name; };
+            const auto set = int8B ? std::find_if(sets.begin(), sets.end(), isIt) : sets.end();
+            const bool noInt8 = set != sets.end() && !set->models.b8;
+            if (ImGui::Selectable(noInt8 ? (name + " (no INT8 file)").c_str() : name.c_str(), name == current))
                 option = name;
+        }
         ImGui::EndCombo();
     }
     if (cardHelp != nullptr)
@@ -788,22 +840,11 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
         return;
 
     // Preset A (1) runs Model A; Default, B and the legacy 3 run Model B on 310.9 DLLs (310.8 has only Model A, so
-    // the line says "on 310.9 DLLs": the model DLL's version is not known here). Passes 4 and up use Pass 1's; the
-    // driver proxy runs one pass.
-    const unsigned passes =
-        config->DlssNrUseProxy.value_or_default() ? 1u : std::max(1u, config->DlssNrPasses.value_or_default());
-    // A pass the engine set runs as Model B uses the set's own small weights, not this list's: it is not a use of it
-    bool usesA = false, usesB = false, engineRunsB = false;
-    for (unsigned pass = 0; pass < std::min(passes, 3u); ++pass)
-    {
-        const unsigned preset = DlssNr::Profiles::PassPreset(*config, pass);
-        const bool onEngineAsB = preset != 1u && DlssNr::Engine::PassOnEngine(preset);
-        engineRunsB = engineRunsB || onEngineAsB;
-        if (preset == 1u)
-            usesA = true;
-        else if (!onEngineAsB)
-            usesB = true;
-    }
+    // the line says "on 310.9 DLLs": the model DLL's version is not known here)
+    bool usesA = false;
+    for (unsigned pass = 0; pass < PassesWithOwnPreset(config); ++pass)
+        usesA = usesA || DlssNr::Profiles::PassPreset(*config, pass) == 1u;
+    const ModelBUse useB = modelA ? ModelBUse {} : ReadModelBUse(config);
     // One amber line at most: "not used now" says it all while no pass runs this model, whatever the forwarder did
     const auto warn = [](const char* text)
     {
@@ -811,15 +852,22 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
         ImGui::TextWrapped("%s", text);
         ImGui::PopStyleColor();
     };
-    // A pass the engine runs as Model B reads the set's own small weights, never this list: said with the latched set's
-    // name (a pass on the DLL beside it, such as Default on a DLL without the small network, still uses the list)
-    if (const std::string latchedSet = DlssNr::Engine::LatchedSetName(); !modelA && engineRunsB && !latchedSet.empty())
+    // What the engine set does with this set for the passes it runs as Model B. A pass on the DLL beside them (Default
+    // on a DLL without the small network) uses the DLL's file, so the lines below still speak of that one.
+    if (useB.onEngine)
     {
-        warn(DlssNr::EngineRules::WeightsBLine(latchedSet).c_str());
-        if (!usesB)
+        if (useB.warns)
+            warn(useB.line.c_str());
+        else if (!useB.line.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", useB.line.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!useB.onDll)
             return;
     }
-    if (DlssNr::WeightsRules::NotUsedNow(true, modelA, usesA, usesB))
+    if (DlssNr::WeightsRules::NotUsedNow(true, modelA, usesA, useB.onDll))
     {
         warn(modelA ? "Not used now: no pass runs Preset A (on 310.9 DLLs)."
                     : "Not used now: no pass runs Preset B or Default (on 310.9 DLLs).");
@@ -1475,7 +1523,7 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                 ImGui::EndCombo();
             }
             HelpMarker("This set offers its own weights; a name it does not list runs the set's default weights, "
-                       "the first entry of the list.");
+                       "the first entry of the list. On an INT8 kernel set a weights set needs its INT8 file.");
             line(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
                  DlssNr::EngineRules::ReuseLine(manifest.valid ? manifest.kind : DlssNr::Engine::LatchedKindNow()));
             // What runs, not what is saved: a name the set does not list, and 2xPass / 3xPass (which hold two / three
@@ -1502,7 +1550,8 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                          "Preset A is the main model, Preset B and Default the small model. Stock: the "
                          "weights of the DLL or the kernel set. A set needs a file made for this DLL (the 8-digit "
                          "number in the file name); without one the stock weights run. V7 and V8 can use that "
-                         "file too, or one of their own. Can be changed while Neural Rendering is on (a short hitch)."
+                         "file too, or one of their own. Can be changed while Neural Rendering is on (a short hitch). "
+                         "On an INT8 kernel set a weights set needs its INT8 file."
                        : nullptr,
                 setOwnWeights);
             if (setOwnWeights)
@@ -1539,7 +1588,8 @@ static void ModelWeightsCard(Config* config, float menuResScale)
             "on that preset uses it: Preset A is the main model, Preset B and Default the small model. Stock: the "
             "weights inside nvngx_dlssnr.dll. A file is used only by the DLL it was made for; otherwise the stock "
             "weights run and OptiScaler.log says why. Changing a set rebuilds Neural Rendering (a short hitch). "
-            "DirectX 12 and Vulkan (native or bridged); DirectX 11 only when bridged to DirectX 12.");
+            "DirectX 12 and Vulkan (native or bridged); DirectX 11 only when bridged to DirectX 12. "
+            "On an INT8 kernel set a weights set needs its INT8 file.");
         ModelWeightsCombo(config, false, nullptr);
         if (const char* line = ModelWeightsCardWarning(config); line != nullptr)
         {
@@ -7226,6 +7276,10 @@ StatusSummary CurrentStatusSummary(Config* config)
     summary.mode = in.mode;
     summary.gameCallsUpscaler = in.gameCallsUpscaler;
     summary.backend = BackendName();
+
+    const ModelBUse useB = ReadModelBUse(config);
+    summary.weightsB = useB.line;
+    summary.weightsBOnDll = useB.onDll || !useB.onEngine;
 
     if (const auto route = ReadVulkanRoute(config); route.offered)
         summary.vulkanRoute =

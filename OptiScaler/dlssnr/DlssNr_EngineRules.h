@@ -7,14 +7,18 @@
 // manifest, which weights names it offers, which GPU it refuses, which pass the engine runs, how often the ViT
 // bottleneck is reused, and the words of the status lines.
 
+#include "DlssNr_WeightsRules.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -855,11 +859,181 @@ inline std::string ModelBFailedLine(const std::string& reason)
     return "Preset B runs the DLL's own kernels: " + (reason.empty() ? std::string("Model B did not start") : reason);
 }
 
-// A Preset B weights set is chosen while the engine runs Model B: the engine reads its own weights only
-inline std::string WeightsBLine(const std::string& setName)
+// ---- [DlssNr] WeightsSetB on an INT8 set that has Model B
+// A weights set (a folder in OptiScaler\nr_weights) can hold Model B's records for the INT8 engine beside its files for
+// the DLL: a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records, and the records list.
+// Both names carry the CRC32 of those own records, which set.txt lists: the right file is found without reading any.
+
+inline std::string Hex8(uint32_t v)
 {
-    return "Preset B weights set not used with " + setName + ": its own weights run";
+    char text[9];
+    snprintf(text, sizeof(text), "%08X", v);
+    return text;
 }
+
+// extension: ".diff" or ".txt"
+inline std::string Int8WeightsFile(uint32_t stockCrc, const char* extension)
+{
+    return std::string(WeightsRules::kResourceBInt8) + "." + Hex8(stockCrc) + extension;
+}
+
+// One of the set's own Model B files in its list (null = it lists none by that name)
+inline const File* ListedB(const Manifest& m, const std::string& name)
+{
+    for (const File& f : m.filesB)
+        if (EqualsNoCase(f.path, "modelB/" + name))
+            return &f;
+    return nullptr;
+}
+
+// What a weights set folder holds for these own records, from its file names
+enum class Int8Files
+{
+    None,       // no INT8 file at all
+    OtherStock, // INT8 files, all made for other records
+    Incomplete, // the difference file or its list is missing
+    Found
+};
+
+inline Int8Files FindInt8Files(const std::vector<std::string>& names, uint32_t stockCrc)
+{
+    bool any = false, diff = false, list = false;
+    for (const std::string& name : names)
+    {
+        any = any || WeightsRules::StartsWithNoCase(name, std::string(WeightsRules::kResourceBInt8) + ".");
+        diff = diff || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".diff"));
+        list = list || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".txt"));
+    }
+    if (diff && list)
+        return Int8Files::Found;
+    if (diff || list)
+        return Int8Files::Incomplete;
+    return any ? Int8Files::OtherStock : Int8Files::None;
+}
+
+// Is this records list one the plugin can run in place of the kernel set's own? The network is the same, so every
+// launch line (name, offset, size) must be the same; only the blend weight is the weights set's own, and it must be
+// there. A list that fails here would make the Model B create fail later, and Preset B would leave the engine.
+inline bool RecordsListFits(std::string_view list, std::string_view own)
+{
+    struct Parsed
+    {
+        std::vector<std::string> launches; // their words, one space apart
+        bool blend = false, bad = false;
+    };
+    const auto parse = [](std::string_view text)
+    {
+        Parsed p;
+        while (!text.empty())
+        {
+            const size_t end = text.find('\n');
+            std::string_view line = Trim(text.substr(0, end));
+            text = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
+            std::string words;
+            while (!line.empty())
+            {
+                const size_t gap = line.find_first_of(" \t");
+                if (!words.empty())
+                    words += ' ';
+                words += line.substr(0, gap);
+                line = gap == std::string_view::npos ? std::string_view() : Trim(line.substr(gap));
+            }
+            if (words.rfind("launch ", 0) == 0)
+                p.launches.push_back(std::move(words));
+            else if (words.rfind("blendweight", 0) == 0)
+            {
+                unsigned long long value = 0;
+                // float16 bits; the plugin takes the last line, so every one of them must be good
+                if (words.rfind("blendweight ", 0) == 0 && ParseUnsigned(words.substr(12), value, 16) &&
+                    value <= 0xFFFF)
+                    p.blend = true;
+                else
+                    p.bad = true;
+            }
+        }
+        return p;
+    };
+    const Parsed a = parse(list), b = parse(own);
+    return a.blend && !a.bad && !a.launches.empty() && a.launches == b.launches;
+}
+
+// What became of the chosen Preset B weights set on the INT8 set. Decided by the check on the worker thread, not from
+// how the folder looks. Every state but InUse runs the kernel set's own Model B records.
+enum class WeightsBState
+{
+    Stock,       // none chosen
+    InUse,       // the set's INT8 file runs
+    Reading,     // the check is running
+    NoInt8File,  // the folder has none
+    OtherStock,  // made for another version of the kernel set's records
+    Damaged,     // the difference file or its list is damaged or missing
+    NoNumber,    // no weights number of the plugin is free any more this session
+    CannotUnpack // the unpacked records could not be made or written
+};
+
+inline bool WeightsBWarns(WeightsBState s)
+{
+    return s != WeightsBState::Stock && s != WeightsBState::InUse && s != WeightsBState::Reading;
+}
+
+// Something the player can put right outside the game: a flip of the Neural Rendering switch looks again
+inline bool WeightsBRetry(WeightsBState s) { return WeightsBWarns(s) && s != WeightsBState::NoNumber; }
+
+// The one sentence about it, for the menu, the Status page and the log ("" = nothing to say)
+inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
+{
+    const std::string notUsed = "Not used with " + kernelSet + ": ";
+    const std::string own = " The kernel set's own weights run.";
+    switch (s)
+    {
+    case WeightsBState::Stock:
+        break;
+    case WeightsBState::InUse:
+        return "Runs on " + kernelSet + " with this set's INT8 file.";
+    case WeightsBState::Reading:
+        return "Reading the INT8 file...";
+    case WeightsBState::NoInt8File:
+        return notUsed + "this weights set has no INT8 file." + own;
+    case WeightsBState::OtherStock:
+        return notUsed + "its INT8 file was made for another version of the kernel set." + own;
+    case WeightsBState::Damaged:
+        return notUsed + "the INT8 file is damaged. Copy the weights set again." + own;
+    case WeightsBState::NoNumber:
+        return notUsed + "too many weights sets tried this session. Restart the game to use this one.";
+    case WeightsBState::CannotUnpack:
+        return notUsed + "the INT8 file could not be unpacked (disk full or folder read-only)." + own;
+    }
+    return {};
+}
+
+// The weights numbers (1 to 7) Model B's records run under, for the session. The router's wait for old weights to leave
+// the GPU knows them by number only, so two different records never share one. The kernel set's own records keep the
+// number of its set.txt; every other set gets a free one and keeps it.
+class WeightsBNumbers
+{
+  public:
+    // `scope`: the kernel set (each has its own plugin, so its own numbers). `records`: what tells the records apart.
+    // `preferred`: taken when it is free. 0 = none is free.
+    int Assign(const std::string& scope, int stockNumber, const std::string& records, int preferred = 0)
+    {
+        std::map<int, std::string>& used = _used[scope + "|" + std::to_string(stockNumber)];
+        for (const auto& u : used)
+            if (u.second == records)
+                return u.first;
+        const auto free = [&](int n) { return n >= 1 && n <= kMax && n != stockNumber && used.count(n) == 0; };
+        int number = free(preferred) ? preferred : 0;
+        for (int n = 1; n <= kMax && number == 0; ++n)
+            if (free(n))
+                number = n;
+        if (number != 0)
+            used[number] = records;
+        return number;
+    }
+    static constexpr int kMax = 7;
+
+  private:
+    std::map<std::string, std::map<int, std::string>> _used;
+};
 
 // Reuse bottleneck, per evaluation, for an engine feature: what the plugin is asked (nr_engine_set_reuse)
 enum class ReuseMode
