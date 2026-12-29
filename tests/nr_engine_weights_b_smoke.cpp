@@ -498,17 +498,38 @@ int main(int argc, char** argv)
                 DWORD n = 0;
                 const bool made = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &tagged,
                                                   REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, nullptr, 0, &n, nullptr) != 0;
+                CloseHandle(h);
                 if (made)
                 {
                     CHECK((GetFileAttributesW(synced.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
                     CHECK(!EngineWeightsB::IsLink(synced) && EngineWeightsB::IsCacheFolder(synced));
-                    CHECK(DeviceIoControl(h, FSCTL_DELETE_REPARSE_POINT, &tagged, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE,
-                                          nullptr, 0, &n, nullptr));
                 }
                 else
-                    printf("  SKIPPED: this drive takes no other reparse point (error %lu)\n", GetLastError());
+                    printf("  SKIPPED: this drive takes no other reparse point\n");
+                CHECK(RemoveDirectoryW(synced.c_str()));
+            }
+            // A junction whose maker still has it open: a link from the first moment
+            {
+                const fs::path fresh = cache / "modelB_0000002A_0000002B";
+                fs::create_directories(fresh, ec);
+                const std::wstring target = L"\\??\\" + fs::absolute(os).wstring();
+                const WORD bytes = (WORD) (target.size() * sizeof(wchar_t));
+                // REPARSE_DATA_BUFFER of a mount point: tag, length, 0, then where the two names are, then the names
+                std::vector<BYTE> data(16 + bytes + 4);
+                const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+                const WORD fields[] = { (WORD) (data.size() - 8), 0, 0, bytes, (WORD) (bytes + 2), 0 };
+                memcpy(data.data(), &tag, 4);
+                memcpy(data.data() + 4, fields, sizeof(fields));
+                memcpy(data.data() + 16, target.data(), bytes);
+                HANDLE h = CreateFileW(fresh.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                DWORD n = 0;
+                if (DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, data.data(), (DWORD) data.size(), nullptr, 0, &n, nullptr))
+                    CHECK(EngineWeightsB::IsLink(fresh) && !EngineWeightsB::IsCacheFolder(fresh));
+                else
+                    printf("  SKIPPED: this drive takes no junction (error %lu)\n", GetLastError());
                 CloseHandle(h);
-                fs::remove(synced, ec);
+                CHECK(RemoveDirectoryW(fresh.c_str()) && fs::exists(os));
             }
             fill(outside);
             const fs::path linked = cache / "modelB_00000001_00000002_00000003", linkedOld = cache / "modelB_0000000A_0000000B";
@@ -594,6 +615,53 @@ int main(int argc, char** argv)
                     printf("  SKIPPED: this user cannot make a symbolic link (error %lu)\n", GetLastError());
                 r = {};
             }
+            // Damaged records that are a symbolic link in the set's real folder, or a link to nothing: neither they nor
+            // their target are deleted, and nothing is unpacked beside them, however often the set is picked
+            for (const bool dangling : { false, true })
+            {
+                const fs::path records = cacheOne / "int8_set1.bin", target = outside / "target.bin";
+                fs::remove(records, ec);
+                Bytes bad = one;
+                bad[100] ^= 1;
+                if (!dangling)
+                    Put(target, bad);
+                if (CreateSymbolicLinkW(records.c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+                {
+                    const int before = unpacks;
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        EngineRules::WeightsBNumbers fresh;
+                        r = start(fresh);
+                        CHECK(r.state == WeightsBState::DamagedStays && unpacks == before);
+                    }
+                    CHECK(EngineWeightsB::IsLink(records) && (dangling || Get(target) == bad));
+                    // the link deleted, as the sentence says: it runs
+                    CHECK(DeleteFileW(records.c_str()));
+                    EngineRules::WeightsBNumbers fresh;
+                    r = start(fresh);
+                    CHECK(r.state == WeightsBState::InUse && r.unpacked);
+                    r = {};
+                }
+                else
+                    printf("  SKIPPED: this user cannot make a symbolic link (error %lu)\n", GetLastError());
+                fs::remove(target, ec);
+            }
+            // The cache folder is a link to a place that is gone: said before anything is unpacked
+            {
+                const fs::path gone = os / "gone", lost = os / "lost_cache";
+                fs::create_directories(gone, ec);
+                if (link(lost, gone))
+                {
+                    fs::remove(gone, ec);
+                    job.cacheRoot = lost;
+                    EngineRules::WeightsBNumbers fresh;
+                    const int before = unpacks;
+                    r = start(fresh);
+                    CHECK(r.state == WeightsBState::Linked && unpacks == before && !fs::exists(gone));
+                    job.cacheRoot = cache;
+                    CHECK(RemoveDirectoryW(lost.c_str()));
+                }
+            }
             // The cache folder itself is a link: it is used, and never cleaned
             const fs::path realCache = os / "real_cache", linkedCache = os / "linked_cache";
             fill(realCache / "modelB_0000000C_0000000D");
@@ -618,7 +686,7 @@ int main(int argc, char** argv)
                                                 ++unpacks;
                                                 return WeightsDiff::UnpackLzms(p, n, out, size);
                                             });
-                CHECK(r.state == WeightsBState::Linked && Get(records) == bad && unpacks == before);
+                CHECK(r.state == WeightsBState::DamagedStays && Get(records) == bad && unpacks == before);
                 CHECK(RemoveDirectoryW(linkedCache.c_str()));
             }
             CHECK(othersWhole());

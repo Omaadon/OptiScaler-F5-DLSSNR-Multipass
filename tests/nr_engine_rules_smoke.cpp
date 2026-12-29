@@ -270,6 +270,10 @@ int main()
                   "Not used with INT8 (RTX 30+): nr_kernels\\cache or this set's folder in it is a link. Replace the link "
                   "with a real folder, then pick the set again." +
                       runsOwn);
+            CHECK(WeightsBLine(S::DamagedStays, set) ==
+                  "Not used with INT8 (RTX 30+): a damaged unpacked file in nr_kernels\\cache was left there because of "
+                  "a link. Delete that file, then pick the set again." +
+                      runsOwn);
             CHECK(WeightsBLine(S::OwnUnreadable, set) ==
                   "Not used with INT8 (RTX 30+): the kernel set's own Model B files could not be read. Copy the "
                   "nr_kernels folder again.");
@@ -278,7 +282,7 @@ int main()
             for (const S s : { S::Stock, S::InUse, S::Reading })
                 CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && *WeightsBShort(s) == 0);
             for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
-                               S::Linked, S::OwnUnreadable, S::CannotStart })
+                               S::Linked, S::DamagedStays, S::OwnUnreadable, S::CannotStart })
                 CHECK(WeightsBWarns(s) && *WeightsBShort(s) != 0 && WeightsBRetry(s) == (s != S::NoNumber));
 
             // the presets of the passes that run, no more and in their order

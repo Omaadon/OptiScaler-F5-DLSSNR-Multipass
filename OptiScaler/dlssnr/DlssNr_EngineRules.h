@@ -983,7 +983,8 @@ enum class WeightsBState
     NoNumber,      // no weights number of the plugin is free any more this session
     CannotUnpack,  // the unpacked records could not be made or written
     CannotOpen,    // they are there and good, but another program keeps them from being opened
-    Linked,        // the folder they belong in is a link, or a damaged one stays there because the cache is a link
+    Linked,        // the folder they belong in is a link, or the cache is one that leads nowhere
+    DamagedStays,  // damaged ones are there and are not deleted, because they or the cache are a link
     OwnUnreadable, // the kernel set's own Model B files could not be read, which the difference is against
     CannotStart    // the plugin could not start Model B with them
 };
@@ -1029,6 +1030,11 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
                "nr_kernels\\cache or this set's folder in it is a link. Replace the link with a real folder, then pick "
                "the set again." +
                own;
+    case WeightsBState::DamagedStays:
+        return notUsed +
+               "a damaged unpacked file in nr_kernels\\cache was left there because of a link. Delete that file, then "
+               "pick the set again." +
+               own;
     case WeightsBState::OwnUnreadable:
         return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
     case WeightsBState::CannotStart:
@@ -1056,6 +1062,8 @@ inline const char* WeightsBShort(WeightsBState s)
         return "cannot open the INT8 file";
     case WeightsBState::Linked:
         return "cache folder is a link";
+    case WeightsBState::DamagedStays:
+        return "damaged file in the cache";
     case WeightsBState::OwnUnreadable:
         return "kernel set unreadable";
     case WeightsBState::CannotStart:

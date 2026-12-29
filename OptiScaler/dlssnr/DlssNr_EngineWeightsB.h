@@ -19,7 +19,7 @@
 //
 // Files are deleted by fixed names only, in folders this file made (IsCacheFolder), and never through a link. A set's
 // own folder that is a link is not used at all. A cache folder that is itself a link is used, but nothing in it is
-// deleted: not the unpacked records of older sets, and not damaged ones, which then stay in the way (Linked).
+// deleted: not the unpacked records of older sets, and not damaged ones, which then stay in the way (DamagedStays).
 
 #include "DlssNr_EngineRules.h"
 #include "DlssNr_WeightsUnpack.h"
@@ -100,18 +100,23 @@ inline std::shared_ptr<void> HoldRecords(const std::filesystem::path& file, cons
 // deduplicated files and folders carry other tags: those are the real ones.
 inline bool IsLinkTag(DWORD tag) { return IsReparseTagNameSurrogate(tag); }
 
-// The entry itself is a link (asked of the entry, not of its target)
+// The entry itself is a link (asked of the entry, not of its target). The tag is read from the entry too, not from its
+// folder's list, which learns of a new link only when the program that makes it lets go of it. When it cannot be read,
+// nobody knows what the entry is, and it is left alone like a link.
 inline bool IsLink(const std::filesystem::path& path)
 {
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
         return false;
-    WIN32_FIND_DATAW entry {};
-    const HANDLE find = FindFirstFileW(path.c_str(), &entry);
-    if (find == INVALID_HANDLE_VALUE)
-        return true; // nobody knows what it is: left alone
-    FindClose(find);
-    return (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && IsLinkTag(entry.dwReserved0);
+    const HANDLE h =
+        CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return true;
+    FILE_ATTRIBUTE_TAG_INFO info {};
+    const bool read = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) != 0;
+    CloseHandle(h);
+    return !read || IsLinkTag(info.ReparseTag);
 }
 
 // A folder this file made: modelB_<8 hex>_<8 hex>, with or without _<8 hex>, a real folder in a real cache folder. The
@@ -478,6 +483,8 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     const fs::path dir = job.cacheRoot / folderName;
     if (IsLink(dir)) // somebody else's folder: nothing is written or replaced in it
         return end(State::Linked, EngineRules::PathText(dir) + " is a link");
+    if (IsLink(job.cacheRoot) && !fs::exists(job.cacheRoot, ec)) // nowhere to unpack to
+        return end(State::Linked, EngineRules::PathText(job.cacheRoot) + " is a link to a place that is not there");
     const auto entryFor = [&](int number)
     { return EngineRules::File { RecordsName(number, ".bin"), job.stock.size, result.crc, {} }; };
     const auto stampFor = [&](int number) { return EngineRules::FolderStamp(dir, { entryFor(number) }, folderName); };
@@ -502,7 +509,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     {
         // Asked first: a file that another game finishes just after the look at it is not a damaged one
         const fs::path file = dir / RecordsName(n, ".bin");
-        const bool there = fs::exists(file, ec);
+        const bool there = fs::exists(file, ec) || IsLink(file); // (a link to nothing is in the way as well)
         bool busy = false;
         cachedHold = there ? HoldRecords(file, cancel, busy) : nullptr;
         if (busy && !cancel) // it cannot be read, so nobody knows that it is damaged
@@ -515,14 +522,14 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
             return end(State::Reading, {});
         if (there && cached == 0) // damaged: of no use to anybody
         {
-            if (IsCacheFolder(dir))
+            if (IsCacheFolder(dir) && !IsLink(file))
                 RemoveFile(file);
             else
                 stays = EngineRules::PathText(file);
         }
     }
     if (cached == 0 && !stays.empty())
-        return end(State::Linked, stays + " is damaged, and stays because the cache folder is a link");
+        return end(State::DamagedStays, stays + " is damaged, and stays because it or the cache folder is a link");
     if (!numbers.HasRoom(job.kernelSet, job.stockNumber, folderName))
         return end(State::NoNumber, "all weights numbers are taken");
 
