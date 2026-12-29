@@ -85,9 +85,8 @@ template <typename... Hooks> LONG Attach(void** table)
     return status;
 }
 
-inline LONG Install(void** table)
+inline LONG AttachShared(void** table)
 {
-    tables.Install(table);
     return Attach<Close, Draw, DrawIndexed, Dispatch, Viewports, Bundle, Targets, ClearDepth, Indirect>(table);
 }
 } // namespace ListHooks

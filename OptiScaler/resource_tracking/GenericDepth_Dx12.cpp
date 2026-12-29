@@ -826,10 +826,13 @@ void Install(ID3D12Device* device)
             result = DetourAttach(&(PVOID&) o_CopyDescriptors, hkCopyDescriptors);
         if (result == NO_ERROR)
             result = DetourAttach(&(PVOID&) o_CopyDescriptorsSimple, hkCopyDescriptorsSimple);
+        // Spatial registers private slots immediately, but selects shared consumers before AttachShared.
+        if (result == NO_ERROR)
+            ListHooks::tables.Install(listTable);
         if (result == NO_ERROR && g_spatial)
             result = SpatialPassDx12::Attach(realDevice, realList);
         if (result == NO_ERROR)
-            result = ListHooks::Install(listTable);
+            result = ListHooks::AttachShared(listTable);
         if (result == NO_ERROR)
             result = DetourTransactionCommit();
         else
