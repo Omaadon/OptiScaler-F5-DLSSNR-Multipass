@@ -3,12 +3,14 @@ nr_engine: the NVFP4, INT8 and FP8 Neural Rendering engines as one plugin DLL
 
 What it is
   A third party's host (wilsjo/, GPL-3.0, copied with a few small edits of ours, see SOURCE.txt) plus our shim (shim.cpp,
-  vit_reuse.h). The host records one whole Model A pass (INT8: or one Model B pass, from the plan and records of a set that
-  has Model B) on the caller's command list from kernels and weights the player supplies. One build,
+  vit_reuse.h). The host records one whole Model A pass (INT8 and NVFP4: or one Model B pass, from the plan and records of a
+  set that has Model B) on the caller's command list from kernels and weights the player supplies. One build,
   nr_engine.vcxproj, for all three kinds; every set folder carries its own copy of the DLL (the 4-bit layers cannot be
   switched off again in a loaded copy, so a copy keeps one kind).
     NVFP4  "nvfp4" folder (host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10/11.txt). RTX 50 only.
-           Has the ViT bottleneck reuse (nr_engine_set_reuse); it works through the host's 4-bit pass hook.
+           Has the ViT bottleneck reuse (nr_engine_set_reuse), for both models; it works through the host's 4-bit
+           pass hook. Model B needs the folder's fp8 subfolder too (amp_fused_128_*, amp_fused_256_*, .sm120.cubin, and
+           the manifests): the blocks Model A runs in swin4 have no 4-bit Model B, they run FP8.
     INT8   "nvfp4\int8" folder (modelA_i8.plan, int8_set<N>.bin/.txt). RTX 30 and newer. No reuse: every frame runs whole.
     FP8    "nvfp4\fp8" folder (modelA_fp8.plan, fp8_set<N>.bin/.txt). RTX 30 and newer (RTX 40 runs the sm89 code, with the
            host's per-file fallback to sm86). No reuse.
@@ -26,9 +28,11 @@ Exports (C, __cdecl)
                                             host_version=... only loads a DLL that answers the same
   nr_engine_configure(packDir, weightSet)   pack folder and weight set for the next create (NVFP4 0/10/11, INT8 1-4,
                                             FP8 5, 6)
-  nr_engine_configure_b(folderB, weightSet) INT8 only: the folder with Model B's plan (modelB_i8.plan) and records
-                                            (int8_set<N>.bin/.txt, which must carry a blendweight line) and its weights number
-                                            (1-7). The next create with preset 2 runs Model B; preset 1 (any other) runs
+  nr_engine_configure_b(folderB, weightSet) INT8 and NVFP4: the folder with Model B's plan and records and its weights
+                                            number (1-7). INT8: modelB_i8.plan, int8_set<N>.bin/.txt. NVFP4: modelB_fp4.plan,
+                                            fp8b_set<N>.bin/.txt, ffn4b_set<N>.bin/.txt, split4b_set<N>.bin and
+                                            vit4b_set<N>.bin. The int8_set / fp8b_set list must carry a blendweight line. The
+                                            next create with preset 2 runs Model B; preset 1 (any other) runs
                                             Model A. A DLL without this export is a set without Model B.
   nr_engine_owns(feature)                   1 when this DLL made the feature (route evaluate / release by it)
   nr_engine_set_driver_query(query)         the driver's own nvapi_QueryInterface where the process hooks it (before the first create)
