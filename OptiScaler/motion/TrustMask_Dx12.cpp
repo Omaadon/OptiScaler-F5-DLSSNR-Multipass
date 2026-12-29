@@ -45,8 +45,9 @@ TrustMaskDx12::~TrustMaskDx12()
         _heap->Release();
 }
 
-bool TrustMaskDx12::Init(ID3D12Device* device)
+bool TrustMaskDx12::Init(ID3D12Device* device, bool inList)
 {
+    _inList = inList;
     if (device == nullptr)
     {
         _error = "no device";
@@ -145,7 +146,7 @@ bool TrustMaskDx12::Init(ID3D12Device* device)
 
     D3D12_DESCRIPTOR_HEAP_DESC heap {};
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = kDescriptorsPerPass * kPassesPerFrame * kFramesInFlight;
+    heap.NumDescriptors = kDescriptorsPerPass * kPassesPerFrame * (_inList ? 32 : kFramesInFlight);
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 
     if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&_heap))))
@@ -288,7 +289,7 @@ void TrustMaskDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState* p
 {
     Transition(list, dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    const UINT total = kDescriptorsPerPass * kPassesPerFrame * kFramesInFlight;
+    const UINT total = kDescriptorsPerPass * kPassesPerFrame * (_inList ? 32 : kFramesInFlight);
     const UINT first = _heapCursor;
     _heapCursor = (_heapCursor + kDescriptorsPerPass) % total;
 
@@ -341,7 +342,14 @@ void TrustMaskDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState* p
     list->ResourceBarrier(1, &uavBarrier);
 }
 
-bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in)
+bool TrustMaskDx12::Prepare(UINT flowWidth, UINT flowHeight, UINT width, UINT height)
+{
+    return _inList && EnsureSize(_device, flowWidth, flowHeight) &&
+           CreateTexture(_guideDepth, width, height, kDepthFormat, L"TrustMask_GuideDepth") &&
+           CreateTexture(_guideMotion, width, height, DXGI_FORMAT_R16G16_FLOAT, L"TrustMask_GuideMotion");
+}
+
+bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, UINT bank)
 {
     // in.depthCount == 0 is a frame without depth: the mask then rests on flow and luma alone.
     if (_device == nullptr || _trust == nullptr || list == nullptr || in.flow == nullptr || in.lumaNow == nullptr ||
@@ -349,7 +357,13 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in)
         (in.depthCount > 0 && in.depths[0] == nullptr))
         return false;
 
-    if (!EnsureSize(_device, in.flowWidth, in.flowHeight))
+    if (_inList)
+    {
+        if (bank >= 32 || in.flowWidth != _width || in.flowHeight != _height)
+            return false;
+        _heapCursor = bank * kDescriptorsPerPass * kPassesPerFrame;
+    }
+    else if (!EnsureSize(_device, in.flowWidth, in.flowHeight))
     {
         _error = "creating the textures";
         return false;
@@ -360,7 +374,7 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in)
     // Counts from frames a few back (the GPU is done with them by now): the newest one is the share to report.
     uint64_t newest = 0;
 
-    for (int i = 0; i < kReadbacks; ++i)
+    for (int i = 0; !_inList && i < kReadbacks; ++i)
     {
         if (_readbackFrame[i] == 0 || _frame - _readbackFrame[i] < 3 || _readbackFrame[i] < newest)
             continue;
@@ -439,7 +453,8 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in)
         Pass(list, _trust, srv, formats, _mask[maskWrite], kMaskFormat, groupsX, groupsY, constants);
     }
 
-    // The counter to a readback slot, to be read a few frames on.
+    // The in-list path uses only the fenced scene-cut readback.
+    if (!_inList)
     {
         const int slot = (int) (_frame % kReadbacks);
 
@@ -493,7 +508,12 @@ bool TrustMaskDx12::BuildGuides(ID3D12GraphicsCommandList* list, const Inputs& i
         height == 0 || (in.depthCount > 0 && in.depths[0] == nullptr))
         return false;
 
-    if (_guideDepth.resource == nullptr || _guideDepth.width != width || _guideDepth.height != height)
+    if (_inList)
+    {
+        if (!_guideDepth.resource || !_guideMotion.resource || width > _guideDepth.width || height > _guideDepth.height)
+            return false;
+    }
+    else if (_guideDepth.resource == nullptr || _guideDepth.width != width || _guideDepth.height != height)
     {
         // A picture size change: the owner has waited for the GPU as it does for any size change.
         for (Tex* tex : { &_guideDepth, &_guideMotion })
@@ -514,6 +534,8 @@ bool TrustMaskDx12::BuildGuides(ID3D12GraphicsCommandList* list, const Inputs& i
     Constants constants {};
     constants.sizeX = width;
     constants.sizeY = height;
+    constants.motionScaleX = float(width) / _guideMotion.width;
+    constants.motionScaleY = float(height) / _guideMotion.height;
     constants.depthX = in.depthWidth != 0 ? in.depthWidth : width;
     constants.depthY = in.depthHeight != 0 ? in.depthHeight : height;
     constants.reversed = in.depthReversed ? 1 : 0;
@@ -580,7 +602,8 @@ bool TrustMaskDx12::BuildGuides(ID3D12GraphicsCommandList* list, const Inputs& i
         ID3D12Resource* const srv[8] = { flow, flow, depthHere, depthFlow, flow, flow, flow, flow };
         const DXGI_FORMAT formats[8] = { kFlowFormat, kFlowFormat, depthFormat, depthFormat,
                                          kFlowFormat, kFlowFormat, kFlowFormat, kFlowFormat };
-        Pass(list, _guideMotionPso, srv, formats, _guideMotion, kFlowFormat, groupsX, groupsY, constants);
+        Pass(list, _guideMotionPso, srv, formats, _guideMotion, _inList ? DXGI_FORMAT_R16G16_FLOAT : kFlowFormat,
+             groupsX, groupsY, constants);
     }
 
     return true;
