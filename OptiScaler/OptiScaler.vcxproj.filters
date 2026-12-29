@@ -674,6 +674,12 @@
     <ClInclude Include="native\ListStateDx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="native\ScaledCreation.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="native\ScaledUpscaler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\SpatialPipeline.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -1935,6 +1941,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="native\DescriptorTrackerDx12.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="native\ScaledUpscaler.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="native\SpatialPipeline.cpp">
