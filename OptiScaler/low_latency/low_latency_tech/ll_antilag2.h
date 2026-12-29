@@ -1,6 +1,6 @@
 #pragma once
 
-#include "low_latency_tech.h"
+#include "ll_fps_limiter.h"
 
 #include <ffx_antilag2_dx12.h>
 #include <ffx_antilag2_dx11.h>
@@ -17,6 +17,9 @@ class AntiLag2 : public LowLatencyTech
     uint64_t amdxc64_load_times = 0;
 
     uint32_t minimum_interval_us = 0;
+    FpsTimer timer;
+    HRESULT sdk_cap_clear = S_OK; // DX12 initialization requires an acknowledged zero cap.
+    bool software_blocked = false;
 
     uint64_t last_sleep_framecount = 0;
     uint64_t simulation_framecount = 0;

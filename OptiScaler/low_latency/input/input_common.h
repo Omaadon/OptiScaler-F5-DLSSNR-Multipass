@@ -256,6 +256,11 @@ class InputCommon
 
     // The input whose calls get through (OutputRule.h ChooseInput)
     static LowLatencyInput default_input();
+    static bool optiscaler_dx12(const LowLatencyTech* output)
+    {
+        return activeInput == LowLatencyInput::OptiScaler && output_api == API::DX12 &&
+               currently_active_tech.load().get() == output;
+    }
 
     // OptiScaler's own low latency starts or stops being an input (native::lowlatency)
     static void set_optiscaler_running(bool running);

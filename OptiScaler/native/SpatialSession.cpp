@@ -470,7 +470,8 @@ void STDMETHODCALLTYPE Execute(Queue* queue, UINT count, ID3D12CommandList* cons
 
 // Only Present owns generations. Recording pins the published pointer before releasing publication.
 static std::mutex publication, recording;
-static Generation* published = nullptr;
+static constinit std::atomic<Generation*> published {};
+bool SessionActive() { return published.load(std::memory_order_relaxed) != nullptr; }
 static Key request {};
 static UINT matches = 0;
 static bool fits = false;

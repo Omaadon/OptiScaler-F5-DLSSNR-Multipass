@@ -18,6 +18,7 @@ void Replace(ID3D12GraphicsCommandList* list, ListState& state, const Plan& plan
 void HandHudless(ID3D12GraphicsCommandList* list, ListState& s);
 bool Present(ID3D12CommandQueue* queue, UINT64 frame, UINT64 passes, bool enabled, bool hdr);
 const char* Snapshot();
+bool SessionActive();
 bool JitterEnabled();
 bool Owns(const void* feature);
 } // namespace native::fsr1
