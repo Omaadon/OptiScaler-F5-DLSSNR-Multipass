@@ -2756,7 +2756,7 @@ void SelectWeights(const Config& cfg, bool primary = false)
     // With an engine set latched the Preset A weights name is the engine's (Original, 2xPass, 3xPass): the plugin gets
     // its number, the DLL gets none (a pass the engine does not run uses Base kernels and the stock Preset A weights).
     // The Preset B weights set is still handed to the DLL for the passes it runs; a Preset B pass on the engine uses
-    // that set's INT8 file or the kernel set's own Model B weights (Engine::OnLatch).
+    // that set's file for the engine (INT8, NVFP4) or the kernel set's own Model B weights (Engine::OnLatch).
     const bool engineSet = DlssNr::Engine::EngineSetLatched();
     NoteModelDllVersion();
     DlssNr::Weights::Select(g_nr.weightsSelect, engineSet ? std::string() : cfg.DlssNrWeightsSetA.value_or_default(),

@@ -55,6 +55,14 @@ int main()
     NoteFile(plain, "WEIGHTS_CC_SMALL_INT8.1A2B3C4D.bin");
     NoteFile(plain, "WEIGHTS_CC_SMALL_INT8.1A2B3C4D.txt");
     CHECK(!plain.b8);
+    // The same for an NVFP4 kernel set, and neither is taken for the other
+    Models nvfp4;
+    NoteFile(nvfp4, "weights_cc_small_nvfp4.1A2B3C4D.diff");
+    CHECK(nvfp4.b4 && !nvfp4.b8 && !nvfp4.b && !int8.b4);
+    CHECK((ListFor({ { "Nvfp4Only", nvfp4 } }, false) == std::vector<std::string> { "Nvfp4Only" }));
+    CHECK(ListFor({ { "Nvfp4Only", nvfp4 } }, true).empty());
+    NoteFile(plain, "WEIGHTS_CC_SMALL_NVFP4.1A2B3C4D.txt");
+    CHECK(!plain.b4);
 
     // Migration: both models take the old set, whatever is on disk (the first config read runs before the
     // OptiScaler folder is known, so there is nothing to look at)

@@ -1,7 +1,7 @@
 #pragma once
 // Engine sets: a folder in OptiScaler\nr_kernels whose set.txt says engine=nvfp4, engine=int8 or engine=fp8 is not
 // applied to the model DLL by the forwarder. It holds its own plugin DLL that runs Model A for the passes on Preset A,
-// and Model B (the small network) for the passes on Preset B when an INT8 set carries its files (ModelFor).
+// and Model B (the small network) for the passes on Preset B when an INT8 or NVFP4 set carries its files (ModelFor).
 // The kind (what the engine computes in) decides which GPU may run it, whether the ViT bottleneck can be reused and the
 // words the player reads. Plain rules, no config and no ImGui, so tests/nr_engine_rules_smoke.cpp runs them: the
 // manifest, which weights names it offers, which GPU it refuses, which pass the engine runs, how often the ViT
@@ -53,6 +53,35 @@ inline bool KindHasReuse(Kind k) { return k == Kind::Nvfp4; }
 // the device are released, so a change of weights waits for the old ones to go (EngineRouter::Router::HoldCreate)
 inline bool KindHoldsWeights(Kind k) { return k != Kind::Nvfp4; }
 
+// What Model B is on a kind of engine that can run it: the files in modelB/ of the set (<stem><weights number>.bin and
+// .txt, and the plan) and the resource name of a weights set's file for it. The .bin files joined in this order are
+// "the records": a weights set's difference file is against them, and its name carries their CRC32.
+struct ModelBFiles
+{
+    const char* plan;
+    std::vector<std::string> bins;  // the plugin's binary files
+    std::vector<std::string> lists; // its text files, one of them the records list with the blend weight (the first)
+    std::vector<std::string> parts; // the names of `bins` in a weights set's .txt; empty = that .txt is the one list
+    std::string_view resource;
+};
+
+// Null = Model B does not run on this kind
+inline const ModelBFiles* ModelBFilesOf(Kind k)
+{
+    static const ModelBFiles int8 {
+        "modelB_i8.plan", { "int8_set" }, { "int8_set" }, {}, WeightsRules::kResourceBInt8
+    };
+    static const ModelBFiles nvfp4 { "modelB_fp4.plan",
+                                     { "fp8b_set", "ffn4b_set", "split4b_set", "vit4b_set" },
+                                     { "fp8b_set", "ffn4b_set" },
+                                     { "fp8", "ffn", "split", "vit" },
+                                     WeightsRules::kResourceBNvfp4 };
+    return k == Kind::Int8 ? &int8 : k == Kind::Nvfp4 ? &nvfp4 : nullptr;
+}
+
+// Model B's records are hundreds of MB on every kind that runs it, so those always wait (KindHoldsWeights is Model A's)
+inline bool KindHoldsWeightsB(Kind k) { return ModelBFilesOf(k) != nullptr; }
+
 inline bool KindFromName(std::string_view name, Kind& out)
 {
     if (name == "nvfp4")
@@ -83,8 +112,8 @@ struct Manifest
     std::vector<std::pair<std::string, int>>
         weights; // the names the weights combo lists, and the set number each means
     std::vector<File> files;
-    // Model B (the small network) of an INT8 set: its weights number and its files, which sit in the set's own folder
-    // under modelB/ (also for a files_from set). Both keys or neither.
+    // Model B (the small network) of an INT8 or NVFP4 set: its weights number and its files, which sit in the set's own
+    // folder under modelB/ (also for a files_from set). Both keys or neither.
     bool hasModelB = false;
     int modelB = 0;
     std::vector<File> filesB;
@@ -122,6 +151,15 @@ inline bool EqualsNoCase(std::string_view a, std::string_view b)
     return a.size() == b.size() &&
            std::equal(a.begin(), a.end(), b.begin(), [](char l, char r)
                       { return std::tolower((unsigned char) l) == std::tolower((unsigned char) r); });
+}
+
+// One of the set's own Model B files in its list (null = it lists none by that name)
+inline const File* ListedB(const Manifest& m, const std::string& name)
+{
+    for (const File& f : m.filesB)
+        if (EqualsNoCase(f.path, "modelB/" + name))
+            return &f;
+    return nullptr;
 }
 
 // A relative path inside the set's folder: no drive, no leading separator, no ".." or "." part, no control characters.
@@ -225,11 +263,14 @@ inline bool IsEngineManifest(std::string_view text)
 //       not listed. The DLL must answer the same host release (nr_engine_host_version).
 //   files_version=<release>   the release the files come from, when only its files are newer than the host source. An
 //       OptiScaler from before this key reads such a list too (it names the host release in its texts).
-//   model_b=<weights number>  fileb.<n>=modelB/<file>|<size>|<CRC32>   INT8 only: the small network's plan and records,
-//       in the set's own folder. An OptiScaler from before these keys ignores both (unknown keys), so the set still
-//       runs Preset A there. Model B's kernels are the set's normal ones (the pack folder). The list must hold
-//       modelB/modelB_i8.plan and modelB/int8_set<model_b>.bin and .txt. Any fault in these keys means a set without
-//       Model B (modelBWarning says why): the set stays valid and Model A runs, as it does in the older OptiScaler.
+//   model_b=<weights number>  fileb.<n>=modelB/<file>|<size>|<CRC32>   INT8 and NVFP4: the small network's plan and
+//       records, in the set's own folder. An OptiScaler from before these keys (or from before Model B on NVFP4)
+//       ignores both, so the set still runs Preset A there. Model B's kernels are the set's normal ones (the pack
+//       folder; an NVFP4 set lists the FP8 ones it needs as file lines too). The list must hold every file of
+//       ModelBFilesOf(kind) with the number model_b: modelB/modelB_i8.plan and modelB/int8_set<n>.bin and .txt, or
+//       modelB/modelB_fp4.plan and the fp8b_set, ffn4b_set, split4b_set and vit4b_set files. Any fault in these keys
+//       means a set without Model B (modelBWarning says why): the set stays valid and Model A runs, as it does in the
+//       older OptiScaler.
 inline Manifest ParseManifest(std::string_view text)
 {
     Manifest m;
@@ -346,7 +387,7 @@ inline Manifest ParseManifest(std::string_view text)
         else if (key == "model_b")
         {
             unsigned long long number = 0;
-            // the INT8 host's weights numbers are 1 to 7
+            // the host's weights numbers for Model B are 1 to 7
             if (modelBSeen || !ParseUnsigned(value, number) || number < 1 || number > 7)
             {
                 if (modelBFault.empty())
@@ -393,16 +434,15 @@ inline Manifest ParseManifest(std::string_view text)
     }
     if (!dllListed)
         return fail("the engine DLL is not among the files");
-    // Model B: the weights number and its three files, on the INT8 engine only, none of them also in the other list.
+    // Model B: the weights number and its files, on a kind that runs it, none of them also in the other list.
     // Any fault leaves the set valid without Model B (an OptiScaler from before the keys reads it the same way).
     if (modelBFault.empty() && (modelBSeen != !m.filesB.empty()))
         modelBFault = "model_b and fileb lines go together";
     if (modelBFault.empty() && modelBSeen)
     {
-        if (m.kind != Kind::Int8)
-            modelBFault = "Model B files need the INT8 engine";
-        const std::string stem = "modelB/int8_set" + std::to_string(m.modelB);
-        bool plan = false, bin = false, txt = false;
+        const ModelBFiles* needs = ModelBFilesOf(m.kind);
+        if (needs == nullptr)
+            modelBFault = "Model B files need the INT8 or NVFP4 engine";
         for (size_t i = 0; i < m.filesB.size() && modelBFault.empty(); ++i)
         {
             for (size_t j = i + 1; j < m.filesB.size(); ++j)
@@ -411,12 +451,20 @@ inline Manifest ParseManifest(std::string_view text)
             for (const File& other : m.files)
                 if (EqualsNoCase(m.filesB[i].path, other.path))
                     modelBFault = "a Model B file is also a Model A file";
-            plan = plan || EqualsNoCase(m.filesB[i].path, "modelB/modelB_i8.plan");
-            bin = bin || EqualsNoCase(m.filesB[i].path, stem + ".bin");
-            txt = txt || EqualsNoCase(m.filesB[i].path, stem + ".txt");
         }
-        if (modelBFault.empty() && !(plan && bin && txt))
-            modelBFault = "the Model B list lacks modelB_i8.plan or the int8_set files of its weights number";
+        if (modelBFault.empty())
+        {
+            const std::string number = std::to_string(m.modelB);
+            bool all = ListedB(m, needs->plan) != nullptr;
+            for (const std::string& stem : needs->bins)
+                all = all && ListedB(m, stem + number + ".bin") != nullptr;
+            for (const std::string& stem : needs->lists)
+                all = all && ListedB(m, stem + number + ".txt") != nullptr;
+            if (!all)
+                modelBFault = m.kind == Kind::Int8
+                                  ? "the Model B list lacks modelB_i8.plan or the int8_set files of its weights number"
+                                  : "the Model B list lacks modelB_fp4.plan or one of the files of its weights number";
+        }
     }
     if (!modelBFault.empty())
     {
@@ -741,7 +789,7 @@ enum class Net
 {
     None = 0, // the DLL's own kernels run the pass
     A = 1,    // the main network (Preset A)
-    B = 2     // the small network (Preset B), from the files of an INT8 set that has them
+    B = 2     // the small network (Preset B), from the files of an INT8 or NVFP4 set that has them
 };
 
 struct PassFacts
@@ -869,10 +917,81 @@ inline std::string ModelBFailedLine(const std::string& reason)
     return "Preset B runs the DLL's own kernels: " + (reason.empty() ? std::string("Model B did not start") : reason);
 }
 
-// ---- [DlssNr] WeightsSetB on an INT8 set that has Model B
-// A weights set (a folder in OptiScaler\nr_weights) can hold Model B's records for the INT8 engine beside its files for
-// the DLL: a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records, and the records list.
-// Both names carry the CRC32 of those own records, which set.txt lists: the right file is found without reading any.
+// ---- [DlssNr] WeightsSetB on an INT8 or NVFP4 set that has Model B
+// A weights set (a folder in OptiScaler\nr_weights) can hold Model B's records for these engines beside its files for
+// the DLL: a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records, and a .txt with the
+// lists the plugin reads. Both names carry the CRC32 of those own records, which comes from what set.txt lists: the
+// right file is found without reading any.
+
+// The player's word for a weights set's file for a kind of engine set ("INT8 file"), for every line that names it
+inline std::string WeightsFileWord(Kind k) { return std::string(KindLabel(k)) + " file"; }
+
+// Did the folder have that file when it was scanned?
+inline bool HasWeightsFile(const WeightsRules::Models& files, Kind k)
+{
+    return k == Kind::Int8 ? files.b8 : k == Kind::Nvfp4 && files.b4;
+}
+
+// The CRC32 of two blocks one after the other, from the CRC32 of each and the size of the second: the first is moved on
+// by that many zero bytes (every bit of the size is one squared step), which is how CRC32 joins
+inline uint32_t Crc32Join(uint32_t first, uint32_t second, unsigned long long secondSize)
+{
+    using Matrix = std::array<uint32_t, 32>; // column i = where bit i goes
+    const auto times = [](const Matrix& m, uint32_t v)
+    {
+        uint32_t out = 0;
+        for (int i = 0; v != 0; ++i, v >>= 1)
+            if (v & 1u)
+                out ^= m[i];
+        return out;
+    };
+    const auto squared = [&](const Matrix& m)
+    {
+        Matrix out;
+        for (int i = 0; i < 32; ++i)
+            out[i] = times(m, m[i]);
+        return out;
+    };
+    Matrix step; // one zero bit
+    step[0] = 0xEDB88320u;
+    for (int i = 1; i < 32; ++i)
+        step[i] = 1u << (i - 1);
+    step = squared(squared(squared(step))); // one zero byte
+    for (; secondSize != 0; secondSize >>= 1)
+    {
+        if (secondSize & 1u)
+            first = times(step, first);
+        step = squared(step);
+    }
+    return first ^ second;
+}
+
+// The set's own Model B records as one: the .bin files of its list in the order of ModelBFiles, and their size and
+// CRC32 when joined. Empty `parts` = the list lacks one (a valid manifest with Model B never does).
+struct OwnRecords
+{
+    std::vector<File> parts;
+    unsigned long long size = 0;
+    uint32_t crc = 0;
+};
+
+inline OwnRecords OwnRecordsOf(const Manifest& m)
+{
+    OwnRecords own;
+    const ModelBFiles* files = ModelBFilesOf(m.kind);
+    if (files == nullptr)
+        return own;
+    for (const std::string& stem : files->bins)
+    {
+        const File* part = ListedB(m, stem + std::to_string(m.modelB) + ".bin");
+        if (part == nullptr)
+            return {};
+        own.crc = own.parts.empty() ? part->crc : Crc32Join(own.crc, part->crc, part->size);
+        own.size += part->size;
+        own.parts.push_back(*part);
+    }
+    return own;
+}
 
 inline std::string Hex8(uint32_t v)
 {
@@ -882,30 +1001,22 @@ inline std::string Hex8(uint32_t v)
 }
 
 // extension: ".diff" or ".txt"
-inline std::string Int8WeightsFile(uint32_t stockCrc, const char* extension)
+inline std::string WeightsFileName(Kind kind, uint32_t stockCrc, const char* extension)
 {
-    return std::string(WeightsRules::kResourceBInt8) + "." + Hex8(stockCrc) + extension;
-}
-
-// One of the set's own Model B files in its list (null = it lists none by that name)
-inline const File* ListedB(const Manifest& m, const std::string& name)
-{
-    for (const File& f : m.filesB)
-        if (EqualsNoCase(f.path, "modelB/" + name))
-            return &f;
-    return nullptr;
+    const ModelBFiles* files = ModelBFilesOf(kind);
+    return files == nullptr ? std::string() : std::string(files->resource) + "." + Hex8(stockCrc) + extension;
 }
 
 // What a weights set folder holds for these own records, from its file names
-enum class Int8Files
+enum class WeightsFiles
 {
-    None,       // no INT8 file at all
+    None,       // no file for this kind at all
     OtherStock, // difference files, all made for other records
     Incomplete, // the difference file or its list is missing
     Found
 };
 
-inline Int8Files FindInt8Files(const std::vector<std::string>& names, uint32_t stockCrc)
+inline WeightsFiles FindWeightsFiles(Kind kind, const std::vector<std::string>& names, uint32_t stockCrc)
 {
     bool any = false, diff = false, list = false;
     for (const std::string& name : names)
@@ -913,15 +1024,33 @@ inline Int8Files FindInt8Files(const std::vector<std::string>& names, uint32_t s
         // Only a difference file says that: a .bin or another file under the same name is nothing the set can read
         WeightsRules::Models models;
         WeightsRules::NoteFile(models, name);
-        any = any || models.b8;
-        diff = diff || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".diff"));
-        list = list || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".txt"));
+        any = any || HasWeightsFile(models, kind);
+        diff = diff || EqualsNoCase(name, WeightsFileName(kind, stockCrc, ".diff"));
+        list = list || EqualsNoCase(name, WeightsFileName(kind, stockCrc, ".txt"));
     }
     if (diff && list)
-        return Int8Files::Found;
+        return WeightsFiles::Found;
     if (diff || list)
-        return Int8Files::Incomplete;
-    return any ? Int8Files::OtherStock : Int8Files::None;
+        return WeightsFiles::Incomplete;
+    return any ? WeightsFiles::OtherStock : WeightsFiles::None;
+}
+
+// The next line of `text`, taken off it, as its words with one space between them
+inline std::string NextLineWords(std::string_view& text)
+{
+    const size_t end = text.find('\n');
+    std::string_view line = Trim(text.substr(0, end));
+    text = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
+    std::string words;
+    while (!line.empty())
+    {
+        const size_t gap = line.find_first_of(" \t");
+        if (!words.empty())
+            words += ' ';
+        words += line.substr(0, gap);
+        line = gap == std::string_view::npos ? std::string_view() : Trim(line.substr(gap));
+    }
+    return words;
 }
 
 // Is this records list one the plugin can run in place of the kernel set's own? The network is the same, so every
@@ -939,18 +1068,7 @@ inline bool RecordsListFits(std::string_view list, std::string_view own)
         Parsed p;
         while (!text.empty())
         {
-            const size_t end = text.find('\n');
-            std::string_view line = Trim(text.substr(0, end));
-            text = end == std::string_view::npos ? std::string_view() : text.substr(end + 1);
-            std::string words;
-            while (!line.empty())
-            {
-                const size_t gap = line.find_first_of(" \t");
-                if (!words.empty())
-                    words += ' ';
-                words += line.substr(0, gap);
-                line = gap == std::string_view::npos ? std::string_view() : Trim(line.substr(gap));
-            }
+            std::string words = NextLineWords(text);
             if (words.rfind("launch ", 0) == 0)
                 p.launches.push_back(std::move(words));
             else if (words.rfind("blendweight", 0) == 0)
@@ -970,14 +1088,86 @@ inline bool RecordsListFits(std::string_view list, std::string_view own)
     return a.blend && !a.bad && !a.launches.empty() && a.launches == b.launches;
 }
 
-// What became of the chosen Preset B weights set on the INT8 set. Decided by the check on the worker thread, not from
+// The same question for the list of the 4-bit feed-forward records: the same kernels, blocks and offsets, and scales of
+// its own (float bits), all of them numbers
+inline bool FfnListFits(std::string_view list, std::string_view own)
+{
+    const auto parse = [](std::string_view text)
+    {
+        std::vector<std::string> lines;
+        while (!text.empty())
+        {
+            const std::string words = NextLineWords(text);
+            if (words.rfind("block ", 0) != 0)
+            {
+                if (words.rfind("kernels ", 0) == 0 || words.rfind("small_", 0) == 0)
+                    lines.push_back(words);
+                continue; // (a size or a note)
+            }
+            std::string line;
+            bool scale = false;
+            for (size_t at = 0; at < words.size();)
+            {
+                const size_t gap = (std::min) (words.find(' ', at), words.size());
+                const std::string word = words.substr(at, gap - at);
+                at = gap + 1;
+                unsigned long long bits = 0;
+                // (all exponent bits set: infinity or not a number)
+                const bool number = word.size() > 2 && word.size() <= 10 && word.rfind("0x", 0) == 0 &&
+                                    ParseUnsigned(word.substr(2), bits, 16) && (~bits & 0x7F800000u) != 0;
+                line += scale && number ? "#" : word;
+                line += ' ';
+                scale = word == "tx" || word == "out1" || word == "th" || word == "out2";
+            }
+            lines.push_back(line);
+        }
+        return lines;
+    };
+    const auto a = parse(list);
+    return !a.empty() && a == parse(own);
+}
+
+// The lists for the plugin out of a weights set's .txt, in the order of ModelBFiles::lists; empty when the .txt does
+// not fit the set's own records (`own`: that set's lists, in the same order). INT8: the .txt is the one list. NVFP4: a
+// line "nvfp4b 1", a line "part <name> <bytes>" for each .bin in their order, then the two lists, each behind a line
+// with its name in brackets.
+inline std::vector<std::string> ListsFrom(Kind kind, std::string_view text, const OwnRecords& records,
+                                          const std::vector<std::string>& own)
+{
+    const ModelBFiles* files = ModelBFilesOf(kind);
+    if (files == nullptr || own.size() != files->lists.size() || records.parts.size() != files->bins.size())
+        return {};
+    if (files->parts.empty())
+        return RecordsListFits(text, own[0]) ? std::vector<std::string> { std::string(text) }
+                                             : std::vector<std::string> {};
+    if (NextLineWords(text) != "nvfp4b 1")
+        return {};
+    for (size_t i = 0; i < files->parts.size(); ++i)
+        if (NextLineWords(text) != "part " + files->parts[i] + " " + std::to_string(records.parts[i].size))
+            return {};
+    if (NextLineWords(text) != "[fp8.txt]")
+        return {};
+    for (std::string_view rest = text; !rest.empty();)
+    {
+        const size_t before = text.size() - rest.size();
+        if (NextLineWords(rest) != "[ffn.txt]")
+            continue;
+        const std::string_view fp8 = text.substr(0, before);
+        if (!RecordsListFits(fp8, own[0]) || !FfnListFits(rest, own[1]))
+            return {};
+        return { std::string(fp8), std::string(rest) };
+    }
+    return {};
+}
+
+// What became of the chosen Preset B weights set on the engine set. Decided by the check on the worker thread, not from
 // how the folder looks. Every state but InUse runs the kernel set's own Model B records.
 enum class WeightsBState
 {
     Stock,         // none chosen
-    InUse,         // the set's INT8 file runs
+    InUse,         // the set's file for this kind runs
     Reading,       // there is a file for this set, and it is being read
-    NoInt8File,    // the folder has none
+    NoFile,        // the folder has none for this kind
     OtherStock,    // made for another version of the kernel set's records
     Damaged,       // the difference file or its list is damaged or missing
     NoNumber,      // no weights number of the plugin is free any more this session
@@ -999,8 +1189,9 @@ inline bool WeightsBWarns(WeightsBState s)
 inline bool WeightsBRetry(WeightsBState s) { return WeightsBWarns(s) && s != WeightsBState::NoNumber; }
 
 // The one sentence about it, for the menu, the Status page and the log ("" = nothing to say)
-inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
+inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet, Kind kind)
 {
+    const std::string file = WeightsFileWord(kind);
     const std::string notUsed = "Not used with " + kernelSet + ": ";
     const std::string own = " The kernel set's own weights run.";
     switch (s)
@@ -1008,23 +1199,22 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
     case WeightsBState::Stock:
         break;
     case WeightsBState::InUse:
-        return "Runs on " + kernelSet + " with this set's INT8 file.";
+        return "Runs on " + kernelSet + " with this set's " + file + ".";
     case WeightsBState::Reading:
-        return "Reading the INT8 file...";
-    case WeightsBState::NoInt8File:
-        return notUsed + "this weights set has no INT8 file." + own;
+        return "Reading the " + file + "...";
+    case WeightsBState::NoFile:
+        return notUsed + "this weights set has no " + file + "." + own;
     case WeightsBState::OtherStock:
-        return notUsed + "its INT8 file was made for another version of the kernel set." + own;
+        return notUsed + "its " + file + " was made for another version of the kernel set." + own;
     case WeightsBState::Damaged:
-        return notUsed + "the INT8 file is damaged. Copy the weights set again, then pick it again." + own;
+        return notUsed + "the " + file + " is damaged. Copy the weights set again, then pick it again." + own;
     case WeightsBState::NoNumber:
         return notUsed + "too many weights sets tried this session. Restart the game to use this one.";
     case WeightsBState::CannotUnpack:
-        return notUsed +
-               "the INT8 file could not be unpacked (not enough memory or disk space, or the folder is read-only)." +
-               own;
+        return notUsed + "the " + file +
+               " could not be unpacked (not enough memory or disk space, or the folder is read-only)." + own;
     case WeightsBState::CannotOpen:
-        return notUsed + "the unpacked INT8 file could not be opened (another program may be using it)." + own;
+        return notUsed + "the unpacked " + file + " could not be opened (another program may be using it)." + own;
     case WeightsBState::Linked:
         return notUsed +
                "nr_kernels\\cache or this set's folder in it is a link. Replace the link with a real folder, then pick "
@@ -1038,28 +1228,29 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
     case WeightsBState::OwnUnreadable:
         return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
     case WeightsBState::CannotStart:
-        return notUsed + "Model B did not start with the INT8 file." + own;
+        return notUsed + "Model B did not start with the " + file + "." + own;
     }
     return {};
 }
 
 // The same in a few words, for the Status page's Model row ("" = in use, or nothing to say)
-inline const char* WeightsBShort(WeightsBState s)
+inline std::string WeightsBShort(WeightsBState s, Kind kind)
 {
+    const std::string file = WeightsFileWord(kind);
     switch (s)
     {
-    case WeightsBState::NoInt8File:
-        return "no INT8 file";
+    case WeightsBState::NoFile:
+        return "no " + file;
     case WeightsBState::OtherStock:
-        return "INT8 file for another kernel set";
+        return file + " for another kernel set";
     case WeightsBState::Damaged:
-        return "INT8 file damaged";
+        return file + " damaged";
     case WeightsBState::NoNumber:
         return "too many sets tried";
     case WeightsBState::CannotUnpack:
         return "cannot unpack";
     case WeightsBState::CannotOpen:
-        return "cannot open the INT8 file";
+        return "cannot open the " + file;
     case WeightsBState::Linked:
         return "cache folder is a link";
     case WeightsBState::DamagedStays:
@@ -1116,6 +1307,7 @@ struct ModelBFacts
     bool dllSmall = false; // Default is Model B too
     WeightsBState state = WeightsBState::Stock;
     std::string kernelSet;
+    Kind kind = Kind::Int8; // of that set: which of a weights set's files it reads
 };
 
 // A latched set that lists Model B may still not run it: a refused card or folder, a damaged file, an old plugin, a
@@ -1136,7 +1328,7 @@ inline bool AnyPassWantsModelB(const std::vector<unsigned>& presets, bool dllSma
 
 struct ModelBUse
 {
-    bool onEngine = false; // the engine set's Model B: its own weights, or the weights set's INT8 file
+    bool onEngine = false; // the engine set's Model B: its own weights, or the weights set's file for it
     bool onDll = false;    // the weights set's file for the DLL
     std::string line;      // about the engine's passes ("" = nothing to say)
     bool warns = false;    // amber, not grey
@@ -1154,10 +1346,10 @@ inline ModelBUse UseOfModelB(const std::vector<unsigned>& presets, const ModelBF
     }
     if (use.onEngine)
     {
-        use.line = WeightsBLine(f.state, f.kernelSet);
+        use.line = WeightsBLine(f.state, f.kernelSet, f.kind);
         use.warns = WeightsBWarns(f.state);
         if (!use.onDll)
-            use.notInUse = WeightsBShort(f.state);
+            use.notInUse = WeightsBShort(f.state, f.kind);
     }
     return use;
 }
@@ -1165,12 +1357,13 @@ inline ModelBUse UseOfModelB(const std::vector<unsigned>& presets, const ModelBF
 // What stands behind a weights set's name in the Preset B list. `state`: what the check found, for the chosen entry
 // (Stock for the others and before a check): it wins over the file names, so the entry and the line under the list
 // never disagree.
-inline const char* WeightsBSuffix(const WeightsRules::Models& files, bool engineRunsModelB, WeightsBState state)
+inline std::string WeightsBSuffix(const WeightsRules::Models& files, const ModelBFacts& engine, WeightsBState state)
 {
-    if (!engineRunsModelB)
+    if (!engine.usable)
         return !files.b ? " (no file for this model)" : "";
-    const bool noFile = state == WeightsBState::Stock ? !files.b8 : state == WeightsBState::NoInt8File;
-    return noFile ? " (no INT8 file)" : "";
+    const bool noFile =
+        state == WeightsBState::Stock ? !HasWeightsFile(files, engine.kind) : state == WeightsBState::NoFile;
+    return noFile ? " (no " + WeightsFileWord(engine.kind) + ")" : "";
 }
 
 // The menu's line about the forwarder ("both models run the DLL's own weights") is about passes on the DLL. False when
@@ -1267,19 +1460,18 @@ inline uint32_t Crc32Update(uint32_t crc, const uint8_t* data, size_t size)
     return crc;
 }
 
-// Reads a file once and checks its size and CRC32 against the manifest. Returns false when it does not match. `done`,
-// when given, grows by the bytes read (the menu shows MB checked of MB in all).
-inline bool CheckFile(const std::filesystem::path& file, const File& entry, std::atomic<bool>& cancel,
-                      std::atomic<unsigned long long>* done = nullptr)
+// Takes a whole file into a running CRC (Crc32Update). False when it has another size, cannot be read or the check was
+// cancelled. `done`, when given, grows by the bytes read (the menu shows MB checked of MB in all).
+inline bool CrcOfFile(const std::filesystem::path& file, unsigned long long size, uint32_t& crc,
+                      std::atomic<bool>& cancel, std::atomic<unsigned long long>* done)
 {
     std::error_code ec;
-    if (std::filesystem::file_size(file, ec) != entry.size || ec)
+    if (std::filesystem::file_size(file, ec) != size || ec)
         return false;
     std::ifstream in(file, std::ios::binary);
     if (!in)
         return false;
     std::vector<uint8_t> buffer(1u << 20);
-    uint32_t crc = 0xFFFFFFFFu;
     while (in && !cancel)
     {
         in.read(reinterpret_cast<char*>(buffer.data()), (std::streamsize) buffer.size());
@@ -1290,7 +1482,27 @@ inline bool CheckFile(const std::filesystem::path& file, const File& entry, std:
         if (done)
             done->fetch_add(got);
     }
-    return !cancel && (crc ^ 0xFFFFFFFFu) == entry.crc;
+    return !cancel;
+}
+
+// Reads a file once and checks its size and CRC32 against the manifest. Returns false when it does not match.
+inline bool CheckFile(const std::filesystem::path& file, const File& entry, std::atomic<bool>& cancel,
+                      std::atomic<unsigned long long>* done = nullptr)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    return CrcOfFile(file, entry.size, crc, cancel, done) && (crc ^ 0xFFFFFFFFu) == entry.crc;
+}
+
+// The same for files that are one block when joined in order: `crc` is that block's, and no single file is known to be
+// the bad one. The entries give names in `dir` and sizes.
+inline bool CheckJoined(const std::filesystem::path& dir, const std::vector<File>& entries, uint32_t crc,
+                        std::atomic<bool>& cancel)
+{
+    uint32_t joined = 0xFFFFFFFFu;
+    for (const File& entry : entries)
+        if (!CrcOfFile(dir / std::filesystem::path(entry.path).make_preferred(), entry.size, joined, cancel, nullptr))
+            return false;
+    return (joined ^ 0xFFFFFFFFu) == crc;
 }
 
 // A path as UTF-8 text for stamps and log lines. path::string() throws for a folder name outside the system code page,

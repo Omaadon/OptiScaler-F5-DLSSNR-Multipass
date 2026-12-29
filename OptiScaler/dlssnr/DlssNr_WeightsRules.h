@@ -14,18 +14,19 @@ namespace DlssNr::WeightsRules
 inline constexpr std::string_view kResourceA = "WEIGHTS_HT";
 inline constexpr std::string_view kResourceAAlt = "WEIGHTS_PL"; // some modified DLSS-NR DLLs name Model A this way
 inline constexpr std::string_view kResourceB = "WEIGHTS_CC_SMALL_FP8";
-// Model B for an INT8 kernel set (its own plugin reads it, never the forwarder): WEIGHTS_CC_SMALL_INT8.<CRC32 of the
-// kernel set's own Model B records>.diff and .txt (EngineRules::Int8WeightsFile)
+// Model B for an INT8 or NVFP4 kernel set (its own plugin reads it, never the forwarder): <this>.<CRC32 of the kernel
+// set's own Model B records>.diff and .txt (EngineRules::WeightsFileName)
 inline constexpr std::string_view kResourceBInt8 = "WEIGHTS_CC_SMALL_INT8";
+inline constexpr std::string_view kResourceBNvfp4 = "WEIGHTS_CC_SMALL_NVFP4";
 
 // Which model's weights a set folder holds, from its file names (<RESOURCE>.<CRC>.bin or .diff). aBin / bBin: a full
-// file is there; a model with only a difference file (a, no aBin) needs a forwarder that reads those. b8: Model B's
-// INT8 file is there, for an INT8 kernel set.
+// file is there; a model with only a difference file (a, no aBin) needs a forwarder that reads those. b8 / b4: Model
+// B's INT8 / NVFP4 file is there, for a kernel set of that kind.
 struct Models
 {
     bool a = false, b = false;
     bool aBin = false, bBin = false;
-    bool b8 = false;
+    bool b8 = false, b4 = false;
 };
 
 inline bool StartsWithNoCase(std::string_view text, std::string_view prefix)
@@ -52,10 +53,11 @@ inline void NoteFile(Models& m, std::string_view file)
         m.b = true;
         m.bBin = m.bBin || bin;
     }
+    // Only the difference file: the kernel sets read no full one
     else if (StartsWithNoCase(file, "WEIGHTS_CC_SMALL_INT8.") && diff)
-    {
-        m.b8 = true; // only the difference file: the INT8 sets read no full one
-    }
+        m.b8 = true;
+    else if (StartsWithNoCase(file, "WEIGHTS_CC_SMALL_NVFP4.") && diff)
+        m.b4 = true;
 }
 
 struct Set
@@ -65,12 +67,12 @@ struct Set
 };
 
 // The folders a model's list shows: only those with that model's file (a folder with both is in both lists). Model B's
-// file may be the DLL's or the INT8 kernel sets'.
+// file may be the DLL's or a kernel set's.
 inline std::vector<std::string> ListFor(const std::vector<Set>& sets, bool modelA)
 {
     std::vector<std::string> names;
     for (const auto& s : sets)
-        if (modelA ? s.models.a : (s.models.b || s.models.b8))
+        if (modelA ? s.models.a : (s.models.b || s.models.b8 || s.models.b4))
             names.push_back(s.name);
     return names;
 }

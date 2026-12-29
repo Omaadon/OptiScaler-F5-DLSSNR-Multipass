@@ -200,7 +200,7 @@ template <int N> struct PluginStub
         p.freeRetired = FreeRetired;
         p.id = (uintptr_t) N;
         p.reuse = reuse;
-        p.holdsWeights = holdsWeights;
+        p.holdsWeights = p.holdsWeightsB = holdsWeights; // (INT8 and FP8)
         return p;
     }
 };
@@ -885,6 +885,28 @@ int main()
             for (const auto& d : devices)
                 s.DeviceReleased(d);
             CHECK(!s.HoldCreate(dev, 2, t));
+        }
+        // The 4-bit plugin: Model A's weights names never waited there and still do not, Model B's do
+        {
+            Router s;
+            s.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+            s.SetWatcher(Watcher, AddRef);
+            Plugin p = make(true);
+            p.holdsWeights = false;
+            s.SetPlugin(p);
+            s.SetState(true, true, L"C:/pack");
+            s.SetWeights(0);
+            s.SetModelB(true, L"C:/set/modelB", 3);
+            void* passA = CreateOn(s, 1, dev);
+            void* passB = CreateOn(s, 2, dev);
+            const auto t = steady_clock::time_point(seconds(800));
+            CHECK(s.Owns(passA) && s.Owns(passB) && !s.HoldCreateAny(dev, { 1, 2 }, t));
+            s.SetWeights(10);
+            CHECK(!s.HoldCreate(dev, 1, t) && !s.HoldCreate(dev, 2, t));
+            s.SetModelB(true, L"C:/cache/modelB_1", 1);
+            CHECK(!s.HoldCreate(dev, 1, t) && s.HoldCreate(dev, 2, t) && s.HoldCreateAny(dev, { 1, 2 }, t));
+            s.Release(passA);
+            s.Release(passB);
         }
         // Several passes at once (pass 1 on Preset B, pass 2 on Preset A with changed Model A weights): the wait is for
         // any of them, one clock, and never longer than the one limit

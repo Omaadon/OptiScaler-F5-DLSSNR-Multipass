@@ -6,9 +6,9 @@
 // says files_from=<folder>: the files are then in that folder of the OptiScaler folder, put there by the player, and
 // only the plugin and set.txt are the set's. Every set folder has its own copy of the plugin, and a loaded plugin stays
 // loaded: the router keeps which plugin made which feature. A Preset B weights set ([DlssNr] WeightsSetB) with a file
-// for an INT8 set is unpacked and checked too (DlssNr_EngineWeightsB.h), on a worker of its own once the engine set is
-// ready: both models run as they are (Model B on the set's own records at first) until it is. The rules are in
-// DlssNr_EngineRules.h; nothing here touches the render path.
+// for an INT8 or NVFP4 set is unpacked and checked too (DlssNr_EngineWeightsB.h), on a worker of its own once the
+// engine set is ready: both models run as they are (Model B on the set's own records at first) until it is. The rules
+// are in DlssNr_EngineRules.h; nothing here touches the render path.
 #include "DlssNr_EngineRouter.h"
 #include "DlssNr_EngineWeightsB.h"
 
@@ -53,8 +53,9 @@ struct State
     std::atomic<bool> cancel { false };
     unsigned long long total = 0; // bytes to read
     std::string damaged;          // the first file that does not match
-    // Model B (INT8 sets that carry its files): the first of its files that is missing or damaged, and whether it can
-    // run (files fine, the plugin has the export). A fault here leaves Model A running and Preset B on the DLL.
+    // Model B (INT8 and NVFP4 sets that carry its files): the first of its files that is missing or damaged, and
+    // whether it can run (files fine, the plugin has the export). A fault here leaves Model A running and Preset B on
+    // the DLL.
     std::string damagedB;
     bool modelBOld = false; // the plugin has no Model B export (not damage: copying the folder again is the way out)
     bool modelBOk = false;
@@ -65,7 +66,7 @@ struct State
     std::string weightsBKey;              // the records in use, for the rebuild key ("" = the set's own)
     std::shared_ptr<void> weightsBHold;   // ... kept from being deleted
     std::string weightsBSaid;             // the last fault that was logged (a second look at the same one is silent)
-    std::atomic<bool> readingB { false }; // there is an INT8 file, and it is being read
+    std::atomic<bool> readingB { false }; // there is a file for this set, and it is being read
     // Only that choice moved: it is prepared here while the engine runs on, and taken over by the next OnLatch
     std::thread workerB;
     std::atomic<bool> cancelB { false };
@@ -170,7 +171,7 @@ inline void TakeWeightsB(State& s, const EngineWeightsB::Job& job, EngineWeights
                               EngineRules::Hex8(result.listCrc)
                         : std::string();
     s.weightsBHold = std::move(result.hold);
-    const std::string line = EngineRules::WeightsBLine(result.state, job.kernelSet);
+    const std::string line = EngineRules::WeightsBLine(result.state, job.kernelSet, job.kind);
     const std::string said = use || line.empty() ? std::string() : job.choice.name + "|" + line + "|" + result.detail;
     if (use && s.weightsBKey != keyBefore) // (picked again and still the same file: nothing to say)
         LOG_INFO("{} engine: Preset B weights '{}': {} ({}, weights number {}, {})", label, job.choice.name, line,
@@ -275,6 +276,9 @@ inline void Verify(State* s, Job job)
     std::string dllReason;
     HMODULE dll = nullptr;
     EngineRouter::Plugin plugin;
+    plugin.reuse = EngineRules::KindHasReuse(kind);
+    plugin.holdsWeights = EngineRules::KindHoldsWeights(kind);
+    plugin.holdsWeightsB = EngineRules::KindHoldsWeightsB(kind);
     if (damaged.empty() && TestLoader() != nullptr)
     {
         dll = TestLoader()(job.dllPath, plugin, dllReason) ? (HMODULE) 1 : nullptr;
@@ -298,8 +302,6 @@ inline void Verify(State* s, Job job)
             plugin.retireIdle = (unsigned long long (*)(ID3D12Device*, unsigned, unsigned)) P("nr_engine_retire_idle");
             plugin.freeRetired = (void (*)(ID3D12Device*, unsigned long long)) P("nr_engine_free_retired");
             plugin.id = (uintptr_t) dll;
-            plugin.reuse = EngineRules::KindHasReuse(kind);
-            plugin.holdsWeights = EngineRules::KindHoldsWeights(kind);
             // The plugin must be told which kind it runs, before anything else. One that is too old to know kinds
             // (NVFP4 only), or that does not run this kind, is refused with its own words, so the wrong code never runs
             dllReason =
@@ -607,10 +609,8 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
             s.jobB.cacheRoot = root / L"cache";
             s.jobB.kernelSet = latched;
             s.jobB.stockNumber = s.manifest.modelB;
-            // (a valid list always has it)
-            if (const auto* own =
-                    EngineRules::ListedB(s.manifest, EngineWeightsB::RecordsName(s.manifest.modelB, ".bin")))
-                s.jobB.stock = *own;
+            s.jobB.kind = s.manifest.kind;
+            s.jobB.stock = EngineRules::OwnRecordsOf(s.manifest); // (a valid list always has them)
             s.jobB.found = &s.readingB;
         }
         Route().SetState(true, false, job.packDir);
@@ -800,6 +800,7 @@ inline EngineRules::ModelBFacts ModelBNow(const std::string& currentWeightsB)
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     f.kernelSet = s.name;
+    f.kind = s.kind;
     f.usable = EngineRules::ModelBUsable(!s.name.empty() && s.manifestOk && s.manifest.hasModelB,
                                          !s.gpuRefusal.empty() || !s.filesRefusal.empty(), s.checking,
                                          s.modelBOk && Route().WouldRun() && Route().ModelBReady());

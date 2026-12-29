@@ -128,6 +128,7 @@ nr_engine_motion_warp
 nr_engine_router_smoke
 nr_engine_state_smoke
 nr_engine_weights_b_smoke cabinet.lib
+nr_engine_weights_b4_smoke cabinet.lib
 opti_sharpen_gpu
 overlay_sensor_parsers_smoke
 path_under_smoke
