@@ -10,10 +10,11 @@
 //            the output does not change). --kind 0|1|2 tells a plugin NVFP4 / INT8 / FP8 (nr_engine_set_kind).
 //   ab       --only a|b|ab --packb <Model B folder> --setb N: Model A and Model B of an INT8 or NVFP4 plugin alone or
 //            together, several rounds, output CRC32 of each (B in dB to --ref), GPU time per feature. --packb2 /
-//            --setb2: every second round runs Model B on those records instead, and the device's objects are only
-//            released every third round, so both records are on the GPU together. --reuse N: Reuse bottleneck every
-//            N-th frame (NVFP4). A plugin built with NR_ENGINE_TEST_FP8_LAYERS runs Model B all in FP8 inside the 4-bit
-//            host: --ref with the picture of the FP8 engine on the same records must give 120 dB (bit-identical).
+//            --setb2: other Model B records. Each records' picture alone first, then rounds with the ones, the others
+//            and both features alive at once; every picture must be the one its records gave alone. --reuse N: Reuse
+//            bottleneck every N-th frame (NVFP4). A plugin built with NR_ENGINE_TEST_FP8_LAYERS runs Model B all in FP8
+//            inside the 4-bit host: --ref with the picture of the FP8 engine on the same records must give 120 dB
+//            (bit-identical).
 //   multi    --plugins "dll|pack|kind|set;..." several plugin DLLs (one copy each) alive in one process.
 //   sets     --os <OptiScaler folder> --sets "NVFP4 (RTX 50)=Original;INT8 (RTX 30+)=2xPass" the set folders of a
 //   package through
@@ -1748,8 +1749,12 @@ static int ModeRun(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int fra
 // --only a|b|ab picks the features; --pack/--set are Model A's, --packb/--setb Model B's folder and weights number.
 // Each round creates the chosen features on one device, runs --frames evaluations of each (A then B inside one frame
 // loop, one command list each), reads the last outputs back (CRC32 of each, B against --ref in dB), releases both
-// behind a fence and releases the device. The CRC32 of every round must be the same (of every round on the same records
-// when there are second ones, --packb2 / --setb2).
+// behind a fence and releases the device. The CRC32 of every round must be the same.
+// With second Model B records (--packb2 / --setb2, under another number) each records' picture is first made alone on a
+// device that never saw the others. Then the rounds go through: the first ones, the second ones, and both features
+// alive at once and evaluated in turn, with the plugin's device objects kept from round to round. Every picture must be
+// the one its records gave alone, and the two must differ (records that differ and pictures that do not = one of the
+// two ran on the other's).
 static int(__cdecl* gConfigureB)(const wchar_t*, int) = nullptr;
 
 struct AbFeature
@@ -1842,17 +1847,26 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
         if (f)
             fclose(f);
     }
-    uint32_t firstCrc[2][2] = {}; // Model A / B, first / second records
-    bool stable = true;
-    for (int round = 1; round <= rounds; ++round)
+    const bool twoB = wantB && !packB2.empty();
+    if (twoB && setB == setB2)
     {
-        const bool second = !packB2.empty() && round % 2 == 0;
-        AbFeature feats[2] = { { "Model A" }, { second ? "Model B (second records)" : "Model B" } };
-        for (int which = 0; which < 2; ++which)
+        printf("the two Model B records need two weights numbers\n");
+        return 1;
+    }
+    uint32_t firstCrc[3] = {}; // Model A, Model B, Model B on the second records
+    bool stable = true;
+    const int alone = twoB ? 2 : 0; // rounds with one Model B feature and nothing else, on a fresh device
+    for (int round = 1 - alone; round <= rounds; ++round)
+    {
+        const int kind = !twoB ? 1 : round < 1 ? round + 2 : (round - 1) % 3 + 1; // 1 the first, 2 the second, 3 both
+        AbFeature feats[3] = { { "Model A" }, { "Model B" }, { "Model B (second records)" } };
+        const bool runs[3] = { wantA && round >= 1, wantB && (kind & 1) != 0, twoB && (kind & 2) != 0 };
+        for (int which = 0; which < 3; ++which)
         {
-            if (which == 0 ? !wantA : !wantB)
+            if (!runs[which])
                 continue;
             AbFeature& f = feats[which];
+            const bool second = which == 2;
             // the router tells the pack folder (the kernels) for either model, Model B's folder on top
             const bool ok = Eng::configure(pack, set) != 0 &&
                             (which == 0 || (gConfigureB && gConfigureB((second ? packB2 : packB).c_str(),
@@ -1903,7 +1917,7 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
             }
         UINT64 freq = 0;
         g.q->GetTimestampFrequency(&freq);
-        for (int which = 0; which < 2; ++which)
+        for (int which = 0; which < 3; ++which)
         {
             AbFeature& f = feats[which];
             if (!f.feat)
@@ -1918,7 +1932,7 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
             std::vector<float> rgb;
             uint32_t crc = 0;
             ReadBackRaw(g, f.output.Get(), w, h, rgb, crc);
-            uint32_t& expected = firstCrc[which][which == 1 && second ? 1 : 0];
+            uint32_t& expected = firstCrc[which];
             if (expected == 0)
                 expected = crc;
             else if (crc != expected)
@@ -1950,9 +1964,15 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
         for (AbFeature& f : feats)
             if (f.feat)
                 Eng::release(f.feat);
-        if (packB2.empty() || round % 3 == 0 || round == rounds)
+        if (!twoB || round < 1 || round % 5 == 0 || round == rounds)
             Eng::releaseDevice(g.dev.Get());
         printf("round %d: video memory held after it %.1f MB\n", round, g.Memory() / 1048576.0);
+    }
+    if (twoB && firstCrc[1] == firstCrc[2])
+    {
+        printf("both Model B records gave the same picture (%08X): the second feature ran on the first one's\n",
+               firstCrc[1]);
+        stable = false;
     }
     const UINT64 bad = g.Errors(true);
     printf("RESULT ab (%ls): %dx%d rounds %d frames %d; output crc32 stable over rounds: %s; D3D12 debug-layer errors "
