@@ -204,7 +204,8 @@ int main(int argc, char** argv)
     putSet("One", goodDiff, otherBlend);
     putSet("Two", Diff(stock, two), list);
     const auto cacheOf = [&](const Bytes& records, const Bytes& txt)
-    { return cache / ("modelB_" + EngineRules::Hex8(Crc(records)) + "_" + EngineRules::Hex8(Crc(txt))); };
+    { return cache / ("modelB_" + EngineRules::Hex8(Crc(records)) + "_" + EngineRules::Hex8(Crc(txt)) + "_" +
+                         EngineRules::Hex8(Crc(plan))); };
     const fs::path cacheOne = cacheOf(one, otherBlend);
 
     // ---- the preparation alone: what a game start does, with its own numbers and nothing verified yet
@@ -393,6 +394,91 @@ int main(int argc, char** argv)
             CHECK(start(numbers).state == WeightsBState::CannotUnpack);
             job.cacheRoot = cache;
         }
+        // the records are there and good, but another program has them open for writing: that is what it says
+        {
+            EngineRules::WeightsBNumbers numbers;
+            r = start(numbers);
+            const fs::path records = cacheOne / "int8_set1.bin";
+            CHECK(r.state == WeightsBState::InUse && fs::exists(records));
+            r = {};
+            HANDLE other = CreateFileW(records.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                                       nullptr);
+            CHECK(other != INVALID_HANDLE_VALUE);
+            r = start(numbers);
+            CHECK(r.state == WeightsBState::CannotOpen && !r.unpacked && fs::exists(records));
+            CloseHandle(other);
+            r = start(numbers);
+            CHECK(r.state == WeightsBState::InUse && !r.unpacked);
+            r = {};
+            fs::remove_all(cache, ec);
+        }
+        // two kernel sets with the same own records and another plan: a folder each, with its own plan, and neither
+        // takes the other's away
+        {
+            const fs::path otherOwn = os / "other_own";
+            const Bytes otherPlan = Text("another plan");
+            Put(otherOwn / "modelB_i8.plan", otherPlan);
+            Put(otherOwn / "int8_set3.bin", stock);
+            Put(otherOwn / "int8_set3.txt", list);
+            EngineWeightsB::Job other = job;
+            other.ownDir = otherOwn;
+            other.kernelSet = "INT8 (RTX 20)";
+            EngineRules::WeightsBNumbers numbers;
+            EngineRules::VerifiedSets verified;
+            const fs::path here = start(numbers).folder;
+            const fs::path there = EngineWeightsB::Prepare(other, numbers, verified, cancel).folder;
+            CHECK(!here.empty() && !there.empty() && here != there);
+            CHECK(Get(here / "modelB_i8.plan") == plan && Get(there / "modelB_i8.plan") == otherPlan);
+            CHECK(!start(numbers).unpacked);
+            fs::remove_all(cache, ec);
+        }
+        // the unpacked records of sets that are not chosen any more: the four used last stay, none longer than a month,
+        // and one that a game runs whatever its age
+        {
+            const auto name = [](unsigned i) { return "Many" + std::to_string(i); };
+            const auto use = [&](unsigned i)
+            {
+                EngineRules::WeightsBNumbers numbers;
+                EngineRules::VerifiedSets verified;
+                return EngineWeightsB::Prepare(MakeJob(os, set, name(i).c_str()), numbers, verified, cancel);
+            };
+            const auto age = [&](const fs::path& dir, int hours)
+            {
+                fs::last_write_time(dir / EngineWeightsB::kMadeFor,
+                                    fs::file_time_type::clock::now() - std::chrono::hours(hours), ec);
+                CHECK(!ec);
+            };
+            std::vector<fs::path> dirs;
+            for (unsigned i = 0; i < 7; ++i)
+                putSet(name(i).c_str(), Diff(stock, Records(200000, 40 + i)), list);
+            const auto running = use(0);
+            dirs.push_back(running.folder);
+            age(dirs[0], 24 * 60);
+            for (unsigned i = 1; i < 6; ++i)
+            {
+                dirs.push_back(use(i).folder);
+                age(dirs[i], 24 * (10 - (int) i));
+            }
+            fs::create_directories(cache / "something else", ec);
+            // 5 again: 5, 4, 3, 2 are the four; 1 is over the bound, 0 is run by a game
+            CHECK(!use(5).unpacked);
+            CHECK(fs::exists(dirs[5]) && fs::exists(dirs[4]) && fs::exists(dirs[3]) && fs::exists(dirs[2]) &&
+                  !fs::exists(dirs[1]));
+            CHECK(fs::exists(dirs[0] / "int8_set1.bin") && fs::exists(dirs[0] / "int8_set1.txt") &&
+                  fs::exists(dirs[0] / "modelB_i8.plan"));
+            CHECK(fs::exists(cache / "something else"));
+            // using one makes it the newest
+            CHECK(!use(2).unpacked);
+            use(6);
+            CHECK(fs::exists(dirs[2]) && !fs::exists(dirs[3]));
+            // a month without use
+            age(dirs[2], 24 * 31);
+            age(dirs[5], 24 * 29);
+            use(6);
+            CHECK(!fs::exists(dirs[2]) && fs::exists(dirs[5]));
+        }
+        CHECK(WaitFor([&] { fs::remove_all(cache, ec); return !fs::exists(cache); }));
         // cancelled while the unpacker runs: back at once, and nothing half made is left. The unpacker ends later, on
         // its own buffers; the next preparation waits for it.
         {
@@ -423,7 +509,7 @@ int main(int argc, char** argv)
     // ---- the engine's state: A -> B -> stock, live, as the render thread calls it
     Engine::TestLoader() = StubLoader;
     Engine::SetAdapter("NVIDIA GeForce RTX 5070 Ti", 0x10DE);
-    int unpacks = 0;
+    std::atomic<int> unpacks { 0 };
     std::atomic<bool> holdUnpack { false };
     Engine::TestUnpack() = [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
     {
@@ -566,6 +652,56 @@ int main(int argc, char** argv)
     choose("Huge");
     CHECK(Engine::WeightsBNow("Huge") == WeightsBState::InUse && !Engine::NeedsRetry());
 
+    // The player copied a newer file over the set that runs: picking the entry again (or the switch) takes it. The same
+    // file again is nothing: no unpacking, the same key.
+    choose("One");
+    {
+        const std::string key = Engine::KeyPart();
+        const int before = unpacks, loads = g_loads;
+        Engine::RequestRetryB();
+        frame("One");
+        CHECK(preparing() && Engine::KeyPart() == key && Engine::BuiltWeightsB("One") == "One");
+        settle("One");
+        CHECK(unpacks == before && Engine::KeyPart() == key && Engine::WeightsBNow("One") == WeightsBState::InUse);
+        const Bytes newer = Records(200000, 30);
+        Put(weights / "One" / diffName, Diff(stock, newer));
+        choose("One");
+        CHECK(Engine::KeyPart() == key); // nobody asked
+        Engine::RequestRetryB();
+        choose("One");
+        createB();
+        CHECK(unpacks == before + 1 && Engine::KeyPart() != key && g_loads == loads &&
+              Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(g_numberB, ".bin")) == newer);
+        Put(weights / "One" / diffName, goodDiff);
+        Engine::RequestRetryB();
+        choose("One");
+        CHECK(Engine::KeyPart() == key);
+        Engine::WeightsBNumbers() = {}; // (the numbers of the sets before are not needed any more)
+    }
+
+    // The switch was flipped while no pass ran Model B: the look is still owed when one does
+    {
+        putSet("Owed", flipped, list);
+        choose("Owed");
+        CHECK(Engine::WeightsBNow("Owed") == WeightsBState::Damaged);
+        putSet("Owed", goodDiff, list);
+        frame("Owed", false);
+        Engine::RequestRetryB();
+        frame("Owed", false);
+        frame("Owed", false);
+        choose("Owed");
+        CHECK(Engine::WeightsBNow("Owed") == WeightsBState::InUse);
+        // A flip that has the whole set checked again looks at the weights set once, not twice
+        putSet("Owed2", flipped, list);
+        const int before = unpacks;
+        Engine::RequestRetryB();
+        Engine::OnLatch(set, root, "", true, { "Owed2", weights / "Owed2" });
+        choose("Owed2");
+        choose("Owed2");
+        CHECK(Engine::WeightsBNow("Owed2") == WeightsBState::Damaged && unpacks == before + 1);
+        Engine::WeightsBNumbers() = {};
+    }
+
     // Only the list of the weights set changed: another key and other weights to the plugin
     choose("One");
     createB();
@@ -609,12 +745,15 @@ int main(int argc, char** argv)
 
     // While a set is unpacked both models run on as they are, with the key they were built with
     {
+        choose("Two"); // (still in the cache below)
         choose("One");
         createB();
         const std::string key = Engine::KeyPart();
         const std::wstring folder = g_folderB;
         const int unpacksBefore = unpacks;
-        // (the six numbers are spent by now)
+        // (all numbers are spent)
+        for (int i = 0; i < 7; ++i)
+            Engine::WeightsBNumbers().Assign(set, 3, "taken" + std::to_string(i));
         putSet("Held", Diff(stock, Records(200000, 7)), list);
         choose("Held");
         CHECK(Engine::WeightsBNow("Held") == WeightsBState::NoNumber && unpacks == unpacksBefore);
@@ -645,6 +784,7 @@ int main(int argc, char** argv)
     {
         g_holdLoader = true;
         Engine::Shutdown();
+        Engine::Verified().Clear(); // (or the check is over at once)
         frame("One");
         CHECK(Engine::Checking() && Engine::WeightsBNow("One") == WeightsBState::Stock);
         g_holdLoader = false;
@@ -669,16 +809,30 @@ int main(int argc, char** argv)
         CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && g_numberB != 3 && Engine::KeyPart() != "|e=1b|wf");
     }
 
-    // With a set chosen the check is never done on the render thread, though everything was read before
+    // A game start (or another kernel set) with a set that is not unpacked yet: the engine runs, both models, on the
+    // kernel set's own records until it is. Never on the render thread.
     {
+        putSet("Start", Diff(stock, Records(200000, 31)), list);
         Engine::Shutdown();
-        g_holdLoader = true;
+        holdUnpack = true;
+        const int before = unpacks;
         const ULONGLONG t0 = GetTickCount64();
-        frame("Two");
-        CHECK(GetTickCount64() - t0 < 1000 && Engine::Checking());
-        g_holdLoader = false;
-        settle("Two");
-        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse);
+        frame("Start");
+        CHECK(GetTickCount64() - t0 < 1000);
+        CHECK(WaitFor(
+            [&]
+            {
+                frame("Start");
+                return unpacks == before + 1;
+            }));
+        CHECK(!Engine::Checking() && preparing() && Engine::BuiltWeightsB("Start").empty());
+        CHECK(Engine::WeightsBNow("Start") == WeightsBState::Reading);
+        isStock();
+        holdUnpack = false;
+        settle("Start");
+        createB();
+        CHECK(Engine::WeightsBNow("Start") == WeightsBState::InUse && g_numberB != 3 &&
+              Engine::BuiltWeightsB("Start") == "Start");
     }
     // A plugin that cannot run Model B: nothing is unpacked for it, nothing is said
     {

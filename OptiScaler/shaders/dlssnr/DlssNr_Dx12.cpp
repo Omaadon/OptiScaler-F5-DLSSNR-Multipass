@@ -964,7 +964,8 @@ void* __cdecl EngineRouteCreate(const wchar_t* snippet, const wchar_t* data, ID3
                                  skin, autoMask, uiCorrection);
     if (!fellBackBefore && route.ModelBFellBack())
     {
-        // The Preset B weights set did not start and the router tried the kernel set's own Model B in the same call
+        // The Preset B weights set did not start and the router tried the kernel set's own Model B in the same call. As
+        // below: nothing is built again when pass 1 did this, and everything once when it was pass 2 or later.
         LOG_WARN("DLSS-NR: the {} engine could not start Model B with the Preset B weights set ({}); the kernel set's "
                  "own weights run",
                  DlssNr::Engine::LatchedLabel(), route.ModelBFellBackReason());

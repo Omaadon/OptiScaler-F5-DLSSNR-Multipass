@@ -853,6 +853,39 @@ int main()
             for (void* f : { fell, again, dll })
                 s.Release(f);
         }
+        // The same on a device that has no weights yet: both numbers are noted (the refused records may be there), so the
+        // next create waits for a third set only, and what the refused create left behind is set aside at once
+        {
+            Router s;
+            s.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+            s.SetWatcher(Watcher, AddRef);
+            Plugin p = make(true);
+            CHECK(p.holdsWeights);
+            s.SetPlugin(p);
+            s.SetState(true, true, L"C:/pack/int8");
+            s.SetWeights(1);
+            failFolder = L"C:/cache/modelB_2";
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            PluginStub<1>::ticket = 21;
+            PluginStub<1>::retireCalls = 0;
+            void* fell = CreateOn(s, 2, dev);
+            PluginStub<1>::ticket = 0;
+            failFolder.clear();
+            CHECK(s.Owns(fell) && s.ModelBFellBack());
+            // one for the refused try, one for the create that worked
+            const auto retired = s.TakeRetired();
+            CHECK(PluginStub<1>::retireCalls == 2 && retired.size() == 2 && retired[0].device == dev);
+            const auto t = steady_clock::time_point(seconds(700));
+            CHECK(!s.HoldCreate(dev, 2, t));
+            s.SetModelB(true, L"C:/cache/modelB_4", 4);
+            CHECK(s.HoldCreate(dev, 2, t));
+            s.Release(fell);
+            const auto devices = s.TakeDevices();
+            CHECK(devices.size() == 1);
+            for (const auto& d : devices)
+                s.DeviceReleased(d);
+            CHECK(!s.HoldCreate(dev, 2, t));
+        }
         // Several passes at once (pass 1 on Preset B, pass 2 on Preset A with changed Model A weights): the wait is for
         // any of them, one clock, and never longer than the one limit
         r.SetModelB(true, L"C:/set/modelB", 3);

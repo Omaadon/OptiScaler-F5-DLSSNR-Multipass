@@ -346,7 +346,8 @@ class Router
                 return feature;
             }
             // A Model B that cannot start with the player's weights set starts with the set's own, in this same call
-            // (as the DLL would take over below). Once: there is nothing left to fall back to after it.
+            // (as the DLL would take over below). Once: there is nothing left to fall back to after it. What the plugin
+            // had uploaded of the refused records may stay on the GPU until its objects of the device are released.
             if (modelB && !_ownDirB.empty() && packB == _packDirB)
             {
                 _packDirB = _ownDirB;
@@ -451,7 +452,8 @@ class Router
             {
                 // Model B failing leaves Model A running: only Preset B moves to the DLL (the frame still passes
                 // through once, and the next build gives Preset B to the DLL)
-                // (unless the motion handed over did not fit: that is every pass's failure, not Model B's)
+                // (also when it ran the player's weights set: the set's own records take over at a create only, not
+                // here) (unless the motion handed over did not fit: that is every pass's failure, not Model B's)
                 if (modelBFeature && motionFits)
                     NoteModelBFailureLocked(error);
                 else

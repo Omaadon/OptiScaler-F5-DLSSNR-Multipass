@@ -262,6 +262,10 @@ int main()
                   "Not used with INT8 (RTX 30+): the INT8 file could not be unpacked (not enough memory or disk space, or "
                   "the folder is read-only)." +
                       runsOwn);
+            CHECK(WeightsBLine(S::CannotOpen, set) ==
+                  "Not used with INT8 (RTX 30+): the unpacked INT8 file could not be opened (another program may be "
+                  "using it)." +
+                      runsOwn);
             CHECK(WeightsBLine(S::OwnUnreadable, set) ==
                   "Not used with INT8 (RTX 30+): the kernel set's own Model B files could not be read. Copy the "
                   "nr_kernels folder again.");
@@ -269,7 +273,7 @@ int main()
                   "Not used with INT8 (RTX 30+): Model B did not start with the INT8 file." + runsOwn);
             for (const S s : { S::Stock, S::InUse, S::Reading })
                 CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && *WeightsBShort(s) == 0);
-            for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack,
+            for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
                                S::OwnUnreadable, S::CannotStart })
                 CHECK(WeightsBWarns(s) && *WeightsBShort(s) != 0 && WeightsBRetry(s) == (s != S::NoNumber));
 

@@ -820,7 +820,7 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
                                   : name + DlssNr::EngineRules::WeightsBSuffix(set->models, engineB.usable, state);
             if (ImGui::Selectable(label.c_str(), name == current))
             {
-                // The chosen one picked again: a file that could not be used is looked at again
+                // The chosen one picked again: its file is looked at again (put right, or a newer one)
                 if (!modelA && name == current)
                     DlssNr::Engine::RequestRetryB();
                 option = name;

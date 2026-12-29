@@ -972,6 +972,7 @@ enum class WeightsBState
     Damaged,       // the difference file or its list is damaged or missing
     NoNumber,      // no weights number of the plugin is free any more this session
     CannotUnpack,  // the unpacked records could not be made or written
+    CannotOpen,    // they are there and good, but another program keeps them from being opened
     OwnUnreadable, // the kernel set's own Model B files could not be read, which the difference is against
     CannotStart    // the plugin could not start Model B with them
 };
@@ -1010,6 +1011,8 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
         return notUsed +
                "the INT8 file could not be unpacked (not enough memory or disk space, or the folder is read-only)." +
                own;
+    case WeightsBState::CannotOpen:
+        return notUsed + "the unpacked INT8 file could not be opened (another program may be using it)." + own;
     case WeightsBState::OwnUnreadable:
         return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
     case WeightsBState::CannotStart:
@@ -1033,6 +1036,8 @@ inline const char* WeightsBShort(WeightsBState s)
         return "too many sets tried";
     case WeightsBState::CannotUnpack:
         return "cannot unpack";
+    case WeightsBState::CannotOpen:
+        return "cannot open the INT8 file";
     case WeightsBState::OwnUnreadable:
         return "kernel set unreadable";
     case WeightsBState::CannotStart:

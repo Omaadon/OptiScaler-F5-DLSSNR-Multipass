@@ -1,9 +1,9 @@
 #pragma once
 // [DlssNr] WeightsSetB on an INT8 engine set: makes the folder the plugin reads Model B from out of a weights set's
 // INT8 file. That file is a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records; the
-// result (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the records>_<CRC32 of their list>\, as
-// int8_set<number>.bin and .txt with a copy of the kernel set's modelB_i8.plan. All of it runs on a worker thread of
-// DlssNr_Engine.h and stops when that is cancelled. No config and no graphics API:
+// result (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the records>_<of their list>_<of the
+// plan>\, as int8_set<number>.bin and .txt with a copy of the kernel set's modelB_i8.plan. All of it runs on a worker
+// thread of DlssNr_Engine.h and stops when that is cancelled. No config and no graphics API:
 // tests/nr_engine_weights_b_smoke.cpp runs it on real folders. The rules (names, numbers, words) are in
 // DlssNr_EngineRules.h.
 //
@@ -154,7 +154,8 @@ inline std::string RecordsName(int number, const char* extension)
     return "int8_set" + std::to_string(number) + extension;
 }
 
-// What says which weights set and which own records a cache folder was made for
+// What says which weights set, own records and plan a cache folder was made for. Its write time is the folder's last
+// use.
 inline constexpr const char* kMadeFor = "made_for.txt";
 
 // Unfinished files of a game that was closed while it wrote (over 200 MB). One that is being written cannot be deleted,
@@ -223,6 +224,35 @@ inline void RemoveOlder(const std::filesystem::path& cacheRoot, const std::files
     }
     for (const auto& dir : old)
         RemoveCacheFolder(dir);
+}
+
+// Weights sets that are not chosen any more leave over 200 MB each behind: besides `keep`, only the folders used last
+// stay, and none that was not used for a month. One that a game runs cannot be deleted; that is no error.
+inline constexpr size_t kKeepFolders = 4; // with `keep`
+inline constexpr auto kKeepUnused = std::chrono::hours(24 * 30);
+inline void RemoveUnused(const std::filesystem::path& cacheRoot, const std::filesystem::path& keep)
+{
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> others;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(cacheRoot, ec);
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    {
+        const std::filesystem::path dir = it->path();
+        std::error_code ignored;
+        if (dir.filename() == keep.filename() || dir.filename().wstring().rfind(L"modelB_", 0) != 0 ||
+            !it->is_directory(ignored))
+            continue;
+        auto used = std::filesystem::last_write_time(dir / kMadeFor, ignored);
+        if (ignored) // no note (yet)
+            used = std::filesystem::last_write_time(dir, ignored);
+        if (!ignored)
+            others.push_back({ used, dir });
+    }
+    std::sort(others.begin(), others.end(), [](const auto& l, const auto& r) { return l.first > r.first; });
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (size_t i = 0; i < others.size(); ++i)
+        if (i + 1 >= kKeepFolders || now - others[i].first > kKeepUnused)
+            RemoveCacheFolder(others[i].second);
 }
 
 // The unpacking itself is one call into Windows that takes seconds and cannot be stopped, and a cancelled check is
@@ -364,8 +394,10 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     result.listCrc = WeightsDiff::Crc32(list.data(), list.size());
 
     // The list is part of the folder's name: other records or another list are another file to the plugin, which knows
-    // its records by their path
-    const std::string folderName = "modelB_" + EngineRules::Hex8(result.crc) + "_" + EngineRules::Hex8(result.listCrc);
+    // its records by their path. So is the plan: two kernel sets can share the same own records and not the plan.
+    const std::string planCrc = EngineRules::Hex8(WeightsDiff::Crc32(plan.data(), plan.size()));
+    const std::string folderName =
+        "modelB_" + EngineRules::Hex8(result.crc) + "_" + EngineRules::Hex8(result.listCrc) + "_" + planCrc;
     const fs::path dir = job.cacheRoot / folderName;
     const auto entryFor = [&](int number)
     { return EngineRules::File { RecordsName(number, ".bin"), job.stock.size, result.crc, {} }; };
@@ -382,14 +414,19 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         return true;
     };
 
-    // Unpacked before? Any number's file will do: the content decides
+    // Unpacked before? Any number's file will do: the content decides. Held from before the look at it, so no other
+    // game tidies it away in between.
     int cached = 0;
+    std::shared_ptr<void> cachedHold;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax && cached == 0; ++n)
     {
         // Asked first: a file that another game finishes just after the look at it is not a damaged one
         const bool there = fs::exists(dir / RecordsName(n, ".bin"), ec);
+        cachedHold = there ? HoldRecords(dir / RecordsName(n, ".bin")) : nullptr;
         if (there && good(n))
             cached = n;
+        else
+            cachedHold.reset();
         if (cancel)
             return end(State::Reading, {});
         if (there && cached == 0)
@@ -425,8 +462,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     // The records are good: now they get their number, and a file under it
     result.number = numbers.Assign(job.kernelSet, job.stockNumber, folderName, cached);
     const fs::path records = dir / RecordsName(result.number, ".bin");
-    const std::string madeForText =
-        job.choice.name + "\n" + EngineRules::Hex8(job.stock.crc) + "\n"; // the weights set, and what it is against
+    const std::string madeForText = job.choice.name + "\n" + EngineRules::Hex8(job.stock.crc) + "\n" + planCrc + "\n";
     const Bytes madeFor(madeForText.begin(), madeForText.end());
     fs::create_directories(dir, ec);
     RemoveLeftovers(dir);
@@ -460,11 +496,17 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         }
     }
     work.reset();
-    result.hold = HoldRecords(records);
-    if (!result.hold || !WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||
+    // Another program (a virus scanner) can have it to itself for a moment
+    for (int tries = 0; tries < 50 && !cancel && !(result.hold = HoldRecords(records)); ++tries)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!result.hold)
+        return end(State::CannotOpen, EngineRules::PathText(records) + " cannot be opened");
+    if (!WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||
         !WriteWhenOther(dir / "modelB_i8.plan", plan, cancel))
         return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
+    fs::last_write_time(dir / kMadeFor, fs::file_time_type::clock::now(), ec); // used now
     RemoveOlder(job.cacheRoot, dir, madeFor, cancel);
+    RemoveUnused(job.cacheRoot, dir);
     verified.Add(stampFor(result.number));
     result.folder = dir;
     return end(State::InUse, diffName);
