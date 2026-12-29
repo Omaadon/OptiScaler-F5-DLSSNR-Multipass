@@ -9,6 +9,7 @@ namespace ListHooks
 {
 using List = ID3D12GraphicsCommandList;
 inline constinit native::ListVtables<struct CommandList> tables;
+inline thread_local bool forwarding;
 
 template <int Slot, typename Signature> struct Method;
 
@@ -19,7 +20,7 @@ struct Method<Slot, Result (STDMETHODCALLTYPE This::*)(Args...)>
     using Fn = Result(STDMETHODCALLTYPE*)(This*, Args...);
     static inline Fn original;
     static inline void (*depth)(This*, Args...);
-    static inline thread_local bool forwarding;
+    static inline Result (*spatial)(Fn, This*, Args...);
 
     static Result STDMETHODCALLTYPE Call(Fn next, This* list, Args... args)
     {
@@ -34,7 +35,10 @@ struct Method<Slot, Result (STDMETHODCALLTYPE This::*)(Args...)>
             ~Guard() { forwarding = false; }
         } guard;
         tables.Examine(list);
-        depth(list, args...);
+        if (depth)
+            depth(list, args...);
+        if (spatial)
+            return spatial(next, list, args...);
         return next(list, args...);
     }
 
@@ -60,7 +64,7 @@ using Indirect = Method<59, decltype(&List::ExecuteIndirect)>;
 template <typename... Hooks> LONG Attach(void** table)
 {
     LONG status = NO_ERROR;
-    ((status == NO_ERROR&& Hooks::depth ? status = Hooks::Attach(table) : status), ...);
+    ((status == NO_ERROR && (Hooks::depth || Hooks::spatial) ? status = Hooks::Attach(table) : status), ...);
     return status;
 }
 

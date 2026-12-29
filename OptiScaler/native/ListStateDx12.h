@@ -147,6 +147,11 @@ struct Side
 
 struct ListState
 {
+    uint64_t frame = 0;
+    float jitterX = 0, jitterY = 0;
+    bool moved = false;
+    DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D12Resource* lastOutput = nullptr;
     ID3D12Device* device = nullptr;
     ID3D12PipelineState* pso = nullptr;
     ID3D12DescriptorHeap* heaps[2] {};

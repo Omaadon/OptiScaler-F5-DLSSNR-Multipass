@@ -89,6 +89,7 @@ struct Plan
     DXGI_FORMAT outputFormat = DXGI_FORMAT_UNKNOWN;
     float ratio = 0;
     bool constantsUsed = false;
+    float jitterX = 0, jitterY = 0;
 };
 inline bool IsSrgb(DXGI_FORMAT format)
 {
@@ -158,7 +159,7 @@ inline bool Texture(const View& v, const D3D12_RESOURCE_DESC& d)
            !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
 }
 } // namespace pass_detail
-inline Refusal Resolve(const Facts& f, Plan* out)
+inline Refusal Resolve(const Facts& f, Plan* out, const D3D12_RECT* previous = nullptr)
 {
     using namespace pass_detail;
     const bool compute = f.shape == Shape::Dispatch;
@@ -241,8 +242,16 @@ inline Refusal Resolve(const Facts& f, Plan* out)
     }
     if (f.shader.uber && width == outW && height == outH)
         return Refusal::UberRcas;
-    if (!used && (width <= 0 || height <= 0 || outW <= width || outH <= height ||
-                  std::fabs(double(outW) * height / width - outH) > 1.0))
+    if (!used && previous)
+    {
+        left = previous->left;
+        top = previous->top;
+        width = previous->right - left;
+        height = previous->bottom - top;
+    }
+    if (!used && !previous &&
+        (width <= 0 || height <= 0 || outW <= width || outH <= height ||
+         std::fabs(double(outW) * height / width - outH) > 1.0))
         return Refusal::RectUnknown;
     if (width <= 0 || height <= 0 || outW <= width || outH <= height || outW > 3 * width || outH > 3 * height)
         return Refusal::Ratio;

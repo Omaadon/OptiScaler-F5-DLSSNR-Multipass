@@ -93,9 +93,6 @@ Binding Find(const D3D12_ROOT_SIGNATURE_DESC& layout, D3D12_DESCRIPTOR_RANGE_TYP
 
 void Bindings(Pipeline& p, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE& code)
 {
-    auto create = D3d12Proxy::D3D12CreateVersionedRootSignatureDeserializer_();
-    if (!create)
-        return;
     std::vector<uint8_t> blob;
     if (rs)
     {
@@ -113,6 +110,11 @@ void Bindings(Pipeline& p, ID3D12RootSignature* rs, const D3D12_SHADER_BYTECODE&
             return;
     }
     Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> reader;
+    auto create = D3d12Proxy::D3D12CreateVersionedRootSignatureDeserializer_();
+    if (!create)
+        create = D3d12Proxy::D3D12CreateVersionedRootSignatureDeserializer_Hooked();
+    if (!create)
+        return;
     if (FAILED(create(rs ? blob.data() : code.pShaderBytecode, rs ? blob.size() : code.BytecodeLength,
                       IID_PPV_ARGS(&reader))))
         return;
@@ -130,10 +132,20 @@ void Publish(ID3D12PipelineState* pso, ID3D12RootSignature* rs, const D3D12_SHAD
 {
     if (!pso)
         return;
+    ++examined;
     p.shader = Classify(code.pShaderBytecode, code.BytecodeLength);
     if (p.shader.pass != Pass::None)
     {
+        ++classified;
         Bindings(p, rs, code);
+        const auto* bytes = static_cast<const uint8_t*>(code.pShaderBytecode);
+        uint32_t hash[4];
+        std::memcpy(hash, bytes + 4, sizeof(hash));
+        detail::Container container;
+        detail::ParseContainer(bytes, code.BytecodeLength, container);
+        LOG_INFO("FSR1: {} {} {} hash={:08x}{:08x}{:08x}{:08x}, RTV={}, infer={}",
+                 p.shader.pass == Pass::Easu ? "EASU" : "RCAS", p.shader.stage == Stage::Compute ? "CS" : "PS",
+                 container.dxil.data ? "DXIL" : "DXBC", hash[0], hash[1], hash[2], hash[3], int(p.rtvFormat), p.infer);
         if (FAILED(pso->SetPrivateData(pipelineKey, sizeof(p), &p)))
             p.shader.pass = Pass::None;
     }

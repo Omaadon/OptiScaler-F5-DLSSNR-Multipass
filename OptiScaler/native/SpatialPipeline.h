@@ -1,8 +1,10 @@
 #pragma once
 #include "Fsr1Pass.h"
+#include <atomic>
 
 namespace native::fsr1
 {
+inline constinit std::atomic<uint64_t> examined {}, classified {};
 struct Binding
 {
     enum Kind : uint8_t

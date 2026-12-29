@@ -718,6 +718,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="native\Fsr1Signature.h" />
     <ClInclude Include="native\ListStateDx12.h" />
     <ClInclude Include="native\SpatialPipeline.h" />
+    <ClInclude Include="resource_tracking\SpatialPass_Dx12.h" />
     <ClInclude Include="native\DepthSnapshotDx12.h" />
     <ClInclude Include="native\MsaaPictureDx11.h" />
     <ClInclude Include="native\Dx11FrameSource.h" />
@@ -1135,6 +1136,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     </ClCompile>
     <ClCompile Include="native\DescriptorTrackerDx12.cpp" />
     <ClCompile Include="native\SpatialPipeline.cpp" />
+    <ClCompile Include="resource_tracking\SpatialPass_Dx12.cpp" />
     <ClCompile Include="native\NativeProducer.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='ReleaseDebug|x64'">NotUsing</PrecompiledHeader>

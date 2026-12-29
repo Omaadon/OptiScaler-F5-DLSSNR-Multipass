@@ -1,6 +1,8 @@
 #include "pch.h"
 
 #include "GenericDepth_Dx12.h"
+#include "SpatialPass_Dx12.h"
+#include <native/DescriptorTrackerDx12.h>
 #include <hooks/ListHooks.h>
 
 #include <native/DepthFinderCore.h>
@@ -127,6 +129,7 @@ std::vector<std::pair<ID3D12Resource*, uint64_t>> g_retired; // replaced copies,
 UINT g_dsvIncrement = 0;
 bool g_installed = false;
 bool g_installFailed = false;
+bool g_spatial = false;
 
 // Under g_mutex. Why a copy of the picked buffer, or the preview's readback of it, was not made: said once per reason, since
 // each fails the same way every frame and the preview otherwise only says it is waiting.
@@ -513,6 +516,8 @@ void STDMETHODCALLTYPE hkCreateDepthStencilView(ID3D12Device* This, ID3D12Resour
                                                 D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
     o_CreateDepthStencilView(This, pResource, pDesc, DestDescriptor);
+    if (g_spatial)
+        native::descriptors::Write(This, DestDescriptor, native::descriptors::Kind::Dsv, pResource, pDesc);
 
     g_core.Counters().depthViewsCreated.fetch_add(1, std::memory_order_relaxed);
 
@@ -551,6 +556,9 @@ void STDMETHODCALLTYPE hkCopyDescriptorsSimple(ID3D12Device* This, UINT NumDescr
 {
     o_CopyDescriptorsSimple(This, NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart,
                             DescriptorHeapsType);
+    if (g_spatial)
+        native::descriptors::Copy(This, 1, &DestDescriptorRangeStart, &NumDescriptors, 1, &SrcDescriptorRangeStart,
+                                  &NumDescriptors, DescriptorHeapsType);
 
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || g_dsvIncrement == 0)
         return;
@@ -572,6 +580,10 @@ void STDMETHODCALLTYPE hkCopyDescriptors(ID3D12Device* This, UINT NumDestDescrip
     o_CopyDescriptors(This, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
                       NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
                       DescriptorHeapsType);
+    if (g_spatial)
+        native::descriptors::Copy(This, NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+                                  NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes,
+                                  DescriptorHeapsType);
 
     if (DescriptorHeapsType != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || g_dsvIncrement == 0 ||
         pDestDescriptorRangeStarts == nullptr || pSrcDescriptorRangeStarts == nullptr)
@@ -729,7 +741,10 @@ bool InstallFailed() { return g_installFailed; }
 
 void Install(ID3D12Device* device)
 {
-    if (device == nullptr || g_installed || !Config::Instance()->DlssNrNativeDepthFinder.value_or_default())
+    if (device == nullptr || g_installed || ThreadHasNoTls())
+        return;
+    g_spatial = Config::Instance()->ReplaceGameFsr1.value_or_default();
+    if (!g_spatial && !Config::Instance()->DlssNrNativeDepthFinder.value_or_default())
         return;
 
     ID3D12CommandAllocator* allocator = nullptr;
@@ -811,6 +826,8 @@ void Install(ID3D12Device* device)
             result = DetourAttach(&(PVOID&) o_CopyDescriptors, hkCopyDescriptors);
         if (result == NO_ERROR)
             result = DetourAttach(&(PVOID&) o_CopyDescriptorsSimple, hkCopyDescriptorsSimple);
+        if (result == NO_ERROR && g_spatial)
+            result = SpatialPassDx12::Attach(realDevice, realList);
         if (result == NO_ERROR)
             result = ListHooks::Install(listTable);
         if (result == NO_ERROR)
@@ -838,6 +855,8 @@ void Install(ID3D12Device* device)
                   Config::Instance()->DlssNrNativeDebugView.value_or_default();
     g_core.Start([](const std::string& line) { LOG_INFO("{}", line); });
     g_installed = true;
+    if (g_spatial)
+        LOG_INFO("FSR1: detection only, D3D12 list hooks installed. Game draws are unchanged.");
     LOG_INFO("Depth finder: observing the game's depth buffers{}, after {} frames of warm-up; it stands down if the game "
              "makes an upscaler call",
              g_overlayOn.load() ? " (the overlay's copy is recorded into the game's command list)"
