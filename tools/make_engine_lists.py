@@ -144,9 +144,19 @@ def weights_tag(name):
     return int(m.group(1)) if m else None  # the "_trained" files have none: the host reads them with 10 and 11 too
 
 
-def kept_model_b(text):
-    """The Model B lines of a list (model_b= and fileb.N=): they are ours, not in his folder, so a rewrite keeps them."""
-    return [l for l in text.replace("\r\n", "\n").split("\n") if re.match(r"(model_b=|fileb\.\d+=)", l)]
+def kept_model_b(text, files):
+    """The Model B lines of a list. model_b= and fileb.N= are ours, not in his folder, so a rewrite keeps them. packb.N= are
+    files of his that only Model B needs: the same ones, with the size and CRC32 of this release."""
+    out = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if m := re.match(r"(packb\.\d+=)([^|]+)\|", line):
+            rel = m[2].replace("\\", "/")
+            if rel not in files:
+                raise Stop("his folder no longer has %s, which Model B needs" % rel)
+            out.append("%s%s|%d|%08X" % (m[1], rel, files[rel][0], files[rel][1]))
+        elif re.match(r"(model_b=|fileb\.\d+=)", line):
+            out.append(line)
+    return out
 
 
 def build(files, host_version, files_version, entry, have=""):
@@ -184,13 +194,13 @@ def build(files, host_version, files_version, entry, have=""):
         lines.append(line)
     if n == 0:
         raise Stop("no files for %s: his folder layout changed" % set_name)
-    lines += kept_model_b(have)
+    lines += kept_model_b(have, files)
     return "\r\n".join(lines) + "\r\n"
 
 
 def listed(text):
     """path -> size|CRC32 (and weights tag) of a list"""
-    return dict(m.groups() for m in re.finditer(r"^file\.\d+=([^|\r\n]+)\|([^\r\n]+)", text, re.M))
+    return dict(m.groups() for m in re.finditer(r"^(?:file|packb)\.\d+=([^|\r\n]+)\|([^\r\n]+)", text, re.M))
 
 
 def host_files():

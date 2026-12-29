@@ -60,6 +60,8 @@ struct Plugin
     // Optional (INT8 and NVFP4 plugins that can run Model B): the folder of Model B's plan and records, and its weights
     // number. A plugin without it is a set without Model B.
     int (*configureB)(const wchar_t* folderB, int weightSet) = nullptr;
+    // Optional: the kinds configureB works for, one bit each (EngineRules::PluginRunsModelB)
+    int (*modelBKinds)() = nullptr;
     void (*setReuse)(int mode) = nullptr;
     void (*releaseDevice)(ID3D12Device*) = nullptr;
     // Which plugin this is: features, devices and tickets are matched by it (two sets can have their own copy of the

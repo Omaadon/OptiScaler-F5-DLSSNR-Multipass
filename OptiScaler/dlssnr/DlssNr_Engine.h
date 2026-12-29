@@ -57,7 +57,9 @@ struct State
     // whether it can run (files fine, the plugin has the export). A fault here leaves Model A running and Preset B on
     // the DLL.
     std::string damagedB;
-    bool modelBOld = false; // the plugin has no Model B export (not damage: copying the folder again is the way out)
+    std::string damagedBFrom; // the files_from folder when it is one of that folder's (packb.)
+    // the plugin does not run Model B on this kind (not damage: copying the folder again is the way out)
+    bool modelBOld = false;
     bool modelBOk = false;
     // [DlssNr] WeightsSetB as it was looked at (or is being), and what became of it: Model B runs that set's records
     // or, in every other state, the set's own
@@ -201,7 +203,8 @@ struct Job
     // Model B: its files are in the set's own folder (not filesRoot), checked apart from Model A's
     std::filesystem::path setDir;
     std::vector<EngineRules::File> filesB;
-    std::string stampB;
+    std::vector<EngineRules::File> packB; // relative to filesRoot
+    std::string stampB;                   // of both
 };
 
 // The whole check on a worker thread: files, then the plugin. Ends with the router told the engine is ready, or with
@@ -243,10 +246,11 @@ inline void Verify(State* s, Job job)
 
     // Model B's files, only when Model A's are fine; a fault here is Preset B's alone (Model A and the plugin go on)
     std::string damagedB;
+    bool damagedInPack = false; // it is one of the pack's, not of the set's own
     if (damaged.empty() && !job.filesB.empty())
     {
         const bool alreadyCheckedB = Verified().Has(job.stampB);
-        for (const auto& entry : job.filesB)
+        for (size_t i = 0; i < job.filesB.size() + job.packB.size(); ++i)
         {
             if (alreadyCheckedB)
                 break;
@@ -255,8 +259,11 @@ inline void Verify(State* s, Job job)
                 s->checking = false;
                 return;
             }
-            if (!EngineRules::CheckFile(job.setDir / std::filesystem::path(entry.path).make_preferred(), entry,
-                                        s->cancel, &s->checked))
+            const bool inPack = i >= job.filesB.size();
+            const EngineRules::File& entry = inPack ? job.packB[i - job.filesB.size()] : job.filesB[i];
+            if (!EngineRules::CheckFile((inPack ? job.filesRoot : job.setDir) /
+                                            std::filesystem::path(entry.path).make_preferred(),
+                                        entry, s->cancel, &s->checked))
             {
                 if (s->cancel)
                 {
@@ -265,6 +272,7 @@ inline void Verify(State* s, Job job)
                 }
                 damagedB = entry.path.substr(
                     entry.path.find_last_of('/') == std::string::npos ? 0 : entry.path.find_last_of('/') + 1);
+                damagedInPack = inPack;
                 break;
             }
         }
@@ -297,6 +305,7 @@ inline void Verify(State* s, Job job)
             plugin.error = (const char* (*) ()) P("dlssnr_call_error");
             plugin.configure = (int (*)(const wchar_t*, int)) P("nr_engine_configure");
             plugin.configureB = (int (*)(const wchar_t*, int)) P("nr_engine_configure_b");
+            plugin.modelBKinds = (int (*)()) P("nr_engine_model_b_kinds");
             plugin.setReuse = (void (*)(int)) P("nr_engine_set_reuse");
             plugin.releaseDevice = (void (*)(ID3D12Device*)) P("nr_engine_release_device");
             plugin.retireIdle = (unsigned long long (*)(ID3D12Device*, unsigned, unsigned)) P("nr_engine_retire_idle");
@@ -336,15 +345,16 @@ inline void Verify(State* s, Job job)
                       dllReason.empty() ? std::string("its exports are incomplete") : dllReason);
     }
 
-    // A plugin that cannot run Model B (no export) is a set without it, with its own words: nothing is damaged and
+    // A plugin that cannot run Model B on this kind is a set without it, with its own words: nothing is damaged and
     // looking again does not help
-    const bool modelBOld =
-        !job.filesB.empty() && damaged.empty() && !dllFailed && damagedB.empty() && plugin.configureB == nullptr;
+    const bool modelBOld = !job.filesB.empty() && damaged.empty() && !dllFailed && damagedB.empty() &&
+                           !EngineRules::PluginRunsModelB(kind, plugin.configureB != nullptr, plugin.modelBKinds);
     const bool modelBOk = !job.filesB.empty() && damaged.empty() && !dllFailed && damagedB.empty() && !modelBOld;
 
     std::lock_guard<std::mutex> lock(s->mutex);
     s->damaged = damaged;
     s->damagedB = damagedB;
+    s->damagedBFrom = damagedInPack ? manifest.filesFrom : std::string();
     s->modelBOld = modelBOld;
     s->dllFailed = dllFailed;
     s->dllReason = dllReason;
@@ -357,7 +367,7 @@ inline void Verify(State* s, Job job)
         LOG_INFO("{} engine: files checked ({} files), plugin loaded", label, job.files.size());
         if (s->modelBOk)
             LOG_INFO("{} engine: Model B files checked ({} files), Preset B runs on this set", label,
-                     job.filesB.size());
+                     job.filesB.size() + job.packB.size());
         else if (!damagedB.empty())
             LOG_ERROR("{} engine: {} is missing or damaged; Preset B runs the DLL's own kernels", label, damagedB);
         else if (modelBOld)
@@ -515,6 +525,7 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         s.dllReason.clear();
         s.verified = false;
         s.damagedB.clear();
+        s.damagedBFrom.clear();
         s.modelBOld = false;
         s.modelBOk = false;
         // The weights set is not part of this check: LookAtWeightsB sees it as a new choice when the engine is ready
@@ -596,13 +607,16 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         job.stamp = EngineRules::FolderStamp(job.filesRoot, job.files, text, "w=" + std::to_string(s.weightsNumber));
         for (const auto& f : job.files)
             s.total += f.size;
-        // Model B's files are in the set's own folder and have their own stamp: a damaged one does not make Model A's
-        // files be read again, and a set without them is checked exactly as before
+        // Model B's files (in the set's own folder, and the pack's that only it needs) have their own stamp: a damaged
+        // one does not make Model A's files be read again, and a set without them is checked exactly as before
         if (s.manifest.hasModelB)
         {
             job.setDir = dir;
             job.filesB = s.manifest.filesB;
+            job.packB = s.manifest.packB;
             job.stampB = EngineRules::FolderStamp(dir, job.filesB, text, "b=" + std::to_string(s.manifest.modelB));
+            const std::string inPack = EngineRules::FolderStamp(job.filesRoot, job.packB, text, "packb");
+            job.stampB = job.stampB.empty() || inPack.empty() ? std::string() : job.stampB + "|" + inPack;
             s.total += s.manifest.TotalBytesB();
             s.jobB = {};
             s.jobB.ownDir = dir / L"modelB";
@@ -929,6 +943,7 @@ inline EngineRules::EngineInput Input()
     in.hasModelB = s.manifest.hasModelB;
     in.modelBReady = s.modelBOk && Route().ModelBReady();
     in.modelBFile = s.damagedB;
+    in.modelBFileFrom = s.damagedBFrom;
     in.modelBOld = s.modelBOld;
     in.modelBDidFail = Route().ModelBFailed();
     in.modelBFailed = in.modelBDidFail ? Route().ModelBReason() : std::string();

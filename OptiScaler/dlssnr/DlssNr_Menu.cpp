@@ -1490,7 +1490,8 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             for (const auto& text : DlssNr::EngineRules::PassLines(passPresets, modelBShown, dllSmall, dllKnown))
                 line(amber, text);
             if (!in.engine.modelBFile.empty())
-                line(amber, DlssNr::EngineRules::ModelBLine(in.engine.modelBFile));
+                line(amber, DlssNr::EngineRules::ModelBLine(in.engine.modelBFile, in.engine.modelBFileFrom,
+                                                            in.engine.filesVersion));
             else if (in.engine.modelBOld)
                 line(amber, DlssNr::EngineRules::ModelBOldLine(in.engine.dllName));
             else if (in.engine.modelBDidFail)

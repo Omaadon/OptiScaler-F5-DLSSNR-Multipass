@@ -10,7 +10,11 @@ What it is
     NVFP4  "nvfp4" folder (host4, swin4, split4, vit4, prepost4, modelA, ffn_v2.cubin, net4_set10/11.txt). RTX 50 only.
            Has the ViT bottleneck reuse (nr_engine_set_reuse), for both models; it works through the host's 4-bit
            pass hook. Model B needs the folder's fp8 subfolder too (amp_fused_128_*, amp_fused_256_*, .sm120.cubin, and
-           the manifests): the blocks Model A runs in swin4 have no 4-bit Model B, they run FP8.
+           the manifests): the blocks Model A runs in swin4 have no 4-bit Model B, they run FP8. A set.txt lists them as
+           packb.<n> lines, not file.<n>: they are checked for Model B only, so a folder without them still runs Model A.
+           fp8b_set<N>.bin holds the FP8 records of every launch and goes to the GPU whole (113.9 MB). The split,
+           transformer and feed-forward launches run from the 4-bit files, so their part of it, 109.1 MB, is never read
+           (checked by overwriting it: the same picture). Leaving it out would need a list with other offsets.
     INT8   "nvfp4\int8" folder (modelA_i8.plan, int8_set<N>.bin/.txt). RTX 30 and newer. No reuse: every frame runs whole.
     FP8    "nvfp4\fp8" folder (modelA_fp8.plan, fp8_set<N>.bin/.txt). RTX 30 and newer (RTX 40 runs the sm89 code, with the
            host's per-file fallback to sm86). No reuse.
@@ -34,6 +38,9 @@ Exports (C, __cdecl)
                                             vit4b_set<N>.bin. The int8_set / fp8b_set list must carry a blendweight line. The
                                             next create with preset 2 runs Model B; preset 1 (any other) runs
                                             Model A. A DLL without this export is a set without Model B.
+  nr_engine_model_b_kinds()                 the kinds nr_engine_configure_b works for, one bit each (1 << kind). A DLL with
+                                            nr_engine_configure_b and without this runs Model B on INT8 only; OptiScaler then
+                                            says of an NVFP4 set that its DLL is too old for Preset B
   nr_engine_owns(feature)                   1 when this DLL made the feature (route evaluate / release by it)
   nr_engine_set_driver_query(query)         the driver's own nvapi_QueryInterface where the process hooks it (before the first create)
   nr_engine_release_device(device)          after the last feature of a device is released and the GPU is done with it

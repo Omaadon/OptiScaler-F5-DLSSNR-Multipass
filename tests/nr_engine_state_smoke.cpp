@@ -38,6 +38,7 @@ static int failures = 0;
 // whether it has the Model B export; `g_holdLoader` keeps the load waiting (at most two seconds) so a test can look at
 // the state while the worker is still running.
 static bool g_stubHasB = true;
+static int g_stubKinds = 3; // nr_engine_model_b_kinds of the stand-in, -1 = a plugin from before that export
 static std::atomic<bool> g_holdLoader { false };
 static bool g_stubCreateOk = false;      // StubCreate hands back a feature
 static bool g_stubConfigureBFails = false; // the Model B configure says no
@@ -68,6 +69,7 @@ static bool StubLoader(const fs::path&, EngineRouter::Plugin& plugin, std::strin
     plugin.release = StubRelease;
     plugin.configure = StubConfigure;
     plugin.configureB = g_stubHasB ? StubConfigureB : nullptr;
+    plugin.modelBKinds = g_stubKinds < 0 ? nullptr : +[] { return g_stubKinds; };
     plugin.setReuse = StubSetReuse;
     plugin.releaseDevice = StubReleaseDevice;
     plugin.id = 77;
@@ -303,6 +305,11 @@ int main()
         g_stubHasB = true;
         settle(true);
         CHECK(Engine::Input().modelBReady && !Engine::Input().modelBOld);
+        // one from before nr_engine_model_b_kinds runs Model B on INT8 as it always did
+        g_stubKinds = -1;
+        settle(true);
+        CHECK(Engine::Input().modelBReady && !Engine::Input().modelBOld);
+        g_stubKinds = 3;
         // Model B lines with a fault leave the set valid without Model B, and the log says so once
         {
             const int warnsBefore = g_warns;
@@ -314,6 +321,84 @@ int main()
             settle(true);
             CHECK(g_warns == warnsBefore + 1 && !Engine::Input().modelBReady && Engine::Input().modelBFile.empty() &&
                   Engine::Input().damagedFile.empty() && !Engine::LatchedHasModelB() && Engine::KeyPart() == "|e=1");
+        }
+
+        // An NVFP4 set with Model B: the pack's FP8 kernels are needed by Model B only. A folder without them, or with a
+        // damaged one, leaves Model A running and Preset B on the DLL.
+        {
+            const std::string fourName = "NVFP4 A+B";
+            const fs::path pack = os / "nvfp4", kernel = pack / "fp8" / "k.cubin";
+            const std::string entry = "|" + std::to_string(content.size()) + "|" + Hex(crc) + "\r\n";
+            std::string text = "format=2\r\nname=" + fourName + "\r\nengine=nvfp4\r\nengine_dll=nr_engine.dll\r\n"
+                               "files_from=nvfp4\r\nhost_version=v0.10.3.2\r\nweights.Original=0\r\n"
+                               "file.1=a.bin" + entry + "packb.1=fp8/k.cubin" + entry + "packb.2=fp8/m.txt" + entry +
+                               "model_b=1\r\n";
+            fs::create_directories(root / fourName / "modelB", ec);
+            int number = 0;
+            for (const char* file : { "modelB_fp4.plan", "fp8b_set1.bin", "fp8b_set1.txt", "ffn4b_set1.bin",
+                                      "ffn4b_set1.txt", "split4b_set1.bin", "vit4b_set1.bin" })
+            {
+                put(root / fourName / "modelB" / file, content);
+                text += "fileb." + std::to_string(++number) + "=modelB/" + file + entry;
+            }
+            put(root / fourName / "set.txt", text);
+            const auto look = [&]
+            {
+                Engine::OnLatch(fourName, root, "", true);
+                WaitForCheck();
+            };
+            // Model A runs whatever `line` says about Preset B
+            const auto onlyA = [&](const std::string& line)
+            {
+                const auto in = Engine::Input();
+                CHECK(in.filesRefusal.empty() && in.damagedFile.empty() && !in.dllFailed && !in.modelBReady);
+                CHECK(Engine::Route().PassRunsOnEngine(1) && !Engine::Route().PassRunsOnEngine(2) &&
+                      Engine::KeyPart() == "|e=1");
+                CHECK(EngineRules::ModelBLine(in.modelBFile, in.modelBFileFrom, in.filesVersion) == line);
+                CHECK(Engine::NeedsRetry());
+                CHECK(!Engine::Inspect(root, fourName, "", "NVIDIA GeForce RTX 5070 Ti", 0x10DE).greyed);
+            };
+            const std::string says = "Preset B runs the DLL's own kernels: k.cubin is missing, damaged or of another "
+                                     "version. Put the nvfp4 folder from wilsjo2's OptiScaler NR v0.10.3.2 there again "
+                                     "(copy only that folder)";
+            look(); // the folder has no fp8 subfolder at all
+            onlyA(says);
+            fs::create_directories(pack / "fp8", ec);
+            put(kernel, content);
+            put(pack / "fp8" / "m.txt", content);
+            look();
+            CHECK(Engine::Input().modelBReady && Engine::Input().modelBFile.empty() && Engine::KeyPart() == "|e=1b" &&
+                  Engine::Route().PassRunsOnEngine(2) && !Engine::NeedsRetry());
+            // (Model A's one file was read by the look before and is not read again for Model B's sake)
+            CHECK(Engine::Input().totalBytes == 10 * content.size() &&
+                  Engine::S().checked.load() == 9 * content.size());
+            // nothing moved: nothing is read again, and the answer is there at once
+            Engine::OnLatch(fourName, root, "", true);
+            CHECK(!Engine::Checking() && Engine::Input().modelBReady && Engine::S().checked.load() == 0);
+            Sleep(30);
+            put(kernel, "twelve bytez"); // damaged at the same size
+            look();
+            onlyA(says);
+            put(kernel, content);
+            // one of the set's own files: our folder is the one to copy again
+            fs::remove(root / fourName / "modelB" / "vit4b_set1.bin", ec);
+            look();
+            onlyA("Preset B runs the DLL's own kernels: vit4b_set1.bin is missing or damaged. Copy the nr_kernels folder "
+                  "again");
+            put(root / fourName / "modelB" / "vit4b_set1.bin", content);
+            // A plugin that has the Model B export and runs it on INT8 only: too old, not a create that fails
+            for (const int kinds : { -1, 2 })
+            {
+                g_stubKinds = kinds;
+                look();
+                CHECK(Engine::Input().modelBOld && Engine::Input().modelBFile.empty() && !Engine::Input().modelBReady &&
+                      !Engine::Input().dllFailed && !Engine::NeedsRetry());
+                CHECK(Engine::Route().PassRunsOnEngine(1) && !Engine::Route().PassRunsOnEngine(2));
+            }
+            g_stubKinds = 3;
+            look();
+            CHECK(Engine::Input().modelBReady && !Engine::Input().modelBOld);
+            fs::remove_all(pack / "fp8", ec);
         }
         Engine::TestLoader() = nullptr;
         fs::remove_all(os / "nvfp4" / "int8", ec); // the page's list below expects the INT8 folder to be another version

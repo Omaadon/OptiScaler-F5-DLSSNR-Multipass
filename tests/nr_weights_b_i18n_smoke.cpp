@@ -97,6 +97,9 @@ int main()
         check("Mine" + DlssNr::EngineRules::WeightsBSuffix({}, engine, WeightsBState::Stock), "Mine");
     }
     check("  Preset B weights", "B");
+    // a file of the pack that only Model B needs
+    check(DlssNr::EngineRules::ModelBLine("k.cubin", "nvfp4", "v0.10.3.2"), "k.cubin");
+    check(DlssNr::EngineRules::ModelBLine("k.bin"), "k.bin");
     std::printf(failures == 0 ? "passed\n" : "%d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

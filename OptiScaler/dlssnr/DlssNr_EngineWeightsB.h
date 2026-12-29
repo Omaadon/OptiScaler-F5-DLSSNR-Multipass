@@ -475,24 +475,31 @@ inline bool RunUnpacking(const std::shared_ptr<Unpacking>& work, const WeightsDi
 // One of the records in its place, and held from the moment it is there: with several, the ones that are done would
 // otherwise look like a damaged half to another game until the last one is. A file that is already there is used when
 // it is this one (another game was first), and replaced when it is not, unless a link says hands off. Null when that
-// did not work. `written`: it is this call's own.
+// did not work; `stays`: because of that link. `written`: it is this call's own.
 inline std::shared_ptr<void> PlaceRecords(const std::filesystem::path& file, View data, const std::atomic<bool>& cancel,
-                                          bool& busy, bool& written)
+                                          bool& busy, bool& written, bool& stays)
 {
+    written = stays = false;
     for (int tries = 0; tries < 3 && !cancel; ++tries)
     {
-        written = WriteWhole(file, data, cancel, false);
+        const bool now = WriteWhole(file, data, cancel, false);
+        written = now || written; // (written by an earlier try and not opened then: still ours to take away again)
         auto hold = HoldRecords(file, cancel, busy);
         if (busy)
             return nullptr;
         if (hold == nullptr) // the folder cannot be written, or another game took it away for a half one
+        {
+            stays = IsLink(file); // (a link to nothing is in the way)
             continue;
+        }
         Bytes there;
-        if (written ||
+        if (now ||
             (ReadWhole(file, data.size(), cancel, there) && std::equal(there.begin(), there.end(), data.begin())))
             return hold;
         hold.reset();
-        if (!IsCacheFolder(file.parent_path()) || IsLink(file) || !RemoveFile(file))
+        written = false; // somebody else's by now
+        stays = !IsCacheFolder(file.parent_path()) || IsLink(file);
+        if (stays || !RemoveFile(file))
             return nullptr;
     }
     return nullptr;
@@ -610,7 +617,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     // Unpacked before? Any number's file will do: the content decides. Held from before the look at it, so no other
     // game tidies it away in between.
     int cached = 0;
-    std::string stays; // a damaged one that may not be deleted
+    std::string stays; // damaged ones that may not be deleted
     std::shared_ptr<void> cachedHold;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax && cached == 0; ++n)
     {
@@ -636,15 +643,20 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         if (cached != 0)
             break;
         // Damaged, or some of them missing: of no use to anybody. (Another game that is just writing them holds each
-        // one that is done, and those stay.)
+        // one that is done, and those stay.) What may not be deleted is only known to be damaged when all of them are
+        // there: next to missing ones they may be good, from a start that was cut short or a game that is just writing
+        // them. PlaceRecords looks at each of those by itself.
+        bool kept = false;
         for (const fs::path& file : there)
             if (IsCacheFolder(dir) && !IsLink(file))
                 RemoveFile(file);
             else
-                stays = EngineRules::PathText(file);
+                kept = true;
+        if (kept && there.size() == recordsNames.size())
+            stays = EngineRules::PathText(there.size() == 1 ? there[0] : dir) + ", number " + std::to_string(n);
     }
     if (cached == 0 && !stays.empty())
-        return end(State::DamagedStays, stays + " is damaged, and stays because it or the cache folder is a link");
+        return end(State::DamagedStays, stays + ": damaged, and left there because of a link");
     if (!numbers.HasRoom(job.kernelSet, job.stockNumber, folderName))
         return end(State::NoNumber, "all weights numbers are taken");
 
@@ -691,7 +703,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     if (cached != result.number)
     {
         // Another process may have written the same files since: then they are used, never replaced or deleted
-        bool there = good(result.number), busy = false;
+        bool there = good(result.number), busy = false, inTheWay = false;
         fs::path which;
         const auto cachedNames = cached != 0 ? RecordsNames(job.kind, cached) : std::vector<std::string>();
         std::vector<std::shared_ptr<void>> placed; // held until all are there, and then with result.hold
@@ -708,11 +720,12 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
                 std::shared_ptr<void> hold = !ec ? HoldRecords(which, cancel, busy) : nullptr;
                 Bytes copy; // no hard links on this drive, or a file in the way: a copy
                 if (hold == nullptr && !busy && ReadWhole(dir / cachedNames[i], size, cancel, copy))
-                    hold = PlaceRecords(which, copy, cancel, busy, written);
+                    hold = PlaceRecords(which, copy, cancel, busy, written, inTheWay);
                 if (hold)
                     placed.push_back(std::move(hold));
             }
-            else if (auto hold = PlaceRecords(which, View(work->out).subspan(at, size), cancel, busy, written))
+            else if (auto hold =
+                         PlaceRecords(which, View(work->out).subspan(at, size), cancel, busy, written, inTheWay))
                 placed.push_back(std::move(hold));
             if (written)
                 ours.push_back(which);
@@ -730,6 +743,9 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
                 RemoveFile(file);
             if (busy)
                 return end(State::CannotOpen, EngineRules::PathText(which) + " is in use by another program");
+            if (inTheWay)
+                return end(State::DamagedStays,
+                           EngineRules::PathText(which) + ": damaged, and left there because of a link");
             RemoveIfNoRecords(dir);
             return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
         }

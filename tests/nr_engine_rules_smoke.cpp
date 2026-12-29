@@ -214,6 +214,10 @@ int main()
         CHECK(PresetsLine(true, true) == "Preset A, Preset B and Default run this set.");
         CHECK(PresetsLine(true, false) ==
               "Preset A and Preset B run this set; Default runs the DLL's own kernels.");
+        // (one of the pack's: the player's own folder is what has to be put right, not ours)
+        CHECK(ModelBLine("k.cubin", "nvfp4", "v0.10.3.2") ==
+              "Preset B runs the DLL's own kernels: k.cubin is missing, damaged or of another version. Put the nvfp4 "
+              "folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that folder)");
         CHECK(ModelBLine("int8_set3.bin") ==
               "Preset B runs the DLL's own kernels: int8_set3.bin is missing or damaged. Copy the nr_kernels folder "
               "again");
@@ -298,6 +302,11 @@ int main()
                 for (std::string* words : { &line, &few })
                     for (size_t at = 0; (at = words->find("INT8 file", at)) != std::string::npos;)
                         words->replace(at, 4, "NVFP4");
+                // four files checked as one: nobody knows which of them is damaged, so the line does not say "that file"
+                if ((S) s == S::DamagedStays)
+                    line = "Not used with INT8 (RTX 30+): damaged unpacked files in nr_kernels\\cache were left there "
+                           "because of a link. Delete the folders in it, then pick the set again. The kernel set's own "
+                           "weights run.";
                 CHECK(WeightsBLine((S) s, set, Kind::Nvfp4) == line && WeightsBShort((S) s, Kind::Nvfp4) == few);
             }
 
@@ -344,6 +353,16 @@ int main()
                 const auto lists = [&](const std::string& t) { return ListsFrom(Kind::Nvfp4, t, records, ownLists); };
                 CHECK(lists("nvfp4b 1\n" + parts + body) == ownLists);
                 CHECK(lists("nvfp4b 1\r\n" + parts + body) == ownLists);
+                // the plugin takes these for the end of a word or of nothing at all, so such a list is not looked into
+                for (const char* sign : { "\v", "\f", "\r", "\x01", "\x1b", "\x7f" })
+                {
+                    CHECK(!FfnListFits(ffn + sign + "small_direct max_tokens 640 file other.cubin\n", ffn));
+                    CHECK(!FfnListFits(ffn + "block" + sign + "1 w1 0\n", ffn));
+                    CHECK(!RecordsListFits(own + "launch" + sign + "9 name z offset 0 bytes 1\n", own));
+                    CHECK(lists("nvfp4b 1\n" + parts + body + sign + "note\n").empty());
+                }
+                CHECK(!FfnListFits(ffn + std::string("a\0b\n", 4), ffn));
+                CHECK(FfnListFits(ffn + "a\tnote\r\n", ffn) && RecordsListFits(own + "a\tnote\r\n", own));
                 CHECK(lists("nvfp4b 2\n" + parts + body).empty() && lists(parts + body).empty() && lists("").empty());
                 CHECK(lists("nvfp4b 1\n" + body).empty());
                 CHECK(lists("nvfp4b 1\npart ffn 48\npart fp8 100\npart split 7\npart vit 9\n" + body).empty());
@@ -497,7 +516,7 @@ int main()
             std::string other = i8;
             other.replace(other.find("engine=int8"), 11, std::string("engine=") + kind);
             CHECK(ParseManifest(other).valid);
-            CHECK(noB(other + b)); // INT8 files are for the INT8 engine only
+            CHECK(noB(other + "packb.1=fp8/a.cubin|1|0\n" + b)); // INT8 files are for the INT8 engine only
         }
         // The NVFP4 engine has files of its own: all seven, for the same number, or none
         {
@@ -517,6 +536,24 @@ int main()
                                 std::to_string(i) + "\n";
                 return text;
             };
+            // the pack's FP8 files that only Model B needs: not one of them = a list whose author forgot them
+            CHECK(noB(four + "model_b=1\n" + files4(1, -1)));
+            CHECK(ParseManifest(four + "model_b=1\n" + files4(1, -1)).modelBWarning.find("packb") != std::string::npos);
+            const std::string plainList = four;
+            four += "packb.1=fp8/k.cubin|40|AB\npackb.2=fp8/k_manifest.txt|50|0\n";
+            {
+                const Manifest m = ParseManifest(four + "model_b=1\n" + files4(1, -1));
+                CHECK(m.hasModelB && m.packB.size() == 2 && m.packB[0].path == "fp8/k.cubin" && m.packB[0].size == 40 &&
+                      m.packB[0].crc == 0xAB && m.files.size() == 1 && m.TotalBytesB() == 90 + 7 * 10 + 21);
+                CHECK(NeededFiles(m, 0).size() == 1); // Model A does not ask for them
+                CHECK(noB(four));                     // packb without model_b
+                CHECK(ParseManifest(four).packB.empty());
+                CHECK(noB(four + "packb.3=FP8/K.cubin|40|AB\nmodel_b=1\n" + files4(1, -1))); // twice
+                CHECK(noB(four + "packb.3=../k|1|0\nmodel_b=1\n" + files4(1, -1)));
+                CHECK(noB(four + "packb.3=fp8/a|1|0|w=1\nmodel_b=1\n" + files4(1, -1)));
+                // one that Model A needs as well may be in both lists
+                CHECK(ParseManifest(four + "file.2=fp8/k.cubin|40|AB\nmodel_b=1\n" + files4(1, -1)).hasModelB);
+            }
             CHECK(ParseManifest(four + "model_b=1\n" + files4(1, -1)).hasModelB);
             CHECK(ParseManifest(four + "model_b=7\n" + files4(7, -1)).filesB.size() == 7);
             for (int i = 0; i < 7; ++i)
@@ -524,7 +561,7 @@ int main()
             CHECK(noB(four + "model_b=2\n" + files4(1, -1)) && noB(four + "model_b=8\n" + files4(8, -1)));
             CHECK(noB(i8 + "model_b=1\n" + files4(1, -1)));
             CHECK(noB(fp8 + "model_b=1\n" + files4(1, -1)) && noB(fp8 + b)); // the FP8 engine runs no Model B
-            const Manifest plainFour = ParseManifest(four);
+            const Manifest plainFour = ParseManifest(plainList);
             CHECK(plainFour.valid && !plainFour.hasModelB && plainFour.modelBWarning.empty());
             // the own records: the four .bin files in the one order, not the order of the list
             const OwnRecords own = OwnRecordsOf(ParseManifest(four + "model_b=1\n" + files4(1, -1)));
@@ -543,6 +580,15 @@ int main()
         CHECK(ModelBShown(true, false) && !ModelBShown(true, true) && !ModelBShown(false, false));
         CHECK(PassLines({ 1u, 2u }, ModelBShown(true, false), true).empty());
         CHECK(PassLines({ 1u, 2u }, ModelBShown(true, true), true).size() == 1);
+        // which plugin runs Model B: one from before the question answers for INT8 only
+        {
+            int (*const both)() = [] { return 3; };
+            int (*const int8Only)() = [] { return 2; };
+            CHECK(PluginRunsModelB(Kind::Int8, true, nullptr) && !PluginRunsModelB(Kind::Nvfp4, true, nullptr));
+            CHECK(PluginRunsModelB(Kind::Int8, true, both) && PluginRunsModelB(Kind::Nvfp4, true, both));
+            CHECK(!PluginRunsModelB(Kind::Fp8, true, both) && !PluginRunsModelB(Kind::Nvfp4, true, int8Only));
+            CHECK(!PluginRunsModelB(Kind::Int8, false, both) && !PluginRunsModelB(Kind::Nvfp4, false, nullptr));
+        }
         CHECK(ModelBOldLine("nr_engine.dll") ==
               "Preset B runs the DLL's own kernels: nr_engine.dll is too old for it. Close the game and copy the "
               "nr_kernels folder again");

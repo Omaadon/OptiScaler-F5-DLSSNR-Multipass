@@ -117,6 +117,9 @@ struct Manifest
     bool hasModelB = false;
     int modelB = 0;
     std::vector<File> filesB;
+    // Files of the pack (relative to the same folder as `files`) that only Model B needs: one that is missing or
+    // damaged is Preset B's fault alone, so they are not in `files`
+    std::vector<File> packB;
     // The Model B keys had a fault (the set is still valid, Model A runs, Preset B stays on the DLL): what it was, for
     // the log. Empty = no fault or no Model B keys.
     std::string modelBWarning;
@@ -132,6 +135,8 @@ struct Manifest
     {
         unsigned long long total = 0;
         for (const File& f : filesB)
+            total += f.size;
+        for (const File& f : packB)
             total += f.size;
         return total;
     }
@@ -265,12 +270,17 @@ inline bool IsEngineManifest(std::string_view text)
 //       OptiScaler from before this key reads such a list too (it names the host release in its texts).
 //   model_b=<weights number>  fileb.<n>=modelB/<file>|<size>|<CRC32>   INT8 and NVFP4: the small network's plan and
 //       records, in the set's own folder. An OptiScaler from before these keys (or from before Model B on NVFP4)
-//       ignores both, so the set still runs Preset A there. Model B's kernels are the set's normal ones (the pack
-//       folder; an NVFP4 set lists the FP8 ones it needs as file lines too). The list must hold every file of
-//       ModelBFilesOf(kind) with the number model_b: modelB/modelB_i8.plan and modelB/int8_set<n>.bin and .txt, or
-//       modelB/modelB_fp4.plan and the fp8b_set, ffn4b_set, split4b_set and vit4b_set files. Any fault in these keys
-//       means a set without Model B (modelBWarning says why): the set stays valid and Model A runs, as it does in the
-//       older OptiScaler.
+//       ignores both, so the set still runs Preset A there. The list must hold every file of ModelBFilesOf(kind) with
+//       the number model_b: modelB/modelB_i8.plan and modelB/int8_set<n>.bin and .txt, or modelB/modelB_fp4.plan and
+//       the fp8b_set, ffn4b_set, split4b_set and vit4b_set files.
+//   packb.<n>=<relative path>|<size>|<CRC32>   files Model A does not need and Model B does, in the same place as the
+//       file lines (an NVFP4 set: the pack's FP8 kernels for the blocks that have no 4-bit Model B, and the manifests).
+//       A missing or damaged one is Preset B's fault alone; as a file line it would take Model A down too. An NVFP4 set
+//       with Model B must have some. Which ones the plan needs is not known here, so a list that lacks only a few is
+//       not caught: the plugin's create then fails, and Preset B is on the DLL with that reason. Ignored by an older
+//       OptiScaler like the two keys above.
+//   Any fault in these keys means a set without Model B (modelBWarning says why): the set stays valid and Model A runs,
+//   as it does in the older OptiScaler.
 inline Manifest ParseManifest(std::string_view text)
 {
     Manifest m;
@@ -346,9 +356,10 @@ inline Manifest ParseManifest(std::string_view text)
                 return fail("a weights line that is not usable");
             m.weights.emplace_back(label, (int) number);
         }
-        else if (key.rfind("file.", 0) == 0 || key.rfind("fileb.", 0) == 0)
+        else if (key.rfind("file.", 0) == 0 || key.rfind("fileb.", 0) == 0 || key.rfind("packb.", 0) == 0)
         {
-            const bool modelBFile = key.front() == 'f' && key[4] == 'b';
+            const bool packFile = key.front() == 'p';
+            const bool modelBFile = packFile || key[4] == 'b';
             const char* problem = nullptr;
             const size_t bar1 = value.find('|');
             const size_t bar2 = bar1 == std::string::npos ? bar1 : value.find('|', bar1 + 1);
@@ -369,8 +380,8 @@ inline Manifest ParseManifest(std::string_view text)
                 else if (bar3 != std::string::npos &&
                          (modelBFile || !ParseWeightsTag(value.substr(bar3 + 1), f.weights)))
                     problem = "a file line that is not usable";
-                // Model B's files all sit in modelB/ beside the plugin: a path out of it would read another file
-                else if (modelBFile && f.path.rfind("modelB/", 0) != 0)
+                // Model B's own files all sit in modelB/ beside the plugin: a path out of it would read another file
+                else if (modelBFile && !packFile && f.path.rfind("modelB/", 0) != 0)
                     problem = "a Model B file outside the modelB folder";
             }
             if (problem != nullptr)
@@ -382,7 +393,7 @@ inline Manifest ParseManifest(std::string_view text)
                 continue; // never read: a path that is not safe is dropped with the rest of Model B
             }
             f.crc = (uint32_t) crc;
-            (modelBFile ? m.filesB : m.files).push_back(std::move(f));
+            (packFile ? m.packB : modelBFile ? m.filesB : m.files).push_back(std::move(f));
         }
         else if (key == "model_b")
         {
@@ -436,7 +447,7 @@ inline Manifest ParseManifest(std::string_view text)
         return fail("the engine DLL is not among the files");
     // Model B: the weights number and its files, on a kind that runs it, none of them also in the other list.
     // Any fault leaves the set valid without Model B (an OptiScaler from before the keys reads it the same way).
-    if (modelBFault.empty() && (modelBSeen != !m.filesB.empty()))
+    if (modelBFault.empty() && (modelBSeen != !m.filesB.empty() || (!modelBSeen && !m.packB.empty())))
         modelBFault = "model_b and fileb lines go together";
     if (modelBFault.empty() && modelBSeen)
     {
@@ -465,10 +476,17 @@ inline Manifest ParseManifest(std::string_view text)
                                   ? "the Model B list lacks modelB_i8.plan or the int8_set files of its weights number"
                                   : "the Model B list lacks modelB_fp4.plan or one of the files of its weights number";
         }
+        for (size_t i = 0; i < m.packB.size() && modelBFault.empty(); ++i)
+            for (size_t j = i + 1; j < m.packB.size(); ++j)
+                if (EqualsNoCase(m.packB[i].path, m.packB[j].path))
+                    modelBFault = "a packb file twice";
+        if (modelBFault.empty() && m.kind == Kind::Nvfp4 && m.packB.empty())
+            modelBFault = "no packb lines: Model B needs FP8 kernels of the pack that Model A does not";
     }
     if (!modelBFault.empty())
     {
         m.filesB.clear();
+        m.packB.clear();
         m.modelB = 0;
         m.modelBWarning = modelBFault;
     }
@@ -750,6 +768,15 @@ inline std::string CheckHostVersion(const std::string& wanted, const char* (*ver
     return dllName + " is not the build this set was made for. Copy the nr_kernels folder again";
 }
 
+// Can the set's plugin run Model B on this kind? `configureB`: it has nr_engine_configure_b. `kinds` is its
+// nr_engine_model_b_kinds (one bit per kind); a plugin from before it answers nothing and runs Model B on INT8 only.
+inline bool PluginRunsModelB(Kind kind, bool configureB, int (*kinds)())
+{
+    if (!configureB)
+        return false;
+    return kinds != nullptr ? (kinds() >> (int) kind & 1) != 0 : kind == Kind::Int8;
+}
+
 // What the engine plugin or the host says when a feature could not be made, in plain words (after "Base is running: ")
 inline std::string ReasonText(const std::string& raw, Kind kind = Kind::Nvfp4)
 {
@@ -897,14 +924,20 @@ inline std::string PresetsLine(bool modelBReady, bool dllHasSmall, bool dllKnown
 inline bool ModelBShown(bool manifestHasModelB, bool refused) { return manifestHasModelB && !refused; }
 
 // The set has Model B files but they cannot be used (`file` is the first that is missing or damaged): Preset B stays on
-// the DLL, Model A runs
-inline std::string ModelBLine(const std::string& file)
+// the DLL, Model A runs. `filesFrom` and `filesVersion`: the folder it is missing from and the release that has it,
+// when that is not the set's own.
+inline std::string ModelBLine(const std::string& file, const std::string& filesFrom = std::string(),
+                              const std::string& filesVersion = std::string())
 {
+    if (!filesFrom.empty())
+        return "Preset B runs the DLL's own kernels: " + file + " is missing, damaged or of another version. Put the " +
+               filesFrom + " folder from wilsjo2's OptiScaler NR " + filesVersion +
+               " there again (copy only that folder)";
     return "Preset B runs the DLL's own kernels: " + file + " is missing or damaged. Copy the nr_kernels folder again";
 }
 
-// The set's plugin does not have the Model B export (a copy from before it): not damage, and looking again does not
-// help
+// The set's plugin does not run Model B on this kind (a copy from before it, PluginRunsModelB): not damage, and looking
+// again does not help
 inline std::string ModelBOldLine(const std::string& dll)
 {
     return "Preset B runs the DLL's own kernels: " + dll +
@@ -1053,6 +1086,20 @@ inline std::string NextLineWords(std::string_view& text)
     return words;
 }
 
+// No control character but a tab and the ends of lines. The plugin reads its lists word by word and takes others for a
+// space or the end of a word: a line that is one word here could be a launch there.
+inline bool PlainListText(std::string_view text)
+{
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        const unsigned char c = (unsigned char) text[i];
+        if (c >= 0x20 ? c == 0x7F
+                      : c != '\t' && c != '\n' && !(c == '\r' && (i + 1 == text.size() || text[i + 1] == '\n')))
+            return false;
+    }
+    return true;
+}
+
 // Is this records list one the plugin can run in place of the kernel set's own? The network is the same, so every
 // launch line (name, offset, size) must be the same; only the blend weight is the weights set's own, and it must be
 // there. A list that fails here would make the Model B create fail later, and Preset B would leave the engine.
@@ -1084,6 +1131,8 @@ inline bool RecordsListFits(std::string_view list, std::string_view own)
         }
         return p;
     };
+    if (!PlainListText(list))
+        return false;
     const Parsed a = parse(list), b = parse(own);
     return a.blend && !a.bad && !a.launches.empty() && a.launches == b.launches;
 }
@@ -1123,6 +1172,8 @@ inline bool FfnListFits(std::string_view list, std::string_view own)
         }
         return lines;
     };
+    if (!PlainListText(list))
+        return false;
     const auto a = parse(list);
     return !a.empty() && a == parse(own);
 }
@@ -1192,6 +1243,9 @@ inline bool WeightsBRetry(WeightsBState s) { return WeightsBWarns(s) && s != Wei
 inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet, Kind kind)
 {
     const std::string file = WeightsFileWord(kind);
+    // Records of several files are checked as one, so nobody knows which of them is the damaged one
+    const ModelBFiles* files = ModelBFilesOf(kind);
+    const bool several = files != nullptr && files->bins.size() > 1;
     const std::string notUsed = "Not used with " + kernelSet + ": ";
     const std::string own = " The kernel set's own weights run.";
     switch (s)
@@ -1222,8 +1276,10 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet, K
                own;
     case WeightsBState::DamagedStays:
         return notUsed +
-               "a damaged unpacked file in nr_kernels\\cache was left there because of a link. Delete that file, then "
-               "pick the set again." +
+               (several ? "damaged unpacked files in nr_kernels\\cache were left there because of a link. Delete the "
+                          "folders in it, then pick the set again."
+                        : "a damaged unpacked file in nr_kernels\\cache was left there because of a link. Delete that "
+                          "file, then pick the set again.") +
                own;
     case WeightsBState::OwnUnreadable:
         return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
@@ -1605,7 +1661,8 @@ struct EngineInput
     bool hasModelB = false;      // the set's manifest lists Model B
     bool modelBReady = false;    // the set has Model B and it can run (the "no pass" line then says "on this set")
     std::string modelBFile;      // the first Model B file that is missing or damaged ("" = none; ModelBLine)
-    bool modelBOld = false;      // the plugin has no Model B export (ModelBOldLine)
+    std::string modelBFileFrom;  // it is one of the files_from folder's (packb.), and this is the folder
+    bool modelBOld = false;      // the plugin does not run Model B on this kind (ModelBOldLine)
     bool modelBDidFail = false; // a Model B create or evaluate failed (a flag of its own: the reason text may be empty)
     std::string modelBFailed;   // the reason it failed (ModelBFailedLine)
     // Model B is known not to run on this set (the page says Preset B uses the DLL); false while it is only unchecked

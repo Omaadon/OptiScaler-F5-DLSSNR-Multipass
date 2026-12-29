@@ -71,6 +71,7 @@ static bool StubLoader(const fs::path&, EngineRouter::Plugin& plugin, std::strin
     plugin.release = StubRelease;
     plugin.configure = StubConfigure;
     plugin.configureB = StubConfigureB;
+    plugin.modelBKinds = [] { return 3; };
     plugin.setReuse = StubSetReuse;
     plugin.releaseDevice = StubReleaseDevice;
     plugin.id = 77;
@@ -213,7 +214,9 @@ int main(int argc, char** argv)
     std::string manifest = "format=2\r\nname=" + set +
                            "\r\nengine=nvfp4\r\nengine_dll=nr_engine.dll\r\nfiles_from=nvfp4\r\n"
                            "host_version=v0.10.3.2\r\nweights.Original=0\r\nfile.1=b.bin|" +
+                           std::to_string(a.size()) + "|" + EngineRules::Hex8(Crc(a)) + "\r\npackb.1=fp8/k.bin|" +
                            std::to_string(a.size()) + "|" + EngineRules::Hex8(Crc(a)) + "\r\nmodel_b=3\r\n";
+    Put(os / "nvfp4" / "fp8" / "k.bin", a);
     int line = 0;
     const auto own = [&](const std::string& name, const Bytes& data)
     {
@@ -369,6 +372,80 @@ int main(int argc, char** argv)
         CHECK(Get(dirOne / Bin(part, 1) / "mine.txt") == a);
         fs::remove_all(cache, ec);
     }
+    // ---- one that was written and then cannot be read (here by the folder's rights): each try after the first finds a
+    // file in the way, and it still is the one this start wrote and has to take away again
+    {
+        fs::create_directories(dirOne, ec);
+        system(("icacls \"" + dirOne.string() + "\" /deny *S-1-1-0:(OI)(IO)(RD) >nul 2>&1").c_str());
+        Put(dirOne / "probe.txt", a);
+        if (Get(dirOne / "probe.txt").empty())
+        {
+            fs::remove(dirOne / "probe.txt", ec);
+            EngineRules::WeightsBNumbers numbers;
+            const int before = unpacks;
+            r = start(numbers);
+            CHECK(r.state == State::CannotUnpack && !r.hold && unpacks == before + 1);
+            CHECK(!fs::exists(dirOne / Bin(0, 1)));
+        }
+        else
+            printf("  SKIPPED: the rights of a folder do not count on this drive\n");
+        fs::remove_all(cache, ec);
+        CHECK(!fs::exists(cache));
+    }
+    // ---- one of them becomes busy while the records are placed (another program made it and does not share it)
+    {
+        const fs::path third = dirOne / Bin(2, 1);
+        HANDLE other = INVALID_HANDLE_VALUE;
+        const WeightsDiff::Unpack locks = [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
+        {
+            Put(third, one[2]);
+            other = CreateFileW(third.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            return WeightsDiff::UnpackLzms(p, n, out, size);
+        };
+        // for longer than this start waits: said so, and what it had placed goes again
+        {
+            EngineRules::WeightsBNumbers numbers;
+            EngineRules::VerifiedSets verified;
+            r = EngineWeightsB::Prepare(makeJob("One"), numbers, verified, cancel, locks);
+            CHECK(other != INVALID_HANDLE_VALUE);
+            CHECK(r.state == State::CannotOpen && !r.hold && r.detail.find(Bin(2, 1)) != std::string::npos);
+            CHECK(!fs::exists(dirOne / Bin(0, 1)) && !fs::exists(dirOne / Bin(1, 1)) && !fs::exists(dirOne / Bin(3, 1)));
+            CloseHandle(other);
+            other = INVALID_HANDLE_VALUE;
+            CHECK(Get(third) == one[2]);
+            fs::remove_all(cache, ec);
+        }
+        // only for a moment: meanwhile the ones that are in place cannot be written or deleted by anybody. Another game
+        // that looks now would take them for the half of a start that was cut short.
+        {
+            EngineRules::WeightsBNumbers numbers;
+            EngineRules::VerifiedSets verified;
+            std::atomic<bool> ended { false };
+            std::thread placing(
+                [&]
+                {
+                    r = EngineWeightsB::Prepare(makeJob("One"), numbers, verified, cancel, locks);
+                    ended = true;
+                });
+            CHECK(WaitFor([&] { return fs::exists(dirOne / Bin(1, 1)); }));
+            Sleep(50); // (the rename of the second one is over, and this start waits for the third)
+            for (int i = 0; i < 2; ++i)
+            {
+                const HANDLE taken = CreateFileW((dirOne / Bin(i, 1)).c_str(), GENERIC_WRITE | DELETE,
+                                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                                 OPEN_EXISTING, 0, nullptr);
+                CHECK(taken == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+                if (taken != INVALID_HANDLE_VALUE)
+                    CloseHandle(taken);
+            }
+            CHECK(!ended); // (or the look above came too late to say anything)
+            CloseHandle(other);
+            placing.join();
+            CHECK(r.state == State::InUse && r.number == 1 && Has(dirOne, 1, one));
+            r = {};
+            fs::remove_all(cache, ec);
+        }
+    }
     // the same with the cache behind a link, where nothing old is ever deleted: what this start wrote goes again
     {
         const fs::path realCache = os / "real_cache", linked = os / "linked_cache";
@@ -381,8 +458,9 @@ int main(int argc, char** argv)
             Put(realCache / dirOne.filename() / Bin(3, 1) / "mine.txt", a);
             EngineRules::WeightsBNumbers numbers;
             EngineRules::VerifiedSets verified;
-            // (the folder in the way is found first: nothing is unpacked beside it)
-            CHECK(EngineWeightsB::Prepare(job, numbers, verified, cancel).state == State::DamagedStays);
+            CHECK(EngineWeightsB::Prepare(job, numbers, verified, cancel).state == State::CannotUnpack);
+            for (int i = 0; i < 3; ++i)
+                CHECK(!fs::exists(realCache / dirOne.filename() / Bin(i, 1)));
             fs::remove_all(realCache / dirOne.filename(), ec);
             const WeightsDiff::Unpack blocked = [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
             {
@@ -396,6 +474,82 @@ int main(int argc, char** argv)
             r = EngineWeightsB::Prepare(job, numbers, verified, cancel);
             CHECK(r.state == State::InUse && Has(realCache / dirOne.filename(), 1, one));
             r = {};
+
+            // Some of them there and good, the others not yet: no damage, whoever wrote them
+            const fs::path real = realCache / dirOne.filename();
+            const auto look = [&]
+            {
+                EngineRules::WeightsBNumbers fresh;
+                EngineRules::VerifiedSets nothing;
+                r = EngineWeightsB::Prepare(job, fresh, nothing, cancel, counting);
+                return r.state;
+            };
+            const auto halves = [&]
+            {
+                r = {};
+                fs::remove_all(real, ec);
+                Put(real / Bin(0, 1), one[0]);
+                Put(real / Bin(1, 1), one[1]);
+            };
+            // ... an earlier start that was cut short
+            halves();
+            const auto time = fs::last_write_time(real / Bin(1, 1));
+            CHECK(look() == State::InUse && r.number == 1 && Has(real, 1, one) &&
+                  fs::last_write_time(real / Bin(1, 1)) == time);
+            CHECK(look() == State::InUse && !r.unpacked);
+            // ... another game that is still at it and holds the ones that are done
+            halves();
+            {
+                bool busy = false;
+                const auto first = EngineWeightsB::HoldRecords(real / Bin(0, 1), cancel, busy);
+                const auto second = EngineWeightsB::HoldRecords(real / Bin(1, 1), cancel, busy);
+                CHECK(first && second && look() == State::InUse && Has(real, 1, one));
+            }
+            // ... two starts at once
+            for (int round = 0; round < 40; ++round)
+            {
+                r = {};
+                fs::remove_all(real, ec);
+                EngineWeightsB::Result results[2];
+                const auto game = [&](int i)
+                {
+                    Sleep(i * round);
+                    EngineRules::WeightsBNumbers fresh;
+                    EngineRules::VerifiedSets nothing;
+                    results[i] = EngineWeightsB::Prepare(job, fresh, nothing, cancel);
+                };
+                std::thread other(game, 1);
+                game(0);
+                other.join();
+                if (results[0].state != State::InUse || results[1].state != State::InUse)
+                    printf("  round %d: %s / %s\n", round, results[0].detail.c_str(), results[1].detail.c_str());
+                CHECK(results[0].state == State::InUse && results[1].state == State::InUse && Has(real, 1, one));
+            }
+            // One of all four is damaged: nobody knows which, so the log names the folder. Nothing is deleted or unpacked.
+            r = {};
+            Bytes bad = one[2];
+            bad[7] ^= 1;
+            Put(real / Bin(2, 1), bad);
+            int before = unpacks;
+            CHECK(look() == State::DamagedStays && unpacks == before && Get(real / Bin(2, 1)) == bad);
+            CHECK(r.detail.find(real.filename().string()) != std::string::npos &&
+                  r.detail.find("_set") == std::string::npos);
+            // that one alone deleted: the others are used as they are
+            fs::remove(real / Bin(2, 1), ec);
+            CHECK(look() == State::InUse && r.number == 1 && Has(real, 1, one));
+            // the folder deleted, as the menu says
+            r = {};
+            Put(real / Bin(2, 1), bad);
+            CHECK(look() == State::DamagedStays);
+            fs::remove_all(real, ec);
+            CHECK(look() == State::InUse && Has(real, 1, one));
+            // A damaged one next to missing ones: it is found when it is that one's turn, and now it is known
+            r = {};
+            fs::remove_all(real, ec);
+            Put(real / Bin(2, 1), bad);
+            CHECK(look() == State::DamagedStays && r.detail.find(Bin(2, 1)) != std::string::npos);
+            CHECK(Get(real / Bin(2, 1)) == bad && !fs::exists(real / Bin(0, 1)) && !fs::exists(real / Bin(1, 1)) &&
+                  !fs::exists(real / Bin(3, 1)));
             CHECK(RemoveDirectoryW(linked.c_str()));
         }
         else

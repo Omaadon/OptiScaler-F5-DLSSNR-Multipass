@@ -311,6 +311,10 @@ NR_ENGINE_API int nr_engine_configure_b(const wchar_t* folderB, int weightSet)
     }
 }
 
+// The engine kinds this DLL runs Model B on, one bit each (1 << kind). A DLL that has nr_engine_configure_b and not
+// this export runs it on INT8 only.
+NR_ENGINE_API int nr_engine_model_b_kinds() { return 1 << (int) Kind::Nvfp4 | 1 << (int) Kind::Int8; }
+
 // Which engine this copy of the DLL is: 0 NVFP4, 1 INT8, 2 FP8. Once, before the first create; a different kind after
 // features exist or the 4-bit layers are on is refused (their kernels and the host state of the first kind stay in the
 // process). Returns 1, or 0 with dlssnr_call_error saying why.
