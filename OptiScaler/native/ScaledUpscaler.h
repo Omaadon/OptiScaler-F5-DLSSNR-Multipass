@@ -35,7 +35,8 @@ class ScaledUpscaler
     ~ScaledUpscaler();
 
     // Record on the generation's preparation list, inside its barrier capture. Retain the instance through the fence.
-    bool Prepare(ID3D12GraphicsCommandList* list, const Key& key);
+    bool Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer);
+    bool IsInput(ID3D12Resource* resource) const { return resource == _testColor.Get() || resource == _neutral.Get(); }
     void FinishPreparation();
     bool Accepts(UINT width, UINT height) const;
     UINT DescriptorCount() const { return _descriptors; }
@@ -50,7 +51,7 @@ class ScaledUpscaler
     Key _key {};
     UINT _minWidth = 1, _minHeight = 1, _descriptors = 0, _stride = 0;
     bool _rehearsed = false, _ready = false;
-    Texture _output, _neutral, _testColor, _testMotion;
+    Texture _output, _neutral, _testColor;
     Heap _rtvs, _testDescriptors;
     std::unique_ptr<NVNGX_Parameters> _params;
     std::unique_ptr<IFeature_Dx12> _feature;

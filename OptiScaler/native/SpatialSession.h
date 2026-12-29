@@ -1,0 +1,19 @@
+#pragma once
+
+#include "ListStateDx12.h"
+#include "Fsr1Pass.h"
+
+namespace native::fsr1
+{
+inline constinit ListStateTable lists;
+using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+inline ExecuteFn executeOriginal;
+void STDMETHODCALLTYPE Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* batch);
+void ReleaseRecording(const void* list);
+void NoteBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
+void Unsafe(ID3D12GraphicsCommandList* list);
+void Refused(Refusal reason);
+void ReusedRect();
+void Replace(ID3D12GraphicsCommandList* list, ListState& state, const Plan& plan);
+bool Present(ID3D12CommandQueue* queue, UINT64 frame, UINT64 passes, bool enabled);
+} // namespace native::fsr1

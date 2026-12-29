@@ -11,7 +11,7 @@ namespace native
 ScaledUpscaler::ScaledUpscaler() = default;
 ScaledUpscaler::~ScaledUpscaler() = default;
 
-bool ScaledUpscaler::Prepare(ID3D12GraphicsCommandList* list, const Key& key)
+bool ScaledUpscaler::Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer)
 try
 {
     auto* device = key.device;
@@ -81,7 +81,7 @@ try
                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&_output))))
         return false;
 
-    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3 };
+    D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 };
     if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&_rtvs))))
         return false;
     auto rtv = _rtvs->GetCPUDescriptorHandleForHeapStart();
@@ -101,24 +101,33 @@ try
         list->ResourceBarrier(1, &read);
         return true;
     };
-    if (!clear(_neutral, DXGI_FORMAT_R32_FLOAT) || !clear(_testColor, key.inputFormat) ||
-        !clear(_testMotion, DXGI_FORMAT_R16G16_FLOAT))
+    if (!clear(_neutral, DXGI_FORMAT_R32_FLOAT) || !clear(_testColor, key.inputFormat))
         return false;
 
-    NativeFrame frame;
-    frame.color = _testColor.Get();
-    frame.colorFormat = key.inputFormat;
-    frame.pictureState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    frame.motion = _testMotion.Get();
+    FrameInput input;
+    input.picture = _testColor.Get();
+    input.pictureFormat = key.inputFormat;
+    input.pictureState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    input.width = key.width;
+    input.height = key.height;
     OpticalFlowDx12::Region region { 0, 0, key.width, key.height };
-    for (UINT i = 0; i < trials; ++i)
+    UINT evaluated = 0;
+    auto apply = [&](ID3D12GraphicsCommandList* cmd, NativeFrame frame)
     {
-        frame.reset = i == 0;
-        if (!Evaluate(list, frame, region, { _testDescriptors.Get(), i * _descriptors * _stride }))
+        frame.reset = evaluated == 0;
+        if (!Evaluate(cmd, frame, region, { _testDescriptors.Get(), evaluated * _descriptors * _stride }))
+            return false;
+        ++evaluated;
+        return true;
+    };
+    // The first luma sample seeds the flow. Do not lose the game's first frame to that warm-up.
+    for (; region.slot <= trials && evaluated < trials; ++region.slot)
+    {
+        const auto result = producer.RecordInList(list, input, region, apply);
+        if (!result.nativeRan && (region.slot || result.flowValid))
             return false;
     }
-    _rehearsed = true;
-    return true;
+    return _rehearsed = evaluated == trials;
 }
 catch (...)
 {
@@ -129,7 +138,6 @@ catch (...)
 void ScaledUpscaler::FinishPreparation()
 {
     _testColor.Reset();
-    _testMotion.Reset();
     _rtvs.Reset();
     _testDescriptors.Reset();
     _ready = _rehearsed;

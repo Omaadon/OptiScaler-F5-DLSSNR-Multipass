@@ -21,14 +21,31 @@ struct Method<Slot, Result (STDMETHODCALLTYPE This::*)(Args...)>
     static inline Fn original;
     static inline void (*depth)(This*, Args...);
     static inline Result (*spatial)(Fn, This*, Args...);
+    static inline void (*internal)(This*, Args...);
+    static inline void (*noTls)(This*);
 
     static Result STDMETHODCALLTYPE Call(Fn next, This* list, Args... args)
     {
         if (ThreadHasNoTls())
+        {
+            if constexpr (Slot == 10)
+            {
+                auto result = next(list, args...);
+                if (SUCCEEDED(result) && noTls)
+                    noTls(list);
+                return result;
+            }
+            if (noTls)
+                noTls(list);
             return next(list, args...);
+        }
         // A private entry may call through to our detour for the same method.
         if (forwarding)
+        {
+            if (internal)
+                internal(list, args...);
             return next(list, args...);
+        }
         forwarding = true;
         struct Guard
         {

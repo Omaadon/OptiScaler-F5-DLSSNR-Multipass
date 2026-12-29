@@ -11,6 +11,7 @@
 #include <native/DepthFinderCore.h>
 #include <native/ListStateDx12.h>
 #include <native/SpatialPipeline.h>
+#include <native/SpatialSession.h>
 #include <wrl/client.h>
 
 namespace SpatialPassDx12
@@ -22,7 +23,6 @@ using namespace native::fsr1;
 using List = ID3D12GraphicsCommandList;
 using Kind = descriptors::Kind;
 using Microsoft::WRL::ComPtr;
-constinit ListStateTable lists;
 constinit std::atomic<uint64_t> frame { 1 }, easu {}, rcas {}, inferred {}, resolved {}, hudless {}, seenLists {},
     geometry {};
 constinit std::atomic<uint64_t> rejected[size_t(Refusal::Count)] {};
@@ -101,7 +101,10 @@ class Lifetime final : public IUnknown
                 map->object.compare_exchange_strong(expected, nullptr);
             }
             else
+            {
+                ReleaseRecording(owner);
                 lists.Forget(owner);
+            }
             delete this;
         }
         return left;
@@ -188,6 +191,7 @@ void Begin(List* list, ID3D12PipelineState* pso)
 {
     if (auto* s = Track(list))
     {
+        ReleaseRecording(list);
         auto* device = s->device;
         *s = {};
         s->device = device;
@@ -430,17 +434,26 @@ Refusal Validate(const ListState& s, Facts& f, Plan& plan)
     const bool same = old.pipeline == s.pso && old.width == f.inputDesc.Width && old.height == f.inputDesc.Height &&
                       old.input == f.input.format && old.output == f.output.format && old.outWidth == outW &&
                       old.outHeight == outH;
-    const auto why = Resolve(f, &plan, same ? &old.rect : nullptr);
+    auto why = Resolve(f, &plan, same ? &old.rect : nullptr);
+    if (same && why == Refusal::Constants)
+    {
+        f.constantCount = 0;
+        why = Resolve(f, &plan, &old.rect);
+    }
     if (why == Refusal::None)
+    {
+        if (!plan.constantsUsed && same)
+            ReusedRect();
         entry.store({ s.pso, UINT(f.inputDesc.Width), f.inputDesc.Height, outW, outH, f.input.format, f.output.format,
                       plan.inputRect });
+    }
     return why;
 }
 
 void Detect(List* list, ListState& s, Facts f)
 {
     Pipeline p;
-    if (!Lookup(s.pso, p))
+    if (!Lookup(s.pso, p) || !Config::Instance()->ReplaceGameFsr1.value_or_default())
         return;
     const bool compute = f.shape == Shape::Dispatch;
     const auto& side = compute ? s.compute : s.graphics;
@@ -513,6 +526,7 @@ void Detect(List* list, ListState& s, Facts f)
     ++easu;
     if (why != Refusal::None)
     {
+        Refused(why);
         if (!rejected[size_t(why)].fetch_add(1))
             LOG_INFO("FSR1: EASU refused: {}, input {}x{} format {}, output {}x{} format {}, DSV={}",
                      magic_enum::enum_name(why), f.inputDesc.Width, f.inputDesc.Height, int(f.input.format),
@@ -535,6 +549,7 @@ void Detect(List* list, ListState& s, Facts f)
     s.lastOutput = plan.output.resource;
     lastPass = now;
     pendingHudless = s.lastOutput;
+    Replace(list, s, plan);
 }
 
 void Scene(List* list, ListState& s, bool drawGeometry)
@@ -590,9 +605,13 @@ template <typename Hook, auto Update> void Observe()
 {
     Hook::spatial = [](typename Hook::Fn next, auto* list, auto... args)
     {
-        if (auto* s = Track(list))
+        auto* s = Track(list);
+        auto* prior = s ? s->work : nullptr;
+        if (s)
             Update(list, *s, args...);
         next(list, args...);
+        if (s && s->work != prior)
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
     };
 }
 
@@ -640,6 +659,24 @@ template <bool Compute, int Base> LONG RootHooks(void** table)
 LONG ObserveLists(List* list)
 {
     auto** table = *reinterpret_cast<void***>(list);
+    Barriers::internal = NoteBarriers;
+    Enhanced::internal = [](ID3D12GraphicsCommandList7* l, UINT, const D3D12_BARRIER_GROUP*) { Unsafe(l); };
+    Predicate::internal = [](List* l, ID3D12Resource*, UINT64, D3D12_PREDICATION_OP) { Unsafe(l); };
+    ResetHook::noTls = [](List* l)
+    {
+        ReleaseRecording(l);
+        if (auto* s = lists.Find(l))
+            s->incomplete = true;
+    };
+    ListHooks::Draw::noTls = ListHooks::DrawIndexed::noTls = ListHooks::Dispatch::noTls = [](List* l)
+    {
+        Pipeline p;
+        if (auto* s = lists.Find(l); s && Lookup(s->pso, p) && p.shader.pass == Pass::Easu)
+        {
+            ++easu;
+            Refused(Refusal::NoTls);
+        }
+    };
     ResetHook::spatial = [](ResetHook::Fn next, List* l, ID3D12CommandAllocator* a, ID3D12PipelineState* pso)
     {
         auto hr = next(l, a, pso);
@@ -789,6 +826,11 @@ LONG Attach(ID3D12Device* device, List* list)
         status = DetourAttach(&(PVOID&) original, detour);
     };
     using Graphics = PsoHook<ID3D12Device, D3D12_GRAPHICS_PIPELINE_STATE_DESC>;
+    ComPtr<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_QUEUE_DESC direct {};
+    if (FAILED(device->CreateCommandQueue(&direct, IID_PPV_ARGS(&queue))))
+        return ERROR_NOT_READY;
+    hook(queue.Get(), 10, executeOriginal, Execute);
     using Compute = PsoHook<ID3D12Device, D3D12_COMPUTE_PIPELINE_STATE_DESC>;
     using Stream = PsoHook<ID3D12Device2, D3D12_PIPELINE_STATE_STREAM_DESC>;
     using Srv = ViewHook<Kind::Srv, D3D12_SHADER_RESOURCE_VIEW_DESC>;
@@ -826,10 +868,11 @@ LONG Attach(ID3D12Device* device, List* list)
     return status == NO_ERROR ? ObserveLists(list) : status;
 }
 
-void OnPresent()
+bool OnPresent(ID3D12CommandQueue* queue)
 {
-    if (!Config::Instance()->ReplaceGameFsr1.value_or_default() || !GenericDepthDx12::Installed())
-        return;
+    if (!GenericDepthDx12::Installed() || !executeOriginal)
+        return false;
+    const bool enabled = Config::Instance()->ReplaceGameFsr1.value_or_default();
     const auto now = frame.fetch_add(1), passes = easu.exchange(0), accepted = resolved.exchange(0);
     const auto sharpen = rcas.exchange(0), count = seenLists.exchange(0), matches = hudless.exchange(0);
     const auto inferredCount = inferred.exchange(0), scene = geometry.exchange(0);
@@ -854,5 +897,9 @@ void OnPresent()
         for (size_t i = 0; i < std::size(rejected); ++i)
             if (auto n = rejected[i].exchange(0))
                 LOG_INFO("FSR1: {} refusals: {}", magic_enum::enum_name(Refusal(i)), n);
+    ID3D12CommandQueue* real = nullptr;
+    if (queue && Util::CheckForRealObject(__FUNCTION__, queue, reinterpret_cast<IUnknown**>(&real)))
+        queue = real;
+    return Present(queue, now, passes, enabled);
 }
 } // namespace SpatialPassDx12

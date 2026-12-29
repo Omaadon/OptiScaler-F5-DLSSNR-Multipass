@@ -5,5 +5,5 @@
 namespace SpatialPassDx12
 {
 LONG Attach(ID3D12Device* device, ID3D12GraphicsCommandList* list);
-void OnPresent();
+bool OnPresent(ID3D12CommandQueue* queue);
 } // namespace SpatialPassDx12

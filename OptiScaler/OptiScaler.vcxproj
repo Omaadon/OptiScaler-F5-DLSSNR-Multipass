@@ -720,6 +720,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="native\ScaledCreation.h" />
     <ClInclude Include="native\ScaledUpscaler.h" />
     <ClInclude Include="native\SpatialPipeline.h" />
+    <ClInclude Include="native\SpatialSession.h" />
     <ClInclude Include="resource_tracking\SpatialPass_Dx12.h" />
     <ClInclude Include="native\DepthSnapshotDx12.h" />
     <ClInclude Include="native\MsaaPictureDx11.h" />
@@ -1139,6 +1140,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClCompile Include="native\DescriptorTrackerDx12.cpp" />
     <ClCompile Include="native\ScaledUpscaler.cpp" />
     <ClCompile Include="native\SpatialPipeline.cpp" />
+    <ClCompile Include="native\SpatialSession.cpp" />
     <ClCompile Include="resource_tracking\SpatialPass_Dx12.cpp" />
     <ClCompile Include="native\NativeProducer.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">NotUsing</PrecompiledHeader>

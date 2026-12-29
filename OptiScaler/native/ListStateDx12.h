@@ -7,6 +7,10 @@
 
 namespace native
 {
+namespace fsr1
+{
+struct Work;
+}
 struct Side
 {
     using Kind = descriptors::Kind;
@@ -147,6 +151,7 @@ struct Side
 
 struct ListState
 {
+    fsr1::Work* work = nullptr;
     uint64_t frame = 0;
     float jitterX = 0, jitterY = 0;
     bool moved = false;
@@ -277,20 +282,13 @@ class ListStateTable
             return &e->state;
         }
         auto* slab = _slab.load(std::memory_order_acquire);
-        if (!slab)
-        {
-            auto* reserved = static_cast<unsigned char*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE, PAGE_READWRITE));
-            if (!reserved)
-                return Miss();
-            if (!_slab.compare_exchange_strong(slab, reserved, std::memory_order_acq_rel))
-                VirtualFree(reserved, 0, MEM_RELEASE);
-            else
-                slab = reserved;
-        }
-        const size_t at = _next.fetch_add(kStride, std::memory_order_relaxed);
-        if (at >= kBytes || !VirtualAlloc(slab + at, kStride, MEM_COMMIT, PAGE_READWRITE))
+        if (!slab && !(slab = Grow()))
             return Miss();
-        auto* e = new (slab + at) Entry {};
+        const size_t at = slab->next.fetch_add(kStride, std::memory_order_relaxed);
+        auto* address = reinterpret_cast<unsigned char*>(slab) + at;
+        if (at > kBytes - kStride || !VirtualAlloc(address, kStride, MEM_COMMIT, PAGE_READWRITE))
+            return Miss();
+        auto* e = new (address) Entry {};
         e->key.store(list, std::memory_order_relaxed);
         Entry* head = bucket.load(std::memory_order_relaxed);
         do
@@ -317,6 +315,11 @@ class ListStateTable
         }
     }
     int Used() const { return _used.load(std::memory_order_relaxed); }
+    void Reserve()
+    {
+        if (auto* slab = _slab.load(); slab && slab->next.load() >= kBytes * 3 / 4)
+            Grow(slab);
+    }
     uint32_t TakeUntracked() { return _untracked.exchange(0, std::memory_order_relaxed); }
 
   private:
@@ -326,8 +329,27 @@ class ListStateTable
         return nullptr;
     }
     std::atomic<Entry*> _buckets[1024] {};
-    std::atomic<unsigned char*> _slab {};
-    std::atomic<size_t> _next {};
+    struct Slab
+    {
+        std::atomic<size_t> next { 4096 };
+    };
+    // Entries in previous slabs remain reachable from their buckets for the life of the hooks.
+    Slab* Grow(Slab* old = nullptr)
+    {
+        void* p = VirtualAlloc(nullptr, kBytes, MEM_RESERVE, PAGE_READWRITE);
+        if (!p || !VirtualAlloc(p, 4096, MEM_COMMIT, PAGE_READWRITE))
+        {
+            if (p)
+                VirtualFree(p, 0, MEM_RELEASE);
+            return old;
+        }
+        auto* slab = new (p) Slab {};
+        if (_slab.compare_exchange_strong(old, slab))
+            return slab;
+        VirtualFree(p, 0, MEM_RELEASE);
+        return old;
+    }
+    std::atomic<Slab*> _slab {};
     std::atomic<int> _used {};
     std::atomic<uint32_t> _untracked {};
 };

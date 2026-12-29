@@ -174,8 +174,8 @@ void OnPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Devic
     g_fgDriven = false;
     native::LogFpsAfterChange(g_fps, true, true);
     GenericDepthDx12::OnPresent(swapChain);
-    SpatialPassDx12::OnPresent();
-    RunFrame(swapChain, queue, device);
+    if (!SpatialPassDx12::OnPresent(queue))
+        RunFrame(swapChain, queue, device);
 }
 
 void OnFGPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Device* device)
@@ -186,8 +186,8 @@ void OnFGPresent(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Dev
     std::lock_guard lock(g_runMutex);
     native::LogFpsAfterChange(g_fps, true, true);
     GenericDepthDx12::OnPresent(swapChain);
-    SpatialPassDx12::OnPresent();
-    RunFrame(swapChain, queue, device);
+    if (!SpatialPassDx12::OnPresent(queue))
+        RunFrame(swapChain, queue, device);
 }
 
 void DrawStatus()
