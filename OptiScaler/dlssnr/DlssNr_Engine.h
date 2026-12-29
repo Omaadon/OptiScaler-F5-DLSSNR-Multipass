@@ -72,9 +72,8 @@ struct State
     std::atomic<bool> doneB { false }; // resultB is written (by the worker, before this) and may be taken
     EngineWeightsB::Result resultB;
     bool preparingB = false;
-    bool wantedB = false;           // a pass runs Model B on the engine: otherwise the choice is not looked at
-    std::string weightsBNameBefore; // the set the features are built with while the next one is prepared
-    EngineWeightsB::Job jobB;       // what every preparation for the latched set is given, without the choice
+    bool wantedB = false;     // a pass runs Model B on the engine: otherwise the choice is not looked at
+    EngineWeightsB::Job jobB; // what every preparation for the latched set is given, without the choice
     bool dllHasSmall = false; // the model DLL is known to have the small network (SetModelDll)
     std::string filesRefusal; // the files_from folder is missing or another version (EngineRules::FilesFromLine)
     bool dllFailed = false;
@@ -404,7 +403,9 @@ inline void RequestRetryB() { RetryBRequested().store(true); }
 // pass runs on. Under s.life.
 inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool wanted)
 {
-    if (s.doneB) // the worker is at its end: this does not wait
+    // The worker is at its end: this does not wait. While no pass runs Model B the result stays where it is (taking it
+    // would build the Model A passes again for nothing), and one the player has moved on from is dropped below.
+    if (s.doneB && wanted && s.weightsB == choice)
     {
         if (s.workerB.joinable())
             s.workerB.join();
@@ -417,17 +418,17 @@ inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool 
         TakeWeightsB(s, job, std::move(s.resultB));
         s.resultB = {};
     }
-    bool wasPreparing = false;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         s.wantedB = wanted;
-        wasPreparing = s.preparingB;
-        if (!wanted || !s.verified || !s.modelBOk)
-            return; // a request to look again waits until a look is possible
+        // A request to look again waits until a look is possible, and for the end of the one that is running: that one
+        // may have read the file before the player put another there
+        if (!wanted || !s.verified || !s.modelBOk || (s.preparingB && s.weightsB == choice))
+            return;
         const bool again = RetryBRequested().exchange(false);
         const bool canChange = s.weightsBState == EngineRules::WeightsBState::InUse ||
                                EngineRules::WeightsBRetry(s.weightsBState) || Route().ModelBFellBack();
-        if (s.weightsB == choice && (!again || s.preparingB || !canChange))
+        if (s.weightsB == choice && (!again || !canChange))
             return;
     }
     StopWorkerB(s);
@@ -438,9 +439,6 @@ inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool 
         TakeWeightsB(s, s.jobB, {});
         return;
     }
-    // (another choice while one was being prepared: the features are still built with the one before both)
-    if (!wasPreparing)
-        s.weightsBNameBefore = s.weightsB.name;
     s.weightsB = choice;
     s.preparingB = true;
     EngineWeightsB::Job job = s.jobB;
@@ -712,15 +710,21 @@ inline std::string KeyPart()
     return (s.dllHasSmall ? "|e=1bs" : "|e=1b") + (Route().ModelBFellBack() ? "|wf" : s.weightsBKey);
 }
 
-// The Preset B weights set the rebuild key names. While the engine runs Model B it is the one the check has finished
-// with: a set that is still being unpacked must not rebuild the features with the old records first.
-inline std::string BuiltWeightsB(const std::string& setting)
+// The Preset B weights set as the rebuild key names it: `setting`, or nothing when no pass of `presets` that uses it is
+// on the DLL. The engine's passes are named by the records they run (KeyPart), so a set that is being unpacked, or that
+// cannot be used, builds nothing again. A pass on the DLL reads the setting itself: another name is another build.
+inline std::string BuiltWeightsB(const std::string& setting, const std::vector<unsigned>& presets)
 {
     State& s = S();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.name.empty() || !s.verified || !s.modelBOk || !s.wantedB)
-        return setting;
-    return s.preparingB ? s.weightsBNameBefore : s.weightsB.name;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.name.empty() || !s.verified || !s.modelBOk)
+            return setting;
+    }
+    for (const unsigned preset : presets)
+        if (preset != 1 && !Route().PassRunsOnEngine(preset))
+            return setting;
+    return {};
 }
 
 // Whether the engine runs passes now (what the surfaces and the page are made for)

@@ -401,15 +401,30 @@ int main(int argc, char** argv)
             const fs::path records = cacheOne / "int8_set1.bin";
             CHECK(r.state == WeightsBState::InUse && fs::exists(records));
             r = {};
-            HANDLE other = CreateFileW(records.c_str(), GENERIC_READ | GENERIC_WRITE,
-                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+            const int before = unpacks;
+            // sharing everything, or nothing at all: a file that cannot be read is not a damaged one
+            for (const DWORD share : { (DWORD) (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), (DWORD) 0 })
+            {
+                HANDLE other = CreateFileW(records.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_EXISTING,
+                                           0, nullptr);
+                CHECK(other != INVALID_HANDLE_VALUE);
+                r = start(numbers);
+                CHECK(r.state == WeightsBState::CannotOpen && !r.unpacked && unpacks == before);
+                CloseHandle(other);
+                CHECK(Get(records) == one);
+                r = start(numbers);
+                CHECK(r.state == WeightsBState::InUse && !r.unpacked && unpacks == before);
+                r = {};
+            }
+            // the name of another number is the one in use: the same words
+            Put(cacheOne / "int8_set2.bin", one);
+            EngineRules::WeightsBNumbers taken;
+            CHECK(taken.Assign(set, 3, "other") == 1);
+            HANDLE other = CreateFileW((cacheOne / "int8_set2.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0,
                                        nullptr);
-            CHECK(other != INVALID_HANDLE_VALUE);
-            r = start(numbers);
-            CHECK(r.state == WeightsBState::CannotOpen && !r.unpacked && fs::exists(records));
+            r = start(taken);
+            CHECK(r.state == WeightsBState::CannotOpen && unpacks == before);
             CloseHandle(other);
-            r = start(numbers);
-            CHECK(r.state == WeightsBState::InUse && !r.unpacked);
             r = {};
             fs::remove_all(cache, ec);
         }
@@ -431,6 +446,92 @@ int main(int argc, char** argv)
             CHECK(!here.empty() && !there.empty() && here != there);
             CHECK(Get(here / "modelB_i8.plan") == plan && Get(there / "modelB_i8.plan") == otherPlan);
             CHECK(!start(numbers).unpacked);
+            fs::remove_all(cache, ec);
+        }
+        // The clean-up only ever touches folders the cache made. Beside them: links to a folder outside under every kind
+        // of name, a copy the player made, a file named like a folder; and one of an earlier version, which goes.
+        {
+            const fs::path outside = os / "outside";
+            const auto fill = [&](const fs::path& dir)
+            {
+                for (const char* file : { "int8_set1.bin", "int8_set3.bin", "int8_set3.txt", "modelB_i8.plan",
+                                          "int8_set1.bin.1.2.tmp", "my.tmp" })
+                    Put(dir / file, a);
+                Put(dir / EngineWeightsB::kMadeFor, Text("One\n" + EngineRules::Hex8(Crc(stock)) + "\n" +
+                                                         EngineRules::Hex8(Crc(plan)) + "\n")); // (as for One: RemoveOlder)
+                for (const auto& f : fs::directory_iterator(dir))
+                    fs::last_write_time(f.path(), fs::file_time_type::clock::now() - std::chrono::hours(24 * 90), ec);
+            };
+            const auto whole = [&](const fs::path& dir)
+            {
+                for (const char* file : { "int8_set1.bin", "int8_set3.bin", "int8_set3.txt", "modelB_i8.plan",
+                                          "int8_set1.bin.1.2.tmp", "my.tmp", EngineWeightsB::kMadeFor })
+                    if (!fs::exists(dir / file))
+                        return false;
+                return true;
+            };
+            const auto link = [&](const fs::path& at, const fs::path& target)
+            {
+                const std::string line = "mklink /J \"" + at.string() + "\" \"" + target.string() + "\" >nul 2>&1";
+                system(line.c_str());
+                const bool made = EngineWeightsB::IsLink(at);
+                if (!made)
+                    printf("  SKIPPED: this PC cannot make a junction (%s)\n", at.string().c_str());
+                return made;
+            };
+            fill(outside);
+            const fs::path linked = cache / "modelB_00000001_00000002_00000003", linkedOld = cache / "modelB_0000000A_0000000B";
+            const fs::path copy = cache / "modelB_my backup", old = cache / "modelB_0000000C_0000000d";
+            const fs::path nearly = cache / "modelB_0000000C_0000000d_1234567", file = cache / "modelB_0000000E_0000000F";
+            fill(copy);
+            fill(old);
+            fill(nearly);
+            Put(file, a);
+            const bool links = link(linked, outside) && link(linkedOld, outside);
+            CHECK(!EngineWeightsB::IsCacheFolder(linked) && !EngineWeightsB::IsCacheFolder(copy) &&
+                  !EngineWeightsB::IsCacheFolder(nearly) && !EngineWeightsB::IsCacheFolder(file) &&
+                  EngineWeightsB::IsCacheFolder(old));
+            EngineRules::WeightsBNumbers numbers;
+            r = start(numbers);
+            CHECK(r.state == WeightsBState::InUse);
+            CHECK(whole(outside) && whole(copy) && whole(nearly) && Get(file) == a);
+            CHECK(!links || (fs::exists(linked) && fs::exists(linkedOld)));
+            // the old one lost our files and kept the player's, so the folder stays
+            CHECK(!fs::exists(old / "int8_set1.bin") && !fs::exists(old / "int8_set1.bin.1.2.tmp") &&
+                  fs::exists(old / "my.tmp"));
+            // asked for by name
+            for (const fs::path& dir : { linked, copy, nearly, file })
+            {
+                EngineWeightsB::RemoveCacheFolder(dir);
+                EngineWeightsB::RemoveLeftovers(dir);
+            }
+            CHECK(whole(outside) && whole(copy) && whole(nearly) && Get(file) == a);
+            r = {};
+            // The very folder of a set is a link: not used, nothing in it touched
+            fs::remove_all(cacheOne, ec);
+            if (links && link(cacheOne, outside))
+            {
+                EngineRules::WeightsBNumbers fresh;
+                r = start(fresh);
+                CHECK(r.state == WeightsBState::CannotUnpack && whole(outside) && Get(outside / "int8_set1.bin") == a);
+                CHECK(RemoveDirectoryW(cacheOne.c_str()));
+            }
+            // The cache folder itself is a link: it is used, and never cleaned
+            const fs::path realCache = os / "real_cache", linkedCache = os / "linked_cache";
+            fill(realCache / "modelB_0000000C_0000000D");
+            if (link(linkedCache, realCache))
+            {
+                EngineWeightsB::Job other = job;
+                other.cacheRoot = linkedCache;
+                EngineRules::WeightsBNumbers fresh;
+                EngineRules::VerifiedSets verified;
+                CHECK(EngineWeightsB::Prepare(other, fresh, verified, cancel).state == WeightsBState::InUse);
+                CHECK(whole(realCache / "modelB_0000000C_0000000D"));
+                CHECK(RemoveDirectoryW(linkedCache.c_str()));
+            }
+            if (links)
+                CHECK(RemoveDirectoryW(linked.c_str()) && RemoveDirectoryW(linkedOld.c_str()));
+            CHECK(whole(outside));
             fs::remove_all(cache, ec);
         }
         // the unpacked records of sets that are not chosen any more: the four used last stay, none longer than a month,
@@ -556,6 +657,8 @@ int main(int argc, char** argv)
         createB();
         CHECK(fs::path(g_folderB) == root / set / "modelB" && g_numberB == 3);
         CHECK(Engine::KeyPart() == "|e=1b");
+        // (nor does the name change it: the records are the same)
+        CHECK(Engine::BuiltWeightsB("any", { 1, 2 }).empty());
         CHECK(Engine::Route().PassRunsOnEngine(1) && Engine::Route().PassRunsOnEngine(2));
         CHECK(Engine::Input().modelBReady && Engine::Input().modelBFile.empty() && !Engine::Input().dllFailed);
     };
@@ -604,6 +707,18 @@ int main(int argc, char** argv)
             printf("  '%s': state %d\n", name, (int) Engine::WeightsBNow(name));
         CHECK(Engine::WeightsBNow(name) == state && g_warns == 1);
         isStock();
+        // a game start with it: the key the features are built with when the engine is ready is the one that stays
+        Engine::Shutdown();
+        frame(name);
+        CHECK(WaitFor([] { return !Engine::Checking(); }));
+        const auto key = [&] { return Engine::BuiltWeightsB(name, { 1, 2 }) + Engine::KeyPart(); };
+        const std::string ready = key();
+        CHECK(ready == "|e=1b");
+        settle(name);
+        CHECK(Engine::WeightsBNow(name) == state && key() == ready);
+        // a pass on the DLL (Default, on a DLL without the small network) uses the set too: its name counts
+        CHECK(Engine::BuiltWeightsB(name, { 2, 0 }) == name && Engine::BuiltWeightsB("x", { 2, 0 }) == "x");
+        g_warns = 1;
         choose(name); // looked at once
         CHECK(g_warns == 1);
         // the engine set has nothing to check again; the flip of the switch looks at the file alone, and says nothing
@@ -660,7 +775,7 @@ int main(int argc, char** argv)
         const int before = unpacks, loads = g_loads;
         Engine::RequestRetryB();
         frame("One");
-        CHECK(preparing() && Engine::KeyPart() == key && Engine::BuiltWeightsB("One") == "One");
+        CHECK(preparing() && Engine::KeyPart() == key && Engine::BuiltWeightsB("One", { 2 }).empty());
         settle("One");
         CHECK(unpacks == before && Engine::KeyPart() == key && Engine::WeightsBNow("One") == WeightsBState::InUse);
         const Bytes newer = Records(200000, 30);
@@ -767,15 +882,16 @@ int main(int argc, char** argv)
                 frame("Held");
                 return Engine::WeightsBNow("Held") == WeightsBState::Reading;
             }));
-        CHECK(!Engine::Checking() && preparing() && Engine::KeyPart() == key && Engine::BuiltWeightsB("Held") == "One");
+        CHECK(!Engine::Checking() && preparing() && Engine::KeyPart() == key &&
+              Engine::BuiltWeightsB("Held", { 1, 2 }).empty());
         createB();
         CHECK(g_folderB == folder && Engine::Route().PassRunsOnEngine(1) && Engine::Route().PassRunsOnEngine(2));
         // another choice meanwhile: this one is let go of at once
         const ULONGLONG t0 = GetTickCount64();
         frame("Two");
-        CHECK(GetTickCount64() - t0 < 1000 && Engine::BuiltWeightsB("Two") == "One");
+        CHECK(GetTickCount64() - t0 < 1000 && Engine::KeyPart() == key);
         settle("Two");
-        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && Engine::BuiltWeightsB("Two") == "Two");
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && Engine::KeyPart() != key);
         holdUnpack = false;
         choose("Held");
         CHECK(Engine::WeightsBNow("Held") == WeightsBState::InUse && Engine::KeyPart() != key);
@@ -825,14 +941,56 @@ int main(int argc, char** argv)
                 frame("Start");
                 return unpacks == before + 1;
             }));
-        CHECK(!Engine::Checking() && preparing() && Engine::BuiltWeightsB("Start").empty());
+        CHECK(!Engine::Checking() && preparing() && Engine::BuiltWeightsB("Start", { 2 }).empty());
         CHECK(Engine::WeightsBNow("Start") == WeightsBState::Reading);
         isStock();
         holdUnpack = false;
         settle("Start");
         createB();
-        CHECK(Engine::WeightsBNow("Start") == WeightsBState::InUse && g_numberB != 3 &&
-              Engine::BuiltWeightsB("Start") == "Start");
+        CHECK(Engine::WeightsBNow("Start") == WeightsBState::InUse && g_numberB != 3);
+    }
+
+    // Picked again while it is being unpacked (the player put a newer file there meanwhile): looked at again after it
+    {
+        Engine::WeightsBNumbers() = {};
+        const Bytes newer = Records(200000, 33);
+        putSet("Again", Diff(stock, Records(200000, 32)), list);
+        holdUnpack = true;
+        const int before = unpacks;
+        frame("Again");
+        CHECK(WaitFor([&] { return unpacks == before + 1; }));
+        Put(weights / "Again" / diffName, Diff(stock, newer));
+        Engine::RequestRetryB();
+        frame("Again");
+        frame("Again");
+        holdUnpack = false;
+        settle("Again");
+        createB();
+        CHECK(unpacks == before + 2 && Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(g_numberB, ".bin")) == newer);
+    }
+    // The pass moved to Preset A while its set was being unpacked: the key stays until a pass runs Model B again
+    {
+        choose("");
+        const std::string key = Engine::KeyPart();
+        putSet("Away", Diff(stock, Records(200000, 34)), list);
+        frame("Away");
+        CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
+        for (int i = 0; i < 5; ++i)
+        {
+            frame("Away", false);
+            CHECK(Engine::KeyPart() == key);
+        }
+        const int before = unpacks;
+        choose("Away");
+        CHECK(Engine::WeightsBNow("Away") == WeightsBState::InUse && Engine::KeyPart() != key && unpacks == before);
+        // ... and one the player has moved on from is never used
+        choose("");
+        putSet("Away2", Diff(stock, Records(200000, 35)), list);
+        frame("Away2");
+        CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
+        frame("");
+        CHECK(Engine::KeyPart() == key && !preparing());
+        isStock();
     }
     // A plugin that cannot run Model B: nothing is unpacked for it, nothing is said
     {
@@ -862,7 +1020,7 @@ int main(int argc, char** argv)
             CHECK(!Engine::Checking() && !preparing());
         }
         CHECK(g_loads == loads && Engine::KeyPart() == "|e=1" && !Engine::ModelBNow("Two").usable);
-        CHECK(Engine::BuiltWeightsB("Two") == "Two"); // the DLL's file: the forwarder's key moves at once
+        CHECK(Engine::BuiltWeightsB("Two", { 1, 2 }) == "Two"); // the DLL's file: the forwarder's key moves at once
         Engine::SetAdapter("NVIDIA GeForce RTX 2070", 0x10DE);
         frame("One");
         g_warns = 0;

@@ -14,7 +14,10 @@
 //
 // Two games can share one OptiScaler folder. So a file is written under a name of its own process and then renamed, one
 // that is already there and good is used as it is, and the records in use are held open without the right to delete
-// them (HoldRecords): Windows then refuses to let another process, or this one, take them away.
+// them (HoldRecords): Windows then refuses to let another process, or this one, take that name away. Another name of
+// the same file (the hard link of another number) can still go; the held one keeps the content.
+//
+// Clean-up deletes by fixed names only, in folders this file made (IsCacheFolder), and never through a link.
 
 #include "DlssNr_EngineRules.h"
 #include "DlssNr_WeightsUnpack.h"
@@ -69,14 +72,59 @@ struct Result
     std::shared_ptr<void> hold; // InUse: keeps the records from being deleted
 };
 
-// Open for reading, shared for reading only. Null when it cannot be opened; a create that finds the file gone then runs
-// the kernel set's own records (Router::Create).
-inline std::shared_ptr<void> HoldRecords(const std::filesystem::path& file)
+// Open for reading, shared for reading only. Null when it cannot be opened; `busy` = another program has it open and
+// does not share it, for longer than the moment a virus scanner or another game's rename takes.
+inline std::shared_ptr<void> HoldRecords(const std::filesystem::path& file, const std::atomic<bool>& cancel, bool& busy)
 {
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return nullptr;
-    return std::shared_ptr<void>(h, [](void* handle) { CloseHandle(handle); });
+    busy = false;
+    for (int tries = 0; tries < 50 && !cancel; ++tries)
+    {
+        HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            busy = false;
+            return std::shared_ptr<void>(h, [](void* handle) { CloseHandle(handle); });
+        }
+        const DWORD error = GetLastError();
+        busy = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION;
+        if (!busy)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return nullptr;
+}
+
+// The entry itself is a junction, a symbolic link or a mount point (the attribute of the entry, not of its target)
+inline bool IsLink(const std::filesystem::path& path)
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+// A folder this file made: modelB_<8 hex>_<8 hex>, with or without _<8 hex>, a real folder in a real cache folder. The
+// clean-up touches nothing else: a player may keep a copy or a link of his own beside them.
+inline bool IsCacheFolder(const std::filesystem::path& dir)
+{
+    const std::wstring name = dir.filename().wstring();
+    const std::wstring_view prefix = L"modelB";
+    if (name.compare(0, prefix.size(), prefix) != 0 || (name.size() != 6 + 2 * 9 && name.size() != 6 + 3 * 9))
+        return false;
+    for (size_t i = prefix.size(); i < name.size(); ++i)
+        if ((i - prefix.size()) % 9 == 0 ? name[i] != L'_' : name[i] > 0x7F || !isxdigit((int) name[i]))
+            return false;
+    const DWORD attributes = GetFileAttributesW(dir.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && !IsLink(dir) &&
+           !IsLink(dir.parent_path());
+}
+
+// False when it is still there. A link is left alone, which is no failure.
+inline bool RemoveFile(const std::filesystem::path& file)
+{
+    if (IsLink(file))
+        return true;
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    return !ec;
 }
 
 inline bool ReadWhole(const std::filesystem::path& file, unsigned long long size, const std::atomic<bool>& cancel,
@@ -158,10 +206,28 @@ inline std::string RecordsName(int number, const char* extension)
 // use.
 inline constexpr const char* kMadeFor = "made_for.txt";
 
+// The name WriteWhole gives an unfinished one of our files: <file>[.<number>...].tmp
+inline bool IsLeftoverName(const std::wstring& name)
+{
+    std::vector<std::wstring> files { L"modelB_i8.plan", L"made_for.txt" };
+    for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
+        for (const wchar_t* extension : { L".bin", L".txt" })
+            files.push_back(L"int8_set" + std::to_wstring(n) + extension);
+    const std::wstring end = L".tmp";
+    for (const std::wstring& file : files)
+        if (name.size() >= file.size() + end.size() && name.compare(0, file.size(), file) == 0 &&
+            name.compare(name.size() - end.size(), end.size(), end) == 0 &&
+            name.find_first_not_of(L".0123456789", file.size()) == name.size() - end.size() + 1)
+            return true;
+    return false;
+}
+
 // Unfinished files of a game that was closed while it wrote (over 200 MB). One that is being written cannot be deleted,
 // and one that is about to get its final name is younger than a minute.
 inline void RemoveLeftovers(const std::filesystem::path& dir)
 {
+    if (!IsCacheFolder(dir))
+        return;
     std::vector<std::filesystem::path> old;
     std::error_code ec;
     const auto now = std::filesystem::file_time_type::clock::now();
@@ -169,31 +235,30 @@ inline void RemoveLeftovers(const std::filesystem::path& dir)
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
     {
         std::error_code ignored;
-        if (it->path().extension() == L".tmp" &&
+        if (IsLeftoverName(it->path().filename().wstring()) &&
             now - std::filesystem::last_write_time(it->path(), ignored) > std::chrono::minutes(1) && !ignored)
             old.push_back(it->path());
     }
     for (const auto& file : old)
-        std::filesystem::remove(file, ec);
+        RemoveFile(file);
 }
 
 // Removes a cache folder's own files by name, then the folder when nothing else is in it. The records go first: while a
 // process holds them, everything stays.
 inline void RemoveCacheFolder(const std::filesystem::path& dir)
 {
-    std::error_code ec;
+    if (!IsCacheFolder(dir))
+        return;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
-    {
-        std::filesystem::remove(dir / RecordsName(n, ".bin"), ec);
-        if (ec)
+        if (!RemoveFile(dir / RecordsName(n, ".bin")))
             return;
-    }
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
-        std::filesystem::remove(dir / RecordsName(n, ".txt"), ec);
-    std::filesystem::remove(dir / "modelB_i8.plan", ec);
-    std::filesystem::remove(dir / kMadeFor, ec);
+        RemoveFile(dir / RecordsName(n, ".txt"));
+    RemoveFile(dir / "modelB_i8.plan");
+    RemoveFile(dir / kMadeFor);
     RemoveLeftovers(dir);
-    std::filesystem::remove(dir, ec);
+    std::error_code ec;
+    std::filesystem::remove(dir, ec); // (only when it is empty)
 }
 
 // After a write that failed: the folder goes unless it holds records, which are another process's then
@@ -218,8 +283,8 @@ inline void RemoveOlder(const std::filesystem::path& cacheRoot, const std::files
     {
         const std::filesystem::path dir = it->path();
         Bytes there;
-        if (dir.filename() != keep.filename() && dir.filename().wstring().rfind(L"modelB_", 0) == 0 &&
-            ReadSmall(dir / kMadeFor, cancel, there) && there == madeFor)
+        if (dir.filename() != keep.filename() && IsCacheFolder(dir) && ReadSmall(dir / kMadeFor, cancel, there) &&
+            there == madeFor)
             old.push_back(dir);
     }
     for (const auto& dir : old)
@@ -239,8 +304,7 @@ inline void RemoveUnused(const std::filesystem::path& cacheRoot, const std::file
     {
         const std::filesystem::path dir = it->path();
         std::error_code ignored;
-        if (dir.filename() == keep.filename() || dir.filename().wstring().rfind(L"modelB_", 0) != 0 ||
-            !it->is_directory(ignored))
+        if (dir.filename() == keep.filename() || !IsCacheFolder(dir))
             continue;
         auto used = std::filesystem::last_write_time(dir / kMadeFor, ignored);
         if (ignored) // no note (yet)
@@ -399,6 +463,8 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     const std::string folderName =
         "modelB_" + EngineRules::Hex8(result.crc) + "_" + EngineRules::Hex8(result.listCrc) + "_" + planCrc;
     const fs::path dir = job.cacheRoot / folderName;
+    if (IsLink(dir)) // somebody else's folder: nothing is written or replaced in it
+        return end(State::CannotUnpack, EngineRules::PathText(dir) + " is a link");
     const auto entryFor = [&](int number)
     { return EngineRules::File { RecordsName(number, ".bin"), job.stock.size, result.crc, {} }; };
     const auto stampFor = [&](int number) { return EngineRules::FolderStamp(dir, { entryFor(number) }, folderName); };
@@ -421,8 +487,12 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax && cached == 0; ++n)
     {
         // Asked first: a file that another game finishes just after the look at it is not a damaged one
-        const bool there = fs::exists(dir / RecordsName(n, ".bin"), ec);
-        cachedHold = there ? HoldRecords(dir / RecordsName(n, ".bin")) : nullptr;
+        const fs::path file = dir / RecordsName(n, ".bin");
+        const bool there = fs::exists(file, ec);
+        bool busy = false;
+        cachedHold = there ? HoldRecords(file, cancel, busy) : nullptr;
+        if (busy && !cancel) // it cannot be read, so nobody knows that it is damaged
+            return end(State::CannotOpen, EngineRules::PathText(file) + " is in use by another program");
         if (there && good(n))
             cached = n;
         else
@@ -430,7 +500,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         if (cancel)
             return end(State::Reading, {});
         if (there && cached == 0)
-            fs::remove(dir / RecordsName(n, ".bin"), ec); // damaged: of no use to anybody
+            RemoveFile(file); // damaged: of no use to anybody
     }
     if (!numbers.HasRoom(job.kernelSet, job.stockNumber, folderName))
         return end(State::NoNumber, "all weights numbers are taken");
@@ -491,14 +561,17 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         }
         if (!there && !good(result.number))
         {
+            bool busy = false;
+            HoldRecords(records, cancel, busy);
+            if (busy)
+                return end(State::CannotOpen, EngineRules::PathText(records) + " is in use by another program");
             RemoveIfNoRecords(dir);
             return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
         }
     }
     work.reset();
-    // Another program (a virus scanner) can have it to itself for a moment
-    for (int tries = 0; tries < 50 && !cancel && !(result.hold = HoldRecords(records)); ++tries)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    bool busy = false;
+    result.hold = HoldRecords(records, cancel, busy);
     if (!result.hold)
         return end(State::CannotOpen, EngineRules::PathText(records) + " cannot be opened");
     if (!WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||

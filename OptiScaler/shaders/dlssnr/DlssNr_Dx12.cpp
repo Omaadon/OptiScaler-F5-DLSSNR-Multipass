@@ -2773,6 +2773,23 @@ void SelectWeights(const Config& cfg, bool primary = false)
         g_nr.regsEpochAtCreate = DlssNr::KernelRegs::Epoch();
 }
 
+// The passes the settings ask for
+unsigned int RequestedPasses(const Config& cfg)
+{
+    if (cfg.DlssNrUseProxy.value_or_default())
+        return 1u;
+    return std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
+                      cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount : DlssNr::DefaultMaxPassCount);
+}
+
+std::vector<unsigned> RequestedPresets(const Config& cfg)
+{
+    std::vector<unsigned> presets;
+    for (unsigned pass = 0; pass < RequestedPasses(cfg); ++pass)
+        presets.push_back(PassPreset(cfg, pass));
+    return presets;
+}
+
 // The weights sets and the latched kernel set the current features are built with, as one rebuild key
 std::string BuiltWeightsKey(const Config& cfg)
 {
@@ -2780,8 +2797,9 @@ std::string BuiltWeightsKey(const Config& cfg)
     // set that kept parent kernels while its own were being compiled is built again once, when they are done (the epoch
     // the create saw is in g_nr.regsEpochAtCreate; TuningMatchesFeature).
     return DlssNr::KernelSetRules::BuiltKey(
-               DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
-                                              DlssNr::Engine::BuiltWeightsB(cfg.DlssNrWeightsSetB.value_or_default())),
+               DlssNr::WeightsRules::BuiltKey(
+                   cfg.DlssNrWeightsSetA.value_or_default(),
+                   DlssNr::Engine::BuiltWeightsB(cfg.DlssNrWeightsSetB.value_or_default(), RequestedPresets(cfg))),
                DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()), DlssNr::KernelSet::LatchedHash(),
                DlssNr::KernelSet::RetryCount()) +
            DlssNr::Engine::KeyPart();
@@ -3265,15 +3283,6 @@ bool SlotHolds(int slot)
     return v.nr.feature != nullptr || v.nr.output != nullptr || v.color != nullptr;
 }
 
-// The passes the settings ask for
-unsigned int RequestedPasses(const Config& cfg)
-{
-    if (cfg.DlssNrUseProxy.value_or_default())
-        return 1u;
-    return std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
-                      cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount : DlssNr::DefaultMaxPassCount);
-}
-
 // The kernel set is changed only with Neural Rendering off. The set features are built with is latched at the player's
 // switch (or whenever the switch is seen off) and stays while it is on. When the latched set moves, every view's
 // features are parked at once (not released: the GPU may still be using them), so nothing built with the old set is
@@ -3338,15 +3347,12 @@ void LatchKernelSet(const Config& cfg)
     // been put there since), and at a Preset B weights set that could not be used
     if (latch.switched)
         DlssNr::Engine::RequestRetryB();
-    std::vector<unsigned> presets;
-    for (unsigned pass = 0; pass < RequestedPasses(cfg); ++pass)
-        presets.push_back(PassPreset(cfg, pass));
     DlssNr::Engine::OnLatch(
         DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()), DlssNr::KernelSet::Root(),
         cfg.DlssNrWeightsSetA.value_or_default(),
         (latch.switched && DlssNr::Engine::NeedsRetry()) || DlssNr::Engine::TakeRetryRequest(),
         { cfg.DlssNrWeightsSetB.value_or_default(), DlssNr::Weights::Folder(cfg.DlssNrWeightsSetB.value_or_default()) },
-        DlssNr::EngineRules::AnyPassWantsModelB(presets, DlssNr::Engine::Route().DllHasSmall()));
+        DlssNr::EngineRules::AnyPassWantsModelB(RequestedPresets(cfg), DlssNr::Engine::Route().DllHasSmall()));
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).
