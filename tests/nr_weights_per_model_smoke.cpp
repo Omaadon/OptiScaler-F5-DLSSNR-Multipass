@@ -41,6 +41,17 @@ int main()
     NoteFile(none, "WEIGHTS_HT");
     CHECK(!none.a && !none.b);
 
+    // Model B's file for an INT8 kernel set: its own mark, and enough for the Preset B list
+    Models int8;
+    NoteFile(int8, "WEIGHTS_CC_SMALL_INT8.1A2B3C4D.diff");
+    CHECK(int8.b8 && !int8.b && !int8.a && !int8.bBin);
+    CHECK((ListFor({ { "Int8Only", int8 }, { "OnlyA", { true, false } } }, false) ==
+           std::vector<std::string> { "Int8Only" }));
+    CHECK(ListFor({ { "Int8Only", int8 } }, true).empty());
+    NoteFile(int8, "WEIGHTS_CC_SMALL_FP8.1A2B3C4D.diff");
+    CHECK(int8.b8 && int8.b);
+    CHECK(!m.b8 && !none.b8);
+
     // Migration: both models take the old set, whatever is on disk (the first config read runs before the
     // OptiScaler folder is known, so there is nothing to look at)
     Pair out;

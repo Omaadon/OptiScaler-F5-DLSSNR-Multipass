@@ -217,8 +217,62 @@ int main()
         CHECK(ModelBLine("int8_set3.bin") ==
               "Preset B runs the DLL's own kernels: int8_set3.bin is missing or damaged. Copy the nr_kernels folder "
               "again");
-        CHECK(WeightsBLine("INT8 (RTX 30+)") ==
-              "Preset B weights set not used with INT8 (RTX 30+): its own weights run");
+        // the Preset B weights set on an INT8 set: which file, one sentence per state, the numbers
+        {
+            CHECK(Int8WeightsFile(0x00ABCDEFu, ".diff") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.diff");
+            CHECK(Int8WeightsFile(0x00ABCDEFu, ".txt") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt");
+            const std::string diff = "weights_cc_small_int8.00abcdef.DIFF", txt = "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt";
+            CHECK(FindInt8Files({}, 0xABCDEF) == Int8Files::None);
+            CHECK(FindInt8Files({ "WEIGHTS_CC_SMALL_FP8.00ABCDEF.diff" }, 0xABCDEF) == Int8Files::None);
+            CHECK(FindInt8Files({ "readme.txt", diff, txt }, 0xABCDEF) == Int8Files::Found);
+            CHECK(FindInt8Files({ diff }, 0xABCDEF) == Int8Files::Incomplete);
+            CHECK(FindInt8Files({ txt }, 0xABCDEF) == Int8Files::Incomplete);
+            CHECK(FindInt8Files({ diff, txt }, 0xABCDEE) == Int8Files::OtherStock);
+
+            const std::string own = "launch a 0 10\r\nlaunch b 10 20\r\nblendweight 3A00\r\n";
+            CHECK(RecordsListFits(own, own));
+            CHECK(RecordsListFits("launch a  0 10\nlaunch b 10 20\nblendweight 1", own)); // other blend weight
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\n", own));              // none
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\nblendweight 12345\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\nblendweight zz\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nblendweight 3A00\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 24\nblendweight 3A00\n", own));
+            CHECK(!RecordsListFits("", own) && !RecordsListFits("blendweight 3A00\n", "blendweight 3A00\n"));
+
+            const std::string set = "INT8 (RTX 30+)";
+            const std::string runsOwn = " The kernel set's own weights run.";
+            using S = WeightsBState;
+            CHECK(WeightsBLine(S::Stock, set).empty());
+            CHECK(WeightsBLine(S::InUse, set) == "Runs on INT8 (RTX 30+) with this set's INT8 file.");
+            CHECK(WeightsBLine(S::Reading, set) == "Reading the INT8 file...");
+            CHECK(WeightsBLine(S::NoInt8File, set) ==
+                  "Not used with INT8 (RTX 30+): this weights set has no INT8 file." + runsOwn);
+            CHECK(WeightsBLine(S::OtherStock, set) ==
+                  "Not used with INT8 (RTX 30+): its INT8 file was made for another version of the kernel set." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::Damaged, set) ==
+                  "Not used with INT8 (RTX 30+): the INT8 file is damaged. Copy the weights set again." + runsOwn);
+            CHECK(WeightsBLine(S::NoNumber, set) ==
+                  "Not used with INT8 (RTX 30+): too many weights sets tried this session. Restart the game to use "
+                  "this one.");
+            CHECK(WeightsBLine(S::CannotUnpack, set) ==
+                  "Not used with INT8 (RTX 30+): the INT8 file could not be unpacked (disk full or folder read-only)." +
+                      runsOwn);
+            for (const S s : { S::Stock, S::InUse, S::Reading })
+                CHECK(!WeightsBWarns(s) && !WeightsBRetry(s));
+            for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack })
+                CHECK(WeightsBWarns(s) && WeightsBRetry(s) == (s != S::NoNumber));
+
+            WeightsBNumbers numbers;
+            CHECK(numbers.Assign(set, 3, "one") == 1 && numbers.Assign(set, 3, "two") == 2);
+            CHECK(numbers.Assign(set, 3, "one") == 1); // the same records keep their number
+            CHECK(numbers.Assign(set, 3, "three") == 4); // never the kernel set's own
+            CHECK(numbers.Assign(set, 3, "four", 7) == 7); // the number the cache has, when free
+            CHECK(numbers.Assign(set, 3, "five", 7) == 5 && numbers.Assign(set, 3, "six", 3) == 6);
+            CHECK(numbers.Assign(set, 3, "seven") == 0);                             // none left
+            CHECK(numbers.Assign(set, 3, "two") == 2);                               // ... the known ones still run
+            CHECK(numbers.Assign("INT8 (RTX 20)", 3, "seven") == 1);                 // another set, another plugin
+        }
         // the status when no pass is on the engine names the passes it could have run
         EngineInput idle;
         idle.kind = Kind::Int8;

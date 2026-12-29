@@ -801,6 +801,31 @@ int main()
             CHECK(!r.HoldCreateExtraPass(a, dev, 2, t0 + seconds(10)));
             CHECK(r.HoldCreateExtraPass(&notOurs, dev, 2, t0 + seconds(10)));
         }
+        // The player's weights set for Model B: another folder and number together. The next create reads it, the Model A
+        // pass never waits for it, and the way back to the set's own records is the same
+        {
+            Router s;
+            s.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+            s.SetWatcher(Watcher, AddRef);
+            s.SetPlugin(make(true));
+            s.SetState(true, true, L"C:/pack/int8");
+            s.SetWeights(1);
+            const auto t = steady_clock::time_point(seconds(500));
+            void* passA = CreateOn(s, 1, dev);
+            s.SetModelB(true, L"C:/set/modelB", 3);
+            void* own = CreateOn(s, 2, dev);
+            CHECK(configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            s.SetModelB(true, L"C:/cache/modelB_1", 1);
+            CHECK(s.HoldCreate(dev, 2, t) && !s.HoldCreate(dev, 1, t));
+            void* chosen = CreateOn(s, 2, dev);
+            CHECK(s.Owns(chosen) && configuredB.back().first == L"C:/cache/modelB_1" && configuredB.back().second == 1);
+            CHECK(Eval(s, passA) == 1 && Eval(s, chosen) == 1);
+            s.SetModelB(true, L"C:/set/modelB", 3);
+            void* back = CreateOn(s, 2, dev);
+            CHECK(s.Owns(back) && configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            for (void* f : { passA, own, chosen, back })
+                s.Release(f);
+        }
         // Several passes at once (pass 1 on Preset B, pass 2 on Preset A with changed Model A weights): the wait is for
         // any of them, one clock, and never longer than the one limit
         r.SetModelB(true, L"C:/set/modelB", 3);

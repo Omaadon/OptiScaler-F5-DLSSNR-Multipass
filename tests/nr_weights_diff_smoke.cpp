@@ -221,6 +221,17 @@ int main()
         DlssNr::WeightsRules::NoteFile(m, "WEIGHTS_CC_SMALL_FP8.B363EDC9.BIN");
         CHECK(m.bBin);
     }
+    // a file for the INT8 engine's records is the same format under another name: taken against the records it was made
+    // for, refused against the DLL's (another size, another CRC)
+    {
+        const Case int8 = Make(256000, true);
+        CHECK(CheckHeader(int8.file.data(), int8.file.size(), int8.stock.size(), int8.stockCrc) == Status::Ok);
+        CHECK(int8.file.size() <= MaxFileSize(int8.stock.size()));
+        CHECK(Run(int8, int8.file, WindowsUnpack, out) == Status::Ok && out == int8.full);
+        CHECK(CheckHeader(int8.file.data(), int8.file.size(), 300000, int8.stockCrc) == Status::WrongFullSize);
+        CHECK(CheckHeader(int8.file.data(), int8.file.size(), int8.stock.size(), int8.stockCrc ^ 1) ==
+              Status::WrongStockCrc);
+    }
     // the words: every failure has one, in use / not read yet has none, and each status maps to its own kind
     {
         using K = DlssNr::WeightsOutcome::Kind;
