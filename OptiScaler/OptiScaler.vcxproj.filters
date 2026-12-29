@@ -662,6 +662,15 @@
     <ClInclude Include="native\DepthResolveDx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="native\DescriptorTrackerDx12.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="native\Fsr1Pass.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="native\Fsr1Signature.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\DepthSnapshotDx12.h">
       <Filter>Header Files</Filter>
     </ClInclude>
