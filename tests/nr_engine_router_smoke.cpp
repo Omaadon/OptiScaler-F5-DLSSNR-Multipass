@@ -717,6 +717,7 @@ int main()
         static std::vector<int> presets;
         static std::vector<std::pair<std::wstring, int>> configuredB;
         static bool configureBFails = false;
+        static std::wstring failFolder; // only this Model B folder is refused
         static int configuredA = 0;
         struct B
         {
@@ -736,7 +737,7 @@ int main()
             static int ConfigureB(const wchar_t* dir, int weights)
             {
                 configuredB.emplace_back(dir, weights);
-                return configureBFails ? 0 : 1;
+                return configureBFails || (!failFolder.empty() && dir == failFolder) ? 0 : 1;
             }
         };
         const auto make = [](bool withB)
@@ -800,6 +801,90 @@ int main()
             int notOurs = 0;
             CHECK(!r.HoldCreateExtraPass(a, dev, 2, t0 + seconds(10)));
             CHECK(r.HoldCreateExtraPass(&notOurs, dev, 2, t0 + seconds(10)));
+        }
+        // The player's weights set for Model B: another folder and number together. The next create reads it, the Model A
+        // pass never waits for it, and the way back to the set's own records is the same
+        {
+            Router s;
+            s.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+            s.SetWatcher(Watcher, AddRef);
+            s.SetPlugin(make(true));
+            s.SetState(true, true, L"C:/pack/int8");
+            s.SetWeights(1);
+            const auto t = steady_clock::time_point(seconds(500));
+            void* passA = CreateOn(s, 1, dev);
+            s.SetModelB(true, L"C:/set/modelB", 3);
+            void* own = CreateOn(s, 2, dev);
+            CHECK(configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            s.SetModelB(true, L"C:/cache/modelB_1", 1);
+            CHECK(s.HoldCreate(dev, 2, t) && !s.HoldCreate(dev, 1, t));
+            void* chosen = CreateOn(s, 2, dev);
+            CHECK(s.Owns(chosen) && configuredB.back().first == L"C:/cache/modelB_1" && configuredB.back().second == 1);
+            CHECK(Eval(s, passA) == 1 && Eval(s, chosen) == 1);
+            s.SetModelB(true, L"C:/set/modelB", 3);
+            void* back = CreateOn(s, 2, dev);
+            CHECK(s.Owns(back) && configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            for (void* f : { passA, own, chosen, back })
+                s.Release(f);
+
+            // Records the plugin refuses: the set's own take over in the same call, once, and Model A sees nothing of it
+            const int fwd = g_fwdCreates;
+            failFolder = L"C:/cache/modelB_2";
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            CHECK(!s.ModelBFellBack());
+            size_t asked = configuredB.size();
+            void* fell = CreateOn(s, 2, dev);
+            CHECK(s.Owns(fell) && configuredB.size() == asked + 2 && configuredB[asked].first == failFolder &&
+                  configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            CHECK(s.ModelBFellBack() && s.ModelBReady() && !s.ModelBFailed());
+            CHECK(!s.FailedEarlier() && g_fwdCreates == fwd && s.PassRunsOnEngine(1) && s.PassRunsOnEngine(2));
+            void* again = CreateOn(s, 2, dev); // the refused ones are not asked for again
+            CHECK(s.Owns(again) && configuredB.back().first == L"C:/set/modelB");
+            // the set's own fail too: the DLL, as without a weights set
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            CHECK(!s.ModelBFellBack());
+            configureBFails = true;
+            asked = configuredB.size();
+            void* dll = CreateOn(s, 2, dev);
+            CHECK(!s.Owns(dll) && configuredB.size() == asked + 2 && g_fwdCreates == fwd + 1 && s.ModelBFailed() &&
+                  !s.FailedEarlier() && s.PassRunsOnEngine(1));
+            configureBFails = false;
+            failFolder.clear();
+            for (void* f : { fell, again, dll })
+                s.Release(f);
+        }
+        // The same on a device that has no weights yet: both numbers are noted (the refused records may be there), so the
+        // next create waits for a third set only, and what the refused create left behind is set aside at once
+        {
+            Router s;
+            s.SetForwarder({ FwdCreate, FwdEval, FwdRelease, nullptr });
+            s.SetWatcher(Watcher, AddRef);
+            Plugin p = make(true);
+            CHECK(p.holdsWeights);
+            s.SetPlugin(p);
+            s.SetState(true, true, L"C:/pack/int8");
+            s.SetWeights(1);
+            failFolder = L"C:/cache/modelB_2";
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            PluginStub<1>::ticket = 21;
+            PluginStub<1>::retireCalls = 0;
+            void* fell = CreateOn(s, 2, dev);
+            PluginStub<1>::ticket = 0;
+            failFolder.clear();
+            CHECK(s.Owns(fell) && s.ModelBFellBack());
+            // one for the refused try, one for the create that worked
+            const auto retired = s.TakeRetired();
+            CHECK(PluginStub<1>::retireCalls == 2 && retired.size() == 2 && retired[0].device == dev);
+            const auto t = steady_clock::time_point(seconds(700));
+            CHECK(!s.HoldCreate(dev, 2, t));
+            s.SetModelB(true, L"C:/cache/modelB_4", 4);
+            CHECK(s.HoldCreate(dev, 2, t));
+            s.Release(fell);
+            const auto devices = s.TakeDevices();
+            CHECK(devices.size() == 1);
+            for (const auto& d : devices)
+                s.DeviceReleased(d);
+            CHECK(!s.HoldCreate(dev, 2, t));
         }
         // Several passes at once (pass 1 on Preset B, pass 2 on Preset A with changed Model A weights): the wait is for
         // any of them, one clock, and never longer than the one limit

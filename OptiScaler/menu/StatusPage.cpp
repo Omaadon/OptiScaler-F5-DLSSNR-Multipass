@@ -374,11 +374,13 @@ void RenderFork(Config* config, float menuResScale)
                 const auto setB = config->DlssNrWeightsSetB.value_or_default();
                 const auto kindA = DlssNr::Weights::Outcome(true, setA);
                 const auto kindB = DlssNr::Weights::Outcome(false, setB);
+                const bool notInUseB = summary.weightsBOnDll && DlssNr::WeightsOutcome::NotInUse(kindB);
                 Row("  Model",
                     NrModelText(config->DlssNrPreset.value_or_default(), setA, setB,
                                 DlssNr::WeightsOutcome::NotInUse(kindA) ? DlssNr::WeightsOutcome::ShortText(kindA) : "",
-                                DlssNr::WeightsOutcome::NotInUse(kindB) ? DlssNr::WeightsOutcome::ShortText(kindB)
-                                                                        : ""));
+                                notInUseB ? DlssNr::WeightsOutcome::ShortText(kindB) : summary.weightsBNotInUse));
+                if (!summary.weightsB.empty())
+                    Row("  Preset B weights", summary.weightsB);
                 Row("  Passes", NrPassesText(config->DlssNrPasses.value_or_default(),
                                              config->DlssNrWorkingScale.value_or_default()));
                 Row("  Pass at", NrPlacementText(config->DlssNrFinishedPicture.value_or_default(),

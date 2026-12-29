@@ -5,9 +5,12 @@
 // tells the router (DlssNr_EngineRouter.h) it may run. A set either holds its files (a folder named like its kind) or
 // says files_from=<folder>: the files are then in that folder of the OptiScaler folder, put there by the player, and
 // only the plugin and set.txt are the set's. Every set folder has its own copy of the plugin, and a loaded plugin stays
-// loaded: the router keeps which plugin made which feature. The rules are in DlssNr_EngineRules.h; nothing here touches
-// the render path.
+// loaded: the router keeps which plugin made which feature. A Preset B weights set ([DlssNr] WeightsSetB) with a file
+// for an INT8 set is unpacked and checked too (DlssNr_EngineWeightsB.h), on a worker of its own once the engine set is
+// ready: both models run as they are (Model B on the set's own records at first) until it is. The rules are in
+// DlssNr_EngineRules.h; nothing here touches the render path.
 #include "DlssNr_EngineRouter.h"
+#include "DlssNr_EngineWeightsB.h"
 
 #ifndef NR_ENGINE_HOST_TEST
 #include <Config.h> // the log macros and the Windows types; tests/nr_engine_state_smoke.cpp brings its own
@@ -55,6 +58,23 @@ struct State
     std::string damagedB;
     bool modelBOld = false; // the plugin has no Model B export (not damage: copying the folder again is the way out)
     bool modelBOk = false;
+    // [DlssNr] WeightsSetB as it was looked at (or is being), and what became of it: Model B runs that set's records
+    // or, in every other state, the set's own
+    EngineWeightsB::Choice weightsB;
+    EngineRules::WeightsBState weightsBState = EngineRules::WeightsBState::Stock;
+    std::string weightsBKey;              // the records in use, for the rebuild key ("" = the set's own)
+    std::shared_ptr<void> weightsBHold;   // ... kept from being deleted
+    std::string weightsBSaid;             // the last fault that was logged (a second look at the same one is silent)
+    std::atomic<bool> readingB { false }; // there is an INT8 file, and it is being read
+    // Only that choice moved: it is prepared here while the engine runs on, and taken over by the next OnLatch
+    std::thread workerB;
+    std::atomic<bool> cancelB { false };
+    std::atomic<bool> doneB { false }; // resultB is written (by the worker, before this) and may be taken
+    EngineWeightsB::Result resultB;
+    bool preparingB = false;
+    bool droppedB = false;    // what was prepared for weightsB was thrown away: it has to be looked at again
+    bool wantedB = false;     // a pass runs Model B on the engine: otherwise the choice is not looked at
+    EngineWeightsB::Job jobB; // what every preparation for the latched set is given, without the choice
     bool dllHasSmall = false; // the model DLL is known to have the small network (SetModelDll)
     std::string filesRefusal; // the files_from folder is missing or another version (EngineRules::FilesFromLine)
     bool dllFailed = false;
@@ -79,6 +99,13 @@ inline EngineRules::VerifiedSets& Verified()
     return *sets;
 }
 
+// The weights numbers Model B's records got this session. Only the check's worker thread uses them, one at a time.
+inline EngineRules::WeightsBNumbers& WeightsBNumbers()
+{
+    static auto* numbers = new EngineRules::WeightsBNumbers;
+    return *numbers;
+}
+
 // The log prefix names the kind of the set that is latched (a plugin's own lines come from its thread of the render
 // path)
 inline std::atomic<int>& LatchedKind()
@@ -101,6 +128,58 @@ inline LoaderFn& TestLoader()
     return fn;
 }
 
+// Test hook: stands in for the Windows unpacker
+inline WeightsDiff::Unpack& TestUnpack()
+{
+    static WeightsDiff::Unpack fn;
+    return fn;
+}
+inline WeightsDiff::Unpack Unpacker()
+{
+    return TestUnpack() ? TestUnpack() : WeightsDiff::Unpack(WeightsDiff::UnpackLzms);
+}
+
+// Not under s.mutex. The unpacking itself is let go of, so this does not wait for it (EngineWeightsB::RunUnpacking).
+inline void StopWorkerB(State& s)
+{
+    s.cancelB = true;
+    if (s.workerB.joinable())
+        s.workerB.join();
+    s.cancelB = false;
+    s.doneB = false;
+    s.readingB = false;
+    s.resultB = {};
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.preparingB = false;
+}
+
+// Under s.mutex, the engine set verified and its Model B fine: what became of the Preset B weights set, for the router,
+// the key and the log
+inline void TakeWeightsB(State& s, const EngineWeightsB::Job& job, EngineWeightsB::Result result)
+{
+    const char* label = EngineRules::KindLabel(s.manifest.kind);
+    const bool use = result.state == EngineRules::WeightsBState::InUse;
+    const std::wstring own = job.ownDir.wstring();
+    const std::string keyBefore = s.weightsBKey;
+    if (use)
+        Route().SetModelB(true, result.folder.wstring(), result.number, own, job.stockNumber);
+    else
+        Route().SetModelB(true, own, job.stockNumber);
+    s.weightsBState = result.state;
+    s.weightsBKey = use ? "|w" + std::to_string(result.number) + ":" + EngineRules::Hex8(result.crc) + "." +
+                              EngineRules::Hex8(result.listCrc)
+                        : std::string();
+    s.weightsBHold = std::move(result.hold);
+    const std::string line = EngineRules::WeightsBLine(result.state, job.kernelSet);
+    const std::string said = use || line.empty() ? std::string() : job.choice.name + "|" + line + "|" + result.detail;
+    if (use && s.weightsBKey != keyBefore) // (picked again and still the same file: nothing to say)
+        LOG_INFO("{} engine: Preset B weights '{}': {} ({}, weights number {}, {})", label, job.choice.name, line,
+                 result.detail, result.number, result.unpacked ? "unpacked now" : "from the cache");
+    else if (!said.empty() && said != s.weightsBSaid)
+        LOG_WARN("{} engine: Preset B weights '{}': {} ({})", label, job.choice.name, line, result.detail);
+    s.weightsBSaid = said;
+}
+
 inline void StopWorker(State& s)
 {
     s.cancel = true;
@@ -121,8 +200,6 @@ struct Job
     // Model B: its files are in the set's own folder (not filesRoot), checked apart from Model A's
     std::filesystem::path setDir;
     std::vector<EngineRules::File> filesB;
-    std::wstring packDirB;
-    int weightsB = 0;
     std::string stampB;
 };
 
@@ -275,8 +352,6 @@ inline void Verify(State* s, Job job)
     {
         Route().SetPlugin(plugin);
         Route().SetState(true, true, job.packDir);
-        if (s->modelBOk)
-            Route().SetModelB(true, job.packDirB, job.weightsB);
         LOG_INFO("{} engine: files checked ({} files), plugin loaded", label, job.files.size());
         if (s->modelBOk)
             LOG_INFO("{} engine: Model B files checked ({} files), Preset B runs on this set", label,
@@ -285,6 +360,8 @@ inline void Verify(State* s, Job job)
             LOG_ERROR("{} engine: {} is missing or damaged; Preset B runs the DLL's own kernels", label, damagedB);
         else if (modelBOld)
             LOG_ERROR("{} engine: {} is too old for Model B; Preset B runs the DLL's own kernels", label, manifest.dll);
+        if (s->modelBOk)
+            TakeWeightsB(*s, s->jobB, {}); // the set's own; the player's weights set is LookAtWeightsB's
     }
     else
     {
@@ -313,27 +390,113 @@ inline void SetDriverQuery(void* query)
     s.driverQuery = query;
 }
 
+// The player picked the Preset B weights set again, or flipped the Neural Rendering switch: the next OnLatch with a
+// pass that runs Model B looks at that file again. It may have been put right, or be a newer one than the one that
+// runs; the same file gives the same key, so nothing is built again. The engine set itself is not checked again for it.
+inline std::atomic<bool>& RetryBRequested()
+{
+    static std::atomic<bool> wanted { false };
+    return wanted;
+}
+inline void RequestRetryB() { RetryBRequested().store(true); }
+
+// The engine set is as it was: what the Preset B weights set needs. Never marks the engine as being checked, so every
+// pass runs on. Under s.life.
+inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool wanted)
+{
+    // One the player has moved on from goes at once, whether or not a pass runs Model B: a result that is ready holds
+    // its file open
+    if (s.preparingB && s.weightsB != choice)
+    {
+        StopWorkerB(s);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.droppedB = true;
+    }
+    // The worker is at its end: this does not wait. While no pass runs Model B the result stays where it is: taking it
+    // would build the Model A passes again for nothing.
+    if (s.doneB && wanted)
+    {
+        if (s.workerB.joinable())
+            s.workerB.join();
+        s.doneB = false;
+        s.readingB = false;
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.preparingB = false;
+        EngineWeightsB::Job job = s.jobB;
+        job.choice = s.weightsB;
+        TakeWeightsB(s, job, std::move(s.resultB));
+        s.resultB = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.wantedB = wanted;
+        // A request to look again waits until a look is possible, and for the end of the one that is running: that one
+        // may have read the file before the player put another there
+        if (!wanted || !s.verified || !s.modelBOk || s.preparingB)
+            return;
+        const bool again = RetryBRequested().exchange(false);
+        const bool canChange = s.weightsBState == EngineRules::WeightsBState::InUse ||
+                               EngineRules::WeightsBRetry(s.weightsBState) || Route().ModelBFellBack();
+        if (!s.droppedB && s.weightsB == choice && (!again || !canChange))
+            return;
+    }
+    StopWorkerB(s); // (nothing is being prepared: its thread is let go of)
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.droppedB = false;
+    if (choice.name.empty()) // back to the set's own: nothing to read
+    {
+        s.weightsB = choice;
+        TakeWeightsB(s, s.jobB, {});
+        return;
+    }
+    s.weightsB = choice;
+    s.preparingB = true;
+    EngineWeightsB::Job job = s.jobB;
+    job.choice = choice;
+    s.workerB = std::thread(
+        [&s, job]
+        {
+            s.resultB = EngineWeightsB::Prepare(job, WeightsBNumbers(), Verified(), s.cancelB, Unpacker());
+            s.doneB = true;
+        });
+}
+
 // The latched set moved, or the Preset A weights name now means another weights number (the files of the new weights
-// are checked before the next create), or the player asked to try again (`again`). `latched` is the effective folder
-// name, empty for Base; `root` is OptiScaler\nr_kernels. Called on the render thread wherever the latch is looked at.
+// are checked before the next create), or the player asked to try again (`again`): the whole check. A Preset B weights
+// set that moved alone is LookAtWeightsB's; `wantsB` says whether a pass runs Model B on the engine at all. `latched`
+// is the effective folder name, empty for Base; `root` is OptiScaler\nr_kernels. Called on the render thread wherever
+// the latch is looked at.
 inline void OnLatch(const std::string& latched, const std::filesystem::path& root,
-                    const std::string& weightsName = std::string(), bool again = false)
+                    const std::string& weightsName = std::string(), bool again = false,
+                    const EngineWeightsB::Choice& weightsB = {}, bool wantsB = true)
 {
     State& s = S();
     std::lock_guard<std::mutex> life(s.life);
+    bool moved = true;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!again && s.seen && s.seenName == latched)
         {
             // Nothing moved, unless the weights name now means other weights (the same list, other files)
-            if (s.name.empty() || !s.manifestOk ||
-                EngineRules::WeightsNumber(s.manifest, weightsName) == s.weightsNumber)
+            moved = !s.name.empty() && s.manifestOk &&
+                    EngineRules::WeightsNumber(s.manifest, weightsName) != s.weightsNumber;
+            // (the check on its worker is given the choice and ends by itself)
+            if (!moved && (s.name.empty() || s.checking || !s.manifest.hasModelB))
                 return;
         }
-        s.seen = true;
-        s.seenName = latched;
+        if (moved)
+        {
+            s.seen = true;
+            s.seenName = latched;
+        }
+    }
+    if (!moved)
+    {
+        LookAtWeightsB(s, weightsB, wantsB);
+        return;
     }
     StopWorker(s);
+    StopWorkerB(s);
     Job job;
     bool inlineNow = false;
     {
@@ -352,6 +515,15 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         s.damagedB.clear();
         s.modelBOld = false;
         s.modelBOk = false;
+        // The weights set is not part of this check: LookAtWeightsB sees it as a new choice when the engine is ready
+        // and a pass runs Model B. A request to look at it again is answered by that too.
+        s.weightsB = {};
+        s.droppedB = false;
+        RetryBRequested() = false;
+        s.wantedB = wantsB;
+        s.weightsBState = EngineRules::WeightsBState::Stock;
+        s.weightsBKey.clear();
+        s.weightsBHold.reset();
         s.weightsNumber = -1;
         s.total = 0;
         s.checked = 0;
@@ -428,16 +600,25 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         {
             job.setDir = dir;
             job.filesB = s.manifest.filesB;
-            job.packDirB = (dir / L"modelB").wstring();
-            job.weightsB = s.manifest.modelB;
-            job.stampB = EngineRules::FolderStamp(dir, job.filesB, text, "b=" + std::to_string(job.weightsB));
+            job.stampB = EngineRules::FolderStamp(dir, job.filesB, text, "b=" + std::to_string(s.manifest.modelB));
             s.total += s.manifest.TotalBytesB();
+            s.jobB = {};
+            s.jobB.ownDir = dir / L"modelB";
+            s.jobB.cacheRoot = root / L"cache";
+            s.jobB.kernelSet = latched;
+            s.jobB.stockNumber = s.manifest.modelB;
+            // (a valid list always has it)
+            if (const auto* own =
+                    EngineRules::ListedB(s.manifest, EngineWeightsB::RecordsName(s.manifest.modelB, ".bin")))
+                s.jobB.stock = *own;
+            s.jobB.found = &s.readingB;
         }
         Route().SetState(true, false, job.packDir);
         s.checking = true;
         // Everything read before and the plugin loaded: nothing to wait for, so no pass runs on Base in between. Model
         // B's files count too: its stamp is only kept when they matched, so a damaged one is read on the worker (a
-        // 229 MB check on the render thread is a stall of a quarter of a second)
+        // 229 MB check on the render thread is a stall of a quarter of a second). A chosen Preset B weights set is
+        // never read here.
         inlineNow = Verified().Has(job.stamp) && (job.filesB.empty() || Verified().Has(job.stampB));
         if (!inlineNow)
             s.worker = std::thread(Verify, &s, job);
@@ -487,14 +668,16 @@ inline void Retry()
     State& s = S();
     std::string name, weights;
     std::filesystem::path root;
+    bool wantsB = true;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         name = s.name;
+        wantsB = s.wantedB;
         weights = s.weightsName;
         root = s.root;
     }
     if (!name.empty())
-        OnLatch(name, root, weights, true);
+        OnLatch(name, root, weights, true, {}, wantsB); // (the next look brings the Preset B weights set)
 }
 
 // A check cut short here is started again by the next look at the latched set
@@ -503,7 +686,9 @@ inline void Shutdown()
     State& s = S();
     std::lock_guard<std::mutex> life(s.life);
     StopWorker(s);
+    StopWorkerB(s);
     std::lock_guard<std::mutex> lock(s.mutex);
+    s.weightsBHold.reset();
     s.seen = false;
 }
 
@@ -531,7 +716,27 @@ inline std::string KeyPart()
         return "|e=1";
     if (Route().ModelBFailed())
         return "|e=1bf";
-    return s.dllHasSmall ? "|e=1bs" : "|e=1b";
+    // Other Model B records under the same weights set name (its file was put there later): another key too, and so is
+    // the set's own Model B in place of records that would not start
+    return (s.dllHasSmall ? "|e=1bs" : "|e=1b") + (Route().ModelBFellBack() ? "|wf" : s.weightsBKey);
+}
+
+// The Preset B weights set as the rebuild key names it: `setting`, or nothing when no pass of `presets` that uses it is
+// on the DLL. The engine's passes are named by the records they run (KeyPart), so a set that is being unpacked, or that
+// cannot be used, builds nothing again. A pass on the DLL reads the setting itself: another name is another build. So
+// the first such pass that is added while a set is chosen, and the last one that goes, builds every pass again once.
+inline std::string BuiltWeightsB(const std::string& setting, const std::vector<unsigned>& presets)
+{
+    State& s = S();
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (s.name.empty() || !s.verified || !s.modelBOk)
+            return setting;
+    }
+    for (const unsigned preset : presets)
+        if (preset != 1 && !Route().PassRunsOnEngine(preset))
+            return setting;
+    return {};
 }
 
 // Whether the engine runs passes now (what the surfaces and the page are made for)
@@ -567,6 +772,38 @@ inline void SetModelDll(bool hasSmall)
         s.dllHasSmall = hasSmall;
     }
     Route().SetDllSmall(hasSmall);
+}
+
+// What became of the Preset B weights set `current` (the setting) on the latched set. Stock = nothing to say about it:
+// none is chosen, the set does not run Model B, or the check has not looked at this one yet. Reading only once it is
+// known that there is a file: a check that reads Model A's files says nothing about it.
+inline EngineRules::WeightsBState WeightsBNow(const std::string& current)
+{
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (current.empty() || s.name.empty() || !s.manifestOk || !s.manifest.hasModelB || s.weightsB.name != current ||
+        s.droppedB)
+        return EngineRules::WeightsBState::Stock;
+    if (s.readingB)
+        return EngineRules::WeightsBState::Reading;
+    if (s.checking || s.preparingB || !s.modelBOk)
+        return EngineRules::WeightsBState::Stock;
+    return Route().ModelBFellBack() ? EngineRules::WeightsBState::CannotStart : s.weightsBState;
+}
+
+// The same with who runs Model B, for the menu and the Status page (EngineRules::UseOfModelB)
+inline EngineRules::ModelBFacts ModelBNow(const std::string& currentWeightsB)
+{
+    EngineRules::ModelBFacts f;
+    f.state = WeightsBNow(currentWeightsB);
+    f.dllSmall = Route().DllHasSmall();
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    f.kernelSet = s.name;
+    f.usable = EngineRules::ModelBUsable(!s.name.empty() && s.manifestOk && s.manifest.hasModelB,
+                                         !s.gpuRefusal.empty() || !s.filesRefusal.empty(), s.checking,
+                                         s.modelBOk && Route().WouldRun() && Route().ModelBReady());
+    return f;
 }
 
 // The kind of the latched engine set (Nvfp4 when none is latched), and its name for the player ("NVFP4")

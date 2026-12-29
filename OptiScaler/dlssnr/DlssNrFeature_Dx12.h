@@ -133,6 +133,9 @@ struct StatusSummary
     DlssNrNativeMode::Shown mode = DlssNrNativeMode::Shown::Off; // Optical F5Low's mode
     bool gameCallsUpscaler = false;                              // so Optical F5Low stands aside
     std::string backend;                                         // BackendName(): empty until the model is loaded
+    std::string weightsB;         // what an INT8 kernel set does with the Preset B weights set; empty = nothing to say
+    std::string weightsBNotInUse; // the same in a few words when they are not in use
+    bool weightsBOnDll = true; // false when that kernel set runs every pass on Preset B, so the DLL's outcome is stale
     std::string vulkanRoute; // the Vulkan route's row; empty where the route is not offered (not a Vulkan game, dxvk)
 };
 StatusSummary CurrentStatusSummary(::Config* config);

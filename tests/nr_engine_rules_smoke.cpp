@@ -217,8 +217,137 @@ int main()
         CHECK(ModelBLine("int8_set3.bin") ==
               "Preset B runs the DLL's own kernels: int8_set3.bin is missing or damaged. Copy the nr_kernels folder "
               "again");
-        CHECK(WeightsBLine("INT8 (RTX 30+)") ==
-              "Preset B weights set not used with INT8 (RTX 30+): its own weights run");
+        // the Preset B weights set on an INT8 set: which file, one sentence per state, the numbers
+        {
+            CHECK(Int8WeightsFile(0x00ABCDEFu, ".diff") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.diff");
+            CHECK(Int8WeightsFile(0x00ABCDEFu, ".txt") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt");
+            const std::string diff = "weights_cc_small_int8.00abcdef.DIFF", txt = "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt";
+            CHECK(FindInt8Files({}, 0xABCDEF) == Int8Files::None);
+            CHECK(FindInt8Files({ "WEIGHTS_CC_SMALL_FP8.00ABCDEF.diff" }, 0xABCDEF) == Int8Files::None);
+            CHECK(FindInt8Files({ "readme.txt", diff, txt }, 0xABCDEF) == Int8Files::Found);
+            CHECK(FindInt8Files({ diff }, 0xABCDEF) == Int8Files::Incomplete);
+            CHECK(FindInt8Files({ txt }, 0xABCDEF) == Int8Files::Incomplete);
+            CHECK(FindInt8Files({ diff, txt }, 0xABCDEE) == Int8Files::OtherStock);
+            // only a difference file is one: a plain .bin or a list alone is nothing the set could use
+            CHECK(FindInt8Files({ "WEIGHTS_CC_SMALL_INT8.00ABCDEF.bin", txt }, 0xABCDEE) == Int8Files::None);
+
+            const std::string own = "launch a 0 10\r\nlaunch b 10 20\r\nblendweight 3A00\r\n";
+            CHECK(RecordsListFits(own, own));
+            CHECK(RecordsListFits("launch a  0 10\nlaunch b 10 20\nblendweight 1", own)); // other blend weight
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\n", own));              // none
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\nblendweight 12345\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 20\nblendweight zz\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nblendweight 3A00\n", own));
+            CHECK(!RecordsListFits("launch a 0 10\nlaunch b 10 24\nblendweight 3A00\n", own));
+            CHECK(!RecordsListFits("", own) && !RecordsListFits("blendweight 3A00\n", "blendweight 3A00\n"));
+
+            const std::string set = "INT8 (RTX 30+)";
+            const std::string runsOwn = " The kernel set's own weights run.";
+            using S = WeightsBState;
+            CHECK(WeightsBLine(S::Stock, set).empty());
+            CHECK(WeightsBLine(S::InUse, set) == "Runs on INT8 (RTX 30+) with this set's INT8 file.");
+            CHECK(WeightsBLine(S::Reading, set) == "Reading the INT8 file...");
+            CHECK(WeightsBLine(S::NoInt8File, set) ==
+                  "Not used with INT8 (RTX 30+): this weights set has no INT8 file." + runsOwn);
+            CHECK(WeightsBLine(S::OtherStock, set) ==
+                  "Not used with INT8 (RTX 30+): its INT8 file was made for another version of the kernel set." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::Damaged, set) ==
+                  "Not used with INT8 (RTX 30+): the INT8 file is damaged. Copy the weights set again, then pick it again." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::NoNumber, set) ==
+                  "Not used with INT8 (RTX 30+): too many weights sets tried this session. Restart the game to use "
+                  "this one.");
+            CHECK(WeightsBLine(S::CannotUnpack, set) ==
+                  "Not used with INT8 (RTX 30+): the INT8 file could not be unpacked (not enough memory or disk space, or "
+                  "the folder is read-only)." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::CannotOpen, set) ==
+                  "Not used with INT8 (RTX 30+): the unpacked INT8 file could not be opened (another program may be "
+                  "using it)." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::Linked, set) ==
+                  "Not used with INT8 (RTX 30+): nr_kernels\\cache or this set's folder in it is a link. Replace the link "
+                  "with a real folder, then pick the set again." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::DamagedStays, set) ==
+                  "Not used with INT8 (RTX 30+): a damaged unpacked file in nr_kernels\\cache was left there because of "
+                  "a link. Delete that file, then pick the set again." +
+                      runsOwn);
+            CHECK(WeightsBLine(S::OwnUnreadable, set) ==
+                  "Not used with INT8 (RTX 30+): the kernel set's own Model B files could not be read. Copy the "
+                  "nr_kernels folder again.");
+            CHECK(WeightsBLine(S::CannotStart, set) ==
+                  "Not used with INT8 (RTX 30+): Model B did not start with the INT8 file." + runsOwn);
+            for (const S s : { S::Stock, S::InUse, S::Reading })
+                CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && *WeightsBShort(s) == 0);
+            for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
+                               S::Linked, S::DamagedStays, S::OwnUnreadable, S::CannotStart })
+                CHECK(WeightsBWarns(s) && *WeightsBShort(s) != 0 && WeightsBRetry(s) == (s != S::NoNumber));
+
+            // the presets of the passes that run, no more and in their order
+            const auto presetOf = [](unsigned pass) { return pass == 1 ? 2u : pass == 2 ? 0u : 1u; };
+            CHECK(PassPresets(0, presetOf).empty() && PassPresets(1, presetOf) == std::vector<unsigned> { 1 });
+            CHECK((PassPresets(4, presetOf) == std::vector<unsigned> { 1, 2, 0, 1 }));
+
+            WeightsBNumbers numbers;
+            CHECK(numbers.Assign(set, 3, "one") == 1 && numbers.Assign(set, 3, "two") == 2);
+            CHECK(numbers.Assign(set, 3, "one") == 1); // the same records keep their number
+            CHECK(numbers.Assign(set, 3, "three") == 4); // never the kernel set's own
+            CHECK(numbers.Assign(set, 3, "four", 7) == 7); // the number the cache has, when free
+            CHECK(numbers.Assign(set, 3, "five", 7) == 5 && numbers.Assign(set, 3, "six", 3) == 6);
+            CHECK(numbers.Assign(set, 3, "seven") == 0);                             // none left
+            CHECK(!numbers.HasRoom(set, 3, "seven") && numbers.HasRoom(set, 3, "two"));
+            WeightsBNumbers asked; // asking spends nothing
+            CHECK(asked.HasRoom(set, 3, "x") && asked.Assign(set, 3, "y") == 1);
+            CHECK(numbers.Assign(set, 3, "two") == 2);                               // ... the known ones still run
+            CHECK(numbers.Assign("INT8 (RTX 20)", 3, "seven") == 1);                 // another set, another plugin
+        }
+        // who runs the passes on Preset B, and what the menu and the Status page say about it
+        {
+            using S = WeightsBState;
+            const auto facts = [](bool usable, S state, bool small = false)
+            { return ModelBFacts { usable, small, state, "INT8 (RTX 30+)" }; };
+            // listed is not enough: a refused card or folder, a failed Model B
+            CHECK(ModelBUsable(true, false, false, true) && ModelBUsable(true, false, true, false));
+            CHECK(!ModelBUsable(false, false, true, true) && !ModelBUsable(true, true, true, true) &&
+                  !ModelBUsable(true, false, false, false));
+            CHECK(AnyPassWantsModelB({ 1, 2 }, false) && !AnyPassWantsModelB({ 1, 0, 3 }, false) &&
+                  AnyPassWantsModelB({ 0 }, true) && !AnyPassWantsModelB({}, true));
+
+            auto use = UseOfModelB({ 2 }, facts(true, S::InUse));
+            CHECK(use.onEngine && !use.onDll && !use.warns && use.notInUse.empty() && use.line.rfind("Runs on", 0) == 0);
+            use = UseOfModelB({ 1, 2 }, facts(true, S::Damaged));
+            CHECK(use.onEngine && !use.onDll && use.warns && use.notInUse == "INT8 file damaged" &&
+                  use.line == WeightsBLine(S::Damaged, "INT8 (RTX 30+)"));
+            use = UseOfModelB({ 2 }, facts(true, S::Reading));
+            CHECK(use.onEngine && !use.warns && use.line == "Reading the INT8 file..." && use.notInUse.empty());
+            use = UseOfModelB({ 2, 0 }, facts(true, S::NoInt8File)); // Default is on the DLL: the set runs there
+            CHECK(use.onEngine && use.onDll && use.warns && use.notInUse.empty());
+            use = UseOfModelB({ 2 }, facts(false, S::Stock)); // Model B is not the engine's: the DLL's file counts
+            CHECK(!use.onEngine && use.onDll && use.line.empty() && !use.warns);
+            use = UseOfModelB({ 1 }, facts(true, S::NoInt8File)); // no pass runs it
+            CHECK(!use.onEngine && !use.onDll && use.line.empty() && !use.warns && use.notInUse.empty());
+
+            DlssNr::WeightsRules::Models fp8, int8, both;
+            fp8.b = int8.b8 = both.b = both.b8 = true;
+            const auto suffix = [](const auto& m, bool engine, S s = S::Stock)
+            { return std::string(WeightsBSuffix(m, engine, s)); };
+            CHECK(suffix(fp8, true) == " (no INT8 file)" && suffix(int8, true).empty() && suffix(both, true).empty());
+            CHECK(suffix(fp8, false).empty() && suffix(int8, false) == " (no file for this model)");
+            // the entry follows the line under the list, whatever is in the folder by now
+            CHECK(suffix(fp8, true, S::InUse).empty() && suffix(int8, true, S::NoInt8File) == " (no INT8 file)");
+            CHECK(suffix(fp8, true, S::Damaged).empty());
+
+            // the forwarder's warning is about passes on the DLL
+            CHECK(!ForwarderLineCounts({ 2 }, false, true, true, facts(true, S::InUse)));
+            CHECK(!ForwarderLineCounts({ 1, 2 }, true, true, true, facts(true, S::InUse)));
+            CHECK(!ForwarderLineCounts({ 1, 2 }, false, true, false, facts(true, S::InUse))); // Preset A: no set chosen
+            CHECK(ForwarderLineCounts({ 1, 2 }, true, true, false, facts(true, S::InUse)));
+            CHECK(ForwarderLineCounts({ 2, 0 }, false, true, true, facts(true, S::InUse)));
+            CHECK(ForwarderLineCounts({ 2 }, false, true, true, facts(false, S::Stock)));
+            CHECK(ForwarderLineCounts({ 1 }, false, true, true, facts(true, S::Stock))); // as before: nothing uses it
+        }
         // the status when no pass is on the engine names the passes it could have run
         EngineInput idle;
         idle.kind = Kind::Int8;
