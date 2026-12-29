@@ -266,6 +266,10 @@ int main()
                   "Not used with INT8 (RTX 30+): the unpacked INT8 file could not be opened (another program may be "
                   "using it)." +
                       runsOwn);
+            CHECK(WeightsBLine(S::Linked, set) ==
+                  "Not used with INT8 (RTX 30+): nr_kernels\\cache or this set's folder in it is a link. Replace the link "
+                  "with a real folder, then pick the set again." +
+                      runsOwn);
             CHECK(WeightsBLine(S::OwnUnreadable, set) ==
                   "Not used with INT8 (RTX 30+): the kernel set's own Model B files could not be read. Copy the "
                   "nr_kernels folder again.");
@@ -274,8 +278,13 @@ int main()
             for (const S s : { S::Stock, S::InUse, S::Reading })
                 CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && *WeightsBShort(s) == 0);
             for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
-                               S::OwnUnreadable, S::CannotStart })
+                               S::Linked, S::OwnUnreadable, S::CannotStart })
                 CHECK(WeightsBWarns(s) && *WeightsBShort(s) != 0 && WeightsBRetry(s) == (s != S::NoNumber));
+
+            // the presets of the passes that run, no more and in their order
+            const auto presetOf = [](unsigned pass) { return pass == 1 ? 2u : pass == 2 ? 0u : 1u; };
+            CHECK(PassPresets(0, presetOf).empty() && PassPresets(1, presetOf) == std::vector<unsigned> { 1 });
+            CHECK((PassPresets(4, presetOf) == std::vector<unsigned> { 1, 2, 0, 1 }));
 
             WeightsBNumbers numbers;
             CHECK(numbers.Assign(set, 3, "one") == 1 && numbers.Assign(set, 3, "two") == 2);

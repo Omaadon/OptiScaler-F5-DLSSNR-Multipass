@@ -4888,5 +4888,7 @@
  "too many sets tried": "尝试的权重集过多",
  "kernel set unreadable": "无法读取内核集",
  "Not used with %s: the unpacked INT8 file could not be opened (another program may be using it). The kernel set's own weights run.": "未用于 %s：无法打开解包后的 INT8 文件（其他程序可能正在使用它）。运行内核集自己的权重。",
- "cannot open the INT8 file": "无法打开 INT8 文件"
+ "cannot open the INT8 file": "无法打开 INT8 文件",
+ "Not used with %s: nr_kernels\\cache or this set's folder in it is a link. Replace the link with a real folder, then pick the set again. The kernel set's own weights run.": "未用于 %s：nr_kernels\\cache 或其中此权重集的文件夹是一个链接。请将该链接替换为真实文件夹，然后再次选择此权重集。运行内核集自己的权重。",
+ "cache folder is a link": "缓存文件夹是链接"
 }

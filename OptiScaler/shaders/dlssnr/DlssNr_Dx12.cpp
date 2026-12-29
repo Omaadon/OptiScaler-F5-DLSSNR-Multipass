@@ -2784,10 +2784,7 @@ unsigned int RequestedPasses(const Config& cfg)
 
 std::vector<unsigned> RequestedPresets(const Config& cfg)
 {
-    std::vector<unsigned> presets;
-    for (unsigned pass = 0; pass < RequestedPasses(cfg); ++pass)
-        presets.push_back(PassPreset(cfg, pass));
-    return presets;
+    return DlssNr::EngineRules::PassPresets(RequestedPasses(cfg), [&](unsigned pass) { return PassPreset(cfg, pass); });
 }
 
 // The weights sets and the latched kernel set the current features are built with, as one rebuild key
@@ -5319,10 +5316,9 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
         // not stand in for a pass 2 on Preset A).
         {
             static bool holdLogged = false;
-            std::vector<int> presets;
-            for (unsigned int pass = 0; pass < requestedPasses; ++pass)
-                presets.push_back((int) PassPreset(cfg, pass));
-            if (DlssNr::Engine::Route().HoldCreateAny(device, presets))
+            const auto presets =
+                DlssNr::EngineRules::PassPresets(requestedPasses, [&](unsigned pass) { return PassPreset(cfg, pass); });
+            if (DlssNr::Engine::Route().HoldCreateAny(device, std::vector<int>(presets.begin(), presets.end())))
             {
                 if (!holdLogged)
                     LOG_INFO("DLSS-NR: waiting for the earlier {} weights to leave the GPU before the new ones load",

@@ -72,6 +72,7 @@ struct State
     std::atomic<bool> doneB { false }; // resultB is written (by the worker, before this) and may be taken
     EngineWeightsB::Result resultB;
     bool preparingB = false;
+    bool droppedB = false;    // what was prepared for weightsB was thrown away: it has to be looked at again
     bool wantedB = false;     // a pass runs Model B on the engine: otherwise the choice is not looked at
     EngineWeightsB::Job jobB; // what every preparation for the latched set is given, without the choice
     bool dllHasSmall = false; // the model DLL is known to have the small network (SetModelDll)
@@ -403,9 +404,17 @@ inline void RequestRetryB() { RetryBRequested().store(true); }
 // pass runs on. Under s.life.
 inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool wanted)
 {
-    // The worker is at its end: this does not wait. While no pass runs Model B the result stays where it is (taking it
-    // would build the Model A passes again for nothing), and one the player has moved on from is dropped below.
-    if (s.doneB && wanted && s.weightsB == choice)
+    // One the player has moved on from goes at once, whether or not a pass runs Model B: a result that is ready holds
+    // its file open
+    if (s.preparingB && s.weightsB != choice)
+    {
+        StopWorkerB(s);
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.droppedB = true;
+    }
+    // The worker is at its end: this does not wait. While no pass runs Model B the result stays where it is: taking it
+    // would build the Model A passes again for nothing.
+    if (s.doneB && wanted)
     {
         if (s.workerB.joinable())
             s.workerB.join();
@@ -423,16 +432,17 @@ inline void LookAtWeightsB(State& s, const EngineWeightsB::Choice& choice, bool 
         s.wantedB = wanted;
         // A request to look again waits until a look is possible, and for the end of the one that is running: that one
         // may have read the file before the player put another there
-        if (!wanted || !s.verified || !s.modelBOk || (s.preparingB && s.weightsB == choice))
+        if (!wanted || !s.verified || !s.modelBOk || s.preparingB)
             return;
         const bool again = RetryBRequested().exchange(false);
         const bool canChange = s.weightsBState == EngineRules::WeightsBState::InUse ||
                                EngineRules::WeightsBRetry(s.weightsBState) || Route().ModelBFellBack();
-        if (s.weightsB == choice && (!again || !canChange))
+        if (!s.droppedB && s.weightsB == choice && (!again || !canChange))
             return;
     }
-    StopWorkerB(s);
+    StopWorkerB(s); // (nothing is being prepared: its thread is let go of)
     std::lock_guard<std::mutex> lock(s.mutex);
+    s.droppedB = false;
     if (choice.name.empty()) // back to the set's own: nothing to read
     {
         s.weightsB = choice;
@@ -508,6 +518,7 @@ inline void OnLatch(const std::string& latched, const std::filesystem::path& roo
         // The weights set is not part of this check: LookAtWeightsB sees it as a new choice when the engine is ready
         // and a pass runs Model B. A request to look at it again is answered by that too.
         s.weightsB = {};
+        s.droppedB = false;
         RetryBRequested() = false;
         s.wantedB = wantsB;
         s.weightsBState = EngineRules::WeightsBState::Stock;
@@ -712,7 +723,8 @@ inline std::string KeyPart()
 
 // The Preset B weights set as the rebuild key names it: `setting`, or nothing when no pass of `presets` that uses it is
 // on the DLL. The engine's passes are named by the records they run (KeyPart), so a set that is being unpacked, or that
-// cannot be used, builds nothing again. A pass on the DLL reads the setting itself: another name is another build.
+// cannot be used, builds nothing again. A pass on the DLL reads the setting itself: another name is another build. So
+// the first such pass that is added while a set is chosen, and the last one that goes, builds every pass again once.
 inline std::string BuiltWeightsB(const std::string& setting, const std::vector<unsigned>& presets)
 {
     State& s = S();
@@ -769,7 +781,8 @@ inline EngineRules::WeightsBState WeightsBNow(const std::string& current)
 {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (current.empty() || s.name.empty() || !s.manifestOk || !s.manifest.hasModelB || s.weightsB.name != current)
+    if (current.empty() || s.name.empty() || !s.manifestOk || !s.manifest.hasModelB || s.weightsB.name != current ||
+        s.droppedB)
         return EngineRules::WeightsBState::Stock;
     if (s.readingB)
         return EngineRules::WeightsBState::Reading;

@@ -793,6 +793,16 @@ inline bool AnyPassUsesEngine(bool engineSetLatched, bool engineReady, unsigned 
     return false;
 }
 
+// The presets of the first `passes` passes, in their order. One list for everything that asks what a frame's passes run
+// on: the rebuild key, the look at the Preset B weights set and the wait for old weights to leave the GPU.
+template <class PresetFn> inline std::vector<unsigned> PassPresets(unsigned passes, PresetFn presetOf)
+{
+    std::vector<unsigned> presets;
+    for (unsigned pass = 0; pass < passes; ++pass)
+        presets.push_back((unsigned) presetOf(pass));
+    return presets;
+}
+
 inline std::string PresetName(unsigned preset)
 {
     if (preset == 0)
@@ -973,6 +983,7 @@ enum class WeightsBState
     NoNumber,      // no weights number of the plugin is free any more this session
     CannotUnpack,  // the unpacked records could not be made or written
     CannotOpen,    // they are there and good, but another program keeps them from being opened
+    Linked,        // the folder they belong in is a link, or a damaged one stays there because the cache is a link
     OwnUnreadable, // the kernel set's own Model B files could not be read, which the difference is against
     CannotStart    // the plugin could not start Model B with them
 };
@@ -1013,6 +1024,11 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
                own;
     case WeightsBState::CannotOpen:
         return notUsed + "the unpacked INT8 file could not be opened (another program may be using it)." + own;
+    case WeightsBState::Linked:
+        return notUsed +
+               "nr_kernels\\cache or this set's folder in it is a link. Replace the link with a real folder, then pick "
+               "the set again." +
+               own;
     case WeightsBState::OwnUnreadable:
         return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
     case WeightsBState::CannotStart:
@@ -1038,6 +1054,8 @@ inline const char* WeightsBShort(WeightsBState s)
         return "cannot unpack";
     case WeightsBState::CannotOpen:
         return "cannot open the INT8 file";
+    case WeightsBState::Linked:
+        return "cache folder is a link";
     case WeightsBState::OwnUnreadable:
         return "kernel set unreadable";
     case WeightsBState::CannotStart:

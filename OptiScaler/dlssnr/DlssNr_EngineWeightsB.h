@@ -17,7 +17,9 @@
 // them (HoldRecords): Windows then refuses to let another process, or this one, take that name away. Another name of
 // the same file (the hard link of another number) can still go; the held one keeps the content.
 //
-// Clean-up deletes by fixed names only, in folders this file made (IsCacheFolder), and never through a link.
+// Files are deleted by fixed names only, in folders this file made (IsCacheFolder), and never through a link. A set's
+// own folder that is a link is not used at all. A cache folder that is itself a link is used, but nothing in it is
+// deleted: not the unpacked records of older sets, and not damaged ones, which then stay in the way (Linked).
 
 #include "DlssNr_EngineRules.h"
 #include "DlssNr_WeightsUnpack.h"
@@ -94,11 +96,22 @@ inline std::shared_ptr<void> HoldRecords(const std::filesystem::path& file, cons
     return nullptr;
 }
 
-// The entry itself is a junction, a symbolic link or a mount point (the attribute of the entry, not of its target)
+// A tag that stands for another place (a symbolic link, a junction, a mount point). Cloud-synced, compressed and
+// deduplicated files and folders carry other tags: those are the real ones.
+inline bool IsLinkTag(DWORD tag) { return IsReparseTagNameSurrogate(tag); }
+
+// The entry itself is a link (asked of the entry, not of its target)
 inline bool IsLink(const std::filesystem::path& path)
 {
     const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return false;
+    WIN32_FIND_DATAW entry {};
+    const HANDLE find = FindFirstFileW(path.c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE)
+        return true; // nobody knows what it is: left alone
+    FindClose(find);
+    return (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && IsLinkTag(entry.dwReserved0);
 }
 
 // A folder this file made: modelB_<8 hex>_<8 hex>, with or without _<8 hex>, a real folder in a real cache folder. The
@@ -464,7 +477,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         "modelB_" + EngineRules::Hex8(result.crc) + "_" + EngineRules::Hex8(result.listCrc) + "_" + planCrc;
     const fs::path dir = job.cacheRoot / folderName;
     if (IsLink(dir)) // somebody else's folder: nothing is written or replaced in it
-        return end(State::CannotUnpack, EngineRules::PathText(dir) + " is a link");
+        return end(State::Linked, EngineRules::PathText(dir) + " is a link");
     const auto entryFor = [&](int number)
     { return EngineRules::File { RecordsName(number, ".bin"), job.stock.size, result.crc, {} }; };
     const auto stampFor = [&](int number) { return EngineRules::FolderStamp(dir, { entryFor(number) }, folderName); };
@@ -483,6 +496,7 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     // Unpacked before? Any number's file will do: the content decides. Held from before the look at it, so no other
     // game tidies it away in between.
     int cached = 0;
+    std::string stays; // a damaged one that may not be deleted
     std::shared_ptr<void> cachedHold;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax && cached == 0; ++n)
     {
@@ -499,9 +513,16 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
             cachedHold.reset();
         if (cancel)
             return end(State::Reading, {});
-        if (there && cached == 0)
-            RemoveFile(file); // damaged: of no use to anybody
+        if (there && cached == 0) // damaged: of no use to anybody
+        {
+            if (IsCacheFolder(dir))
+                RemoveFile(file);
+            else
+                stays = EngineRules::PathText(file);
+        }
     }
+    if (cached == 0 && !stays.empty())
+        return end(State::Linked, stays + " is damaged, and stays because the cache folder is a link");
     if (!numbers.HasRoom(job.kernelSet, job.stockNumber, folderName))
         return end(State::NoNumber, "all weights numbers are taken");
 
@@ -529,12 +550,15 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         }
     }
 
+    // Looked at again: the unpacking took seconds, in which somebody may have put a link there
+    fs::create_directories(dir, ec);
+    if (IsLink(dir))
+        return end(State::Linked, EngineRules::PathText(dir) + " is a link");
     // The records are good: now they get their number, and a file under it
     result.number = numbers.Assign(job.kernelSet, job.stockNumber, folderName, cached);
     const fs::path records = dir / RecordsName(result.number, ".bin");
     const std::string madeForText = job.choice.name + "\n" + EngineRules::Hex8(job.stock.crc) + "\n" + planCrc + "\n";
     const Bytes madeFor(madeForText.begin(), madeForText.end());
-    fs::create_directories(dir, ec);
     RemoveLeftovers(dir);
     // First of all, so a game closed half way through does not leave records nothing would ever remove
     if (!fs::exists(dir / kMadeFor, ec))
@@ -577,7 +601,9 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
     if (!WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||
         !WriteWhenOther(dir / "modelB_i8.plan", plan, cancel))
         return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
-    fs::last_write_time(dir / kMadeFor, fs::file_time_type::clock::now(), ec); // used now
+    // Used now (on a link the time would be its target's)
+    if (!IsLink(dir / kMadeFor))
+        fs::last_write_time(dir / kMadeFor, fs::file_time_type::clock::now(), ec);
     RemoveOlder(job.cacheRoot, dir, madeFor, cancel);
     RemoveUnused(job.cacheRoot, dir);
     verified.Add(stampFor(result.number));

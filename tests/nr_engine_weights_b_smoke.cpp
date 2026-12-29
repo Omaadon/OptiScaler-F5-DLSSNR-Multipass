@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <compressapi.h>
+#include <winioctl.h>
 
 #define NR_ENGINE_HOST_TEST
 static int g_warns = 0;
@@ -479,6 +480,36 @@ int main(int argc, char** argv)
                     printf("  SKIPPED: this PC cannot make a junction (%s)\n", at.string().c_str());
                 return made;
             };
+            // Which reparse points are links: the tags, and a real one that is none
+            for (const DWORD tag : { (DWORD) IO_REPARSE_TAG_SYMLINK, (DWORD) IO_REPARSE_TAG_MOUNT_POINT })
+                CHECK(EngineWeightsB::IsLinkTag(tag));
+            for (const DWORD tag : { (DWORD) IO_REPARSE_TAG_CLOUD, (DWORD) IO_REPARSE_TAG_CLOUD_6,
+                                     (DWORD) IO_REPARSE_TAG_ONEDRIVE, (DWORD) IO_REPARSE_TAG_DEDUP,
+                                     (DWORD) IO_REPARSE_TAG_WOF })
+                CHECK(!EngineWeightsB::IsLinkTag(tag));
+            {
+                const fs::path synced = cache / "modelB_0000001A_0000001B";
+                fs::create_directories(synced, ec);
+                REPARSE_GUID_DATA_BUFFER tagged {};
+                tagged.ReparseTag = 0x1234; // (no vendor's; not a link)
+                tagged.ReparseGuid = { 0x5d1f0c2a, 0x7b1e, 0x4d3c, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+                HANDLE h = CreateFileW(synced.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                DWORD n = 0;
+                const bool made = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &tagged,
+                                                  REPARSE_GUID_DATA_BUFFER_HEADER_SIZE, nullptr, 0, &n, nullptr) != 0;
+                if (made)
+                {
+                    CHECK((GetFileAttributesW(synced.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+                    CHECK(!EngineWeightsB::IsLink(synced) && EngineWeightsB::IsCacheFolder(synced));
+                    CHECK(DeviceIoControl(h, FSCTL_DELETE_REPARSE_POINT, &tagged, REPARSE_GUID_DATA_BUFFER_HEADER_SIZE,
+                                          nullptr, 0, &n, nullptr));
+                }
+                else
+                    printf("  SKIPPED: this drive takes no other reparse point (error %lu)\n", GetLastError());
+                CloseHandle(h);
+                fs::remove(synced, ec);
+            }
             fill(outside);
             const fs::path linked = cache / "modelB_00000001_00000002_00000003", linkedOld = cache / "modelB_0000000A_0000000B";
             const fs::path copy = cache / "modelB_my backup", old = cache / "modelB_0000000C_0000000d";
@@ -487,7 +518,18 @@ int main(int argc, char** argv)
             fill(old);
             fill(nearly);
             Put(file, a);
-            const bool links = link(linked, outside) && link(linkedOld, outside);
+            // names of the right length that are none of the cache's
+            std::vector<fs::path> others;
+            for (const char* name : { "modelB_0000000C_0000000G", "modelB_player_copy_of_it", "modelB_0000000C-0000000D",
+                                      "modelB_0000000C_0000000D_my_copyy" })
+                fill(others.emplace_back(cache / name));
+            const auto othersWhole = [&] { return std::all_of(others.begin(), others.end(), whole); };
+            for (const fs::path& dir : others)
+                CHECK((dir.filename().string().size() == 24 || dir.filename().string().size() == 33) &&
+                      !EngineWeightsB::IsCacheFolder(dir));
+            // a link in the place of one of our files
+            const fs::path linkedFile = old / "int8_set2.bin";
+            const bool links = link(linked, outside) && link(linkedOld, outside) && link(linkedFile, outside);
             CHECK(!EngineWeightsB::IsCacheFolder(linked) && !EngineWeightsB::IsCacheFolder(copy) &&
                   !EngineWeightsB::IsCacheFolder(nearly) && !EngineWeightsB::IsCacheFolder(file) &&
                   EngineWeightsB::IsCacheFolder(old));
@@ -495,7 +537,8 @@ int main(int argc, char** argv)
             r = start(numbers);
             CHECK(r.state == WeightsBState::InUse);
             CHECK(whole(outside) && whole(copy) && whole(nearly) && Get(file) == a);
-            CHECK(!links || (fs::exists(linked) && fs::exists(linkedOld)));
+            CHECK(!links || (fs::exists(linked) && fs::exists(linkedOld) && fs::exists(linkedFile)));
+            CHECK(othersWhole());
             // the old one lost our files and kept the player's, so the folder stays
             CHECK(!fs::exists(old / "int8_set1.bin") && !fs::exists(old / "int8_set1.bin.1.2.tmp") &&
                   fs::exists(old / "my.tmp"));
@@ -513,8 +556,43 @@ int main(int argc, char** argv)
             {
                 EngineRules::WeightsBNumbers fresh;
                 r = start(fresh);
-                CHECK(r.state == WeightsBState::CannotUnpack && whole(outside) && Get(outside / "int8_set1.bin") == a);
+                CHECK(r.state == WeightsBState::Linked && whole(outside) && Get(outside / "int8_set1.bin") == a);
                 CHECK(RemoveDirectoryW(cacheOne.c_str()));
+                // ... and one that turns up there while the records are being unpacked: nothing is written through it
+                const auto entries = [&]
+                { return std::distance(fs::directory_iterator(outside), fs::directory_iterator()); };
+                const auto entriesBefore = entries();
+                const auto time = fs::last_write_time(outside / EngineWeightsB::kMadeFor);
+                EngineRules::VerifiedSets verified;
+                bool made = false;
+                r = EngineWeightsB::Prepare(job, fresh, verified, cancel,
+                                            [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
+                                            {
+                                                made = link(cacheOne, outside);
+                                                return WeightsDiff::UnpackLzms(p, n, out, size);
+                                            });
+                CHECK(made && r.state == WeightsBState::Linked && !r.unpacked);
+                CHECK(whole(outside) && entries() == entriesBefore && Get(outside / "int8_set1.bin") == a &&
+                      fs::last_write_time(outside / EngineWeightsB::kMadeFor) == time);
+                CHECK(RemoveDirectoryW(cacheOne.c_str()));
+            }
+            // The note is a symbolic link: its target keeps its time
+            {
+                EngineRules::WeightsBNumbers fresh;
+                r = start(fresh);
+                const fs::path note = cacheOne / EngineWeightsB::kMadeFor, target = outside / EngineWeightsB::kMadeFor;
+                fs::remove(note, ec);
+                if (CreateSymbolicLinkW(note.c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+                {
+                    CHECK(EngineWeightsB::IsLink(note));
+                    const auto time = fs::last_write_time(target);
+                    r = start(fresh);
+                    CHECK(r.state == WeightsBState::InUse && fs::last_write_time(target) == time);
+                    CHECK(fs::remove(note, ec) && fs::exists(target));
+                }
+                else
+                    printf("  SKIPPED: this user cannot make a symbolic link (error %lu)\n", GetLastError());
+                r = {};
             }
             // The cache folder itself is a link: it is used, and never cleaned
             const fs::path realCache = os / "real_cache", linkedCache = os / "linked_cache";
@@ -527,10 +605,25 @@ int main(int argc, char** argv)
                 EngineRules::VerifiedSets verified;
                 CHECK(EngineWeightsB::Prepare(other, fresh, verified, cancel).state == WeightsBState::InUse);
                 CHECK(whole(realCache / "modelB_0000000C_0000000D"));
+                // damaged records in it are not deleted through the link either, and nothing is unpacked beside them
+                const fs::path records = realCache / cacheOne.filename() / "int8_set1.bin";
+                Bytes bad = one;
+                bad[100] ^= 1;
+                Put(records, bad);
+                EngineRules::VerifiedSets again;
+                const int before = unpacks;
+                r = EngineWeightsB::Prepare(other, fresh, again, cancel,
+                                            [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
+                                            {
+                                                ++unpacks;
+                                                return WeightsDiff::UnpackLzms(p, n, out, size);
+                                            });
+                CHECK(r.state == WeightsBState::Linked && Get(records) == bad && unpacks == before);
                 CHECK(RemoveDirectoryW(linkedCache.c_str()));
             }
+            CHECK(othersWhole());
             if (links)
-                CHECK(RemoveDirectoryW(linked.c_str()) && RemoveDirectoryW(linkedOld.c_str()));
+                CHECK(RemoveDirectoryW(linkedFile.c_str()) && RemoveDirectoryW(linked.c_str()) && RemoveDirectoryW(linkedOld.c_str()));
             CHECK(whole(outside));
             fs::remove_all(cache, ec);
         }
@@ -990,6 +1083,43 @@ int main(int argc, char** argv)
         CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
         frame("");
         CHECK(Engine::KeyPart() == key && !preparing());
+        isStock();
+        // ... nor when the player moved on to another set
+        putSet("Away3", Diff(stock, Records(200000, 36)), list);
+        frame("Away3");
+        CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
+        const fs::path waiting = Engine::S().resultB.folder;
+        holdUnpack = true;
+        putSet("Next", Diff(stock, Records(200000, 37)), list);
+        frame("Next");
+        CHECK(Engine::KeyPart() == key && preparing());
+        holdUnpack = false;
+        settle("Next");
+        const std::string keyNext = Engine::KeyPart();
+        CHECK(Engine::WeightsBNow("Next") == WeightsBState::InUse && keyNext != key);
+        // While no pass runs Model B it goes too, and its file with it: another set, or none
+        for (const char* name : { "Two", "" })
+        {
+            frame("Away3");
+            CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
+            const fs::path records = waiting / EngineWeightsB::RecordsName(Engine::S().resultB.number, ".bin");
+            CHECK(Engine::S().resultB.folder == waiting && !DeleteFileW(records.c_str()));
+            frame("Away3", false);
+            CHECK(!DeleteFileW(records.c_str()));
+            frame(name, false);
+            CHECK(!preparing() && DeleteFileW(records.c_str()) && Engine::KeyPart() == keyNext);
+            frame("Away3", false); // back again, still without such a pass: nothing is said about it
+            CHECK(Engine::WeightsBNow("Away3") == WeightsBState::Stock);
+        }
+        // and it is looked at anew when a pass wants it
+        choose("Away3");
+        CHECK(Engine::WeightsBNow("Away3") == WeightsBState::InUse && Engine::KeyPart() != keyNext);
+        // the kernel set's own weights picked meanwhile: those run
+        frame("Next");
+        CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
+        frame("", false);
+        choose("");
+        CHECK(Engine::KeyPart() == key);
         isStock();
     }
     // A plugin that cannot run Model B: nothing is unpacked for it, nothing is said
