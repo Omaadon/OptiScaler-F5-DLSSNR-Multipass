@@ -1,4 +1,4 @@
-// x64 MSVC: cl /std:c++20 /EHsc /W4 /O2 /I. /IOptiScaler tests/nr_engine_state_smoke.cpp cabinet.lib
+// x64 MSVC: cl /std:c++20 /EHsc /W4 /O2 /I. /IOptiScaler tests/nr_engine_state_smoke.cpp
 // The engine set's runtime state (OptiScaler/dlssnr/DlssNr_Engine.h) with a real folder on disk and no plugin: a
 // refused GPU or folder is looked at once (not at every call, with a warning each), a folder put there later is found
 // when the player turns Neural Rendering off and on or chooses the set again, the checked weights number is the one the

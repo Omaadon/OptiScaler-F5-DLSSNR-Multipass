@@ -959,8 +959,18 @@ void* __cdecl EngineRouteCreate(const wchar_t* snippet, const wchar_t* data, ID3
     auto& route = DlssNr::Engine::Route();
     const bool couldRun = route.WouldRun();
     const bool modelBFailedBefore = route.ModelBFailed();
+    const bool fellBackBefore = route.ModelBFellBack();
     void* feature = route.Create(snippet, data, device, cmd, caps, w, h, preset, intensity, style, structure, tone,
                                  skin, autoMask, uiCorrection);
+    if (!fellBackBefore && route.ModelBFellBack())
+    {
+        // The Preset B weights set did not start and the router tried the kernel set's own Model B in the same call
+        LOG_WARN("DLSS-NR: the {} engine could not start Model B with the Preset B weights set ({}); the kernel set's "
+                 "own weights run",
+                 DlssNr::Engine::LatchedLabel(), route.ModelBFellBackReason());
+        g_nr.keyAtSelect = BuiltWeightsKey(*Config::Instance());
+        ParkEngineDevices();
+    }
     if (couldRun && !route.WouldRun())
     {
         LOG_WARN("DLSS-NR: the {} engine could not make its feature ({}); the DLL's own kernels run",
@@ -2768,10 +2778,11 @@ std::string BuiltWeightsKey(const Config& cfg)
     // The latched set with the recipe it was latched with (the same name with another recipe is another set). A custom
     // set that kept parent kernels while its own were being compiled is built again once, when they are done (the epoch
     // the create saw is in g_nr.regsEpochAtCreate; TuningMatchesFeature).
-    return DlssNr::KernelSetRules::BuiltKey(DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
-                                                                           cfg.DlssNrWeightsSetB.value_or_default()),
-                                            DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
-                                            DlssNr::KernelSet::LatchedHash(), DlssNr::KernelSet::RetryCount()) +
+    return DlssNr::KernelSetRules::BuiltKey(
+               DlssNr::WeightsRules::BuiltKey(cfg.DlssNrWeightsSetA.value_or_default(),
+                                              DlssNr::Engine::BuiltWeightsB(cfg.DlssNrWeightsSetB.value_or_default())),
+               DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()), DlssNr::KernelSet::LatchedHash(),
+               DlssNr::KernelSet::RetryCount()) +
            DlssNr::Engine::KeyPart();
 }
 
@@ -3253,6 +3264,15 @@ bool SlotHolds(int slot)
     return v.nr.feature != nullptr || v.nr.output != nullptr || v.color != nullptr;
 }
 
+// The passes the settings ask for
+unsigned int RequestedPasses(const Config& cfg)
+{
+    if (cfg.DlssNrUseProxy.value_or_default())
+        return 1u;
+    return std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
+                      cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount : DlssNr::DefaultMaxPassCount);
+}
+
 // The kernel set is changed only with Neural Rendering off. The set features are built with is latched at the player's
 // switch (or whenever the switch is seen off) and stays while it is on. When the latched set moves, every view's
 // features are parked at once (not released: the GPU may still be using them), so nothing built with the old set is
@@ -3314,12 +3334,18 @@ void LatchKernelSet(const Config& cfg)
     // Before the surfaces are made: which passes the engine runs depends on whether the model DLL has the small network
     NoteModelDllVersion();
     // A flip of the Neural Rendering switch looks again at an engine set that was refused or damaged (a folder may have
-    // been put there since)
-    DlssNr::Engine::OnLatch(DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()),
-                            DlssNr::KernelSet::Root(), cfg.DlssNrWeightsSetA.value_or_default(),
-                            (latch.switched && DlssNr::Engine::NeedsRetry()) || DlssNr::Engine::TakeRetryRequest(),
-                            { cfg.DlssNrWeightsSetB.value_or_default(),
-                              DlssNr::Weights::Folder(cfg.DlssNrWeightsSetB.value_or_default()) });
+    // been put there since), and at a Preset B weights set that could not be used
+    if (latch.switched)
+        DlssNr::Engine::RequestRetryB();
+    std::vector<unsigned> presets;
+    for (unsigned pass = 0; pass < RequestedPasses(cfg); ++pass)
+        presets.push_back(PassPreset(cfg, pass));
+    DlssNr::Engine::OnLatch(
+        DlssNr::KernelSet::Latched(cfg.DlssNrKernelSet.value_or_default()), DlssNr::KernelSet::Root(),
+        cfg.DlssNrWeightsSetA.value_or_default(),
+        (latch.switched && DlssNr::Engine::NeedsRetry()) || DlssNr::Engine::TakeRetryRequest(),
+        { cfg.DlssNrWeightsSetB.value_or_default(), DlssNr::Weights::Folder(cfg.DlssNrWeightsSetB.value_or_default()) },
+        DlssNr::EngineRules::AnyPassWantsModelB(presets, DlssNr::Engine::Route().DllHasSmall()));
 }
 
 // Several views found. The single view's model is kept: the game may switch back (an outside camera).
@@ -4610,12 +4636,7 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
     }
     // The surfaces are shared by every pass: they are made for the engine when any pass runs on it (Model A on Preset
     // A, Model B on Preset B and, on a DLL with the small network, Default), not only pass 1
-    const unsigned int passesNow =
-        cfg.DlssNrUseProxy.value_or_default()
-            ? 1u
-            : std::clamp(cfg.DlssNrPasses.value_or_default(), 1u,
-                         cfg.DlssNrUnlockPasses.value_or_default() ? DlssNr::MaxPassCount
-                                                                   : DlssNr::DefaultMaxPassCount);
+    const unsigned int passesNow = RequestedPasses(cfg);
     const bool engineWide = DlssNr::EngineRules::AnyPassUsesEngine(
         DlssNr::Engine::EngineSetLatched(), DlssNr::Engine::Route().WouldRun(), passesNow,
         [&](unsigned pass) { return PassPreset(cfg, pass); }, DlssNr::Engine::Route().ModelBReady(),

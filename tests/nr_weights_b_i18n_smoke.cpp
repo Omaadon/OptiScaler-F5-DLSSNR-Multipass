@@ -69,9 +69,19 @@ int main()
         ResetArena();
     };
     for (const std::string kernelSet : { "INT8 (RTX 30+)", "INT8 (RTX 20)", "INT8 A+B 2" })
-        for (int state = (int) WeightsBState::InUse; state <= (int) WeightsBState::CannotUnpack; ++state)
+        for (int state = (int) WeightsBState::InUse; state <= (int) WeightsBState::CannotStart; ++state)
             check(DlssNr::EngineRules::WeightsBLine((WeightsBState) state, kernelSet),
                   state == (int) WeightsBState::Reading ? "INT8" : kernelSet);
+    // the few words of the Status page's Model row, whole rows of the table
+    for (int state = (int) WeightsBState::NoInt8File; state <= (int) WeightsBState::CannotStart; ++state)
+    {
+        const char* words = DlssNr::EngineRules::WeightsBShort((WeightsBState) state);
+        if (*words == 0 || LookupExact(words) == nullptr)
+        {
+            std::printf("FAIL: state %d, '%s'\n", state, words);
+            ++failures;
+        }
+    }
     // the combo's entry and the Status page's row
     check("RealPhoto-R7 (no INT8 file)", "RealPhoto-R7");
     check("  Preset B weights", "B");

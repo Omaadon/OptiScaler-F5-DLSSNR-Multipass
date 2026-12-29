@@ -20,6 +20,7 @@ static int g_warns = 0;
 #include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 
 namespace fs = std::filesystem;
 using namespace DlssNr;
@@ -41,6 +42,10 @@ static int failures = 0;
 static int g_feature = 0;
 static std::wstring g_folderB;
 static int g_numberB = 0;
+static std::wstring g_failUnder;            // Model B's configure says no for folders that start with this
+static bool g_hasB = true;                  // the plugin has the Model B export
+static int g_loads = 0;                     // engine set checks that reached the plugin
+static std::atomic<bool> g_holdLoader { false };
 static void* __cdecl StubCreate(const wchar_t*, const wchar_t*, ID3D12Device*, ID3D12GraphicsCommandList*, void*,
                                 unsigned, unsigned, int, float, int, float, float, float, int, int)
 {
@@ -58,17 +63,20 @@ static int StubConfigureB(const wchar_t* folder, int number)
 {
     g_folderB = folder;
     g_numberB = number;
-    return 1;
+    return g_failUnder.empty() || g_folderB.rfind(g_failUnder, 0) != 0 ? 1 : 0;
 }
 static void StubSetReuse(int) {}
 static void StubReleaseDevice(ID3D12Device*) {}
 static bool StubLoader(const fs::path&, EngineRouter::Plugin& plugin, std::string&)
 {
+    ++g_loads;
+    for (int i = 0; i < 500 && g_holdLoader; ++i)
+        Sleep(10);
     plugin.create = StubCreate;
     plugin.evaluate = StubEval;
     plugin.release = StubRelease;
     plugin.configure = StubConfigure;
-    plugin.configureB = StubConfigureB;
+    plugin.configureB = g_hasB ? StubConfigureB : nullptr;
     plugin.setReuse = StubSetReuse;
     plugin.releaseDevice = StubReleaseDevice;
     plugin.id = 77;
@@ -121,15 +129,50 @@ static std::string Entry(int n, const char* path, const Bytes& data)
     return "fileb." + std::to_string(n) + "=" + path + "|" + std::to_string(data.size()) + "|" +
            EngineRules::Hex8(Crc(data)) + "\r\n";
 }
-static void WaitForCheck()
+// Every wait here ends: a fault is a failed line, never a test that hangs
+static bool WaitFor(const std::function<bool()>& done)
 {
-    for (int i = 0; i < 1000 && Engine::Checking(); ++i)
-        Sleep(10);
-    CHECK(!Engine::Checking());
+    const ULONGLONG t0 = GetTickCount64();
+    while (!done())
+    {
+        if (GetTickCount64() - t0 > 10000)
+            return false;
+        Sleep(5);
+    }
+    return true;
 }
 
-int main()
+// The preparation as a game of its own does it: two of these run at once on one cache folder
+static EngineWeightsB::Job MakeJob(const fs::path& os, const std::string& set, const char* name)
 {
+    EngineWeightsB::Job job;
+    job.choice = { name, os / "nr_weights" / name };
+    job.ownDir = os / "nr_kernels" / set / "modelB";
+    job.cacheRoot = os / "nr_kernels" / "cache";
+    job.kernelSet = set;
+    job.stockNumber = 3;
+    const Bytes stock = Get(job.ownDir / "int8_set3.bin");
+    job.stock = { "modelB/int8_set3.bin", stock.size(), Crc(stock), {} };
+    return job;
+}
+
+static int ChildGame(const fs::path& os, const std::string& set)
+{
+    const auto job = MakeJob(os, set, "One");
+    std::atomic<bool> cancel { false };
+    EngineRules::WeightsBNumbers numbers;
+    EngineRules::VerifiedSets verified;
+    auto r = EngineWeightsB::Prepare(job, numbers, verified, cancel);
+    if (r.state != WeightsBState::InUse || !r.hold)
+        return 2;
+    Sleep(300); // the other game is at it meanwhile
+    return Crc(Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin"))) == r.crc ? 0 : 3;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 4 && std::string(argv[1]) == "child")
+        return ChildGame(argv[2], argv[3]);
     std::error_code ec;
     const fs::path os = fs::temp_directory_path() / "nr_engine_weights_b_smoke";
     fs::remove_all(os, ec);
@@ -160,17 +203,13 @@ int main()
     const Bytes goodDiff = Diff(stock, one);
     putSet("One", goodDiff, otherBlend);
     putSet("Two", Diff(stock, two), list);
-    const fs::path cacheOne = cache / ("modelB_" + EngineRules::Hex8(Crc(one)));
+    const auto cacheOf = [&](const Bytes& records, const Bytes& txt)
+    { return cache / ("modelB_" + EngineRules::Hex8(Crc(records)) + "_" + EngineRules::Hex8(Crc(txt))); };
+    const fs::path cacheOne = cacheOf(one, otherBlend);
 
     // ---- the preparation alone: what a game start does, with its own numbers and nothing verified yet
     {
-        EngineWeightsB::Job job;
-        job.choice = { "One", weights / "One" };
-        job.ownDir = root / set / "modelB";
-        job.cacheRoot = cache;
-        job.kernelSet = set;
-        job.stockNumber = 3;
-        job.stock = { "modelB/int8_set3.bin", stock.size(), Crc(stock), {} };
+        EngineWeightsB::Job job = MakeJob(os, set, "One");
         int unpacks = 0;
         const WeightsDiff::Unpack counting = [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
         {
@@ -188,7 +227,9 @@ int main()
         CHECK(r.state == WeightsBState::InUse && r.unpacked && !r.cancelled && unpacks == 1 && r.number == 1);
         CHECK(r.folder == cacheOne && r.crc == Crc(one));
         CHECK(Get(cacheOne / "int8_set1.bin") == one && Get(cacheOne / "int8_set1.txt") == otherBlend &&
-              Get(cacheOne / "modelB_i8.plan") == plan);
+              Get(cacheOne / "modelB_i8.plan") == plan && fs::exists(cacheOne / EngineWeightsB::kMadeFor));
+        CHECK(r.hold && r.listCrc == Crc(otherBlend));
+        CHECK(!DeleteFileW((cacheOne / "int8_set1.bin").c_str())); // nobody takes away what a game uses
         // second start: nothing is unpacked, the content is what is trusted
         r = start(second);
         CHECK(r.state == WeightsBState::InUse && !r.unpacked && unpacks == 1 && r.number == 1);
@@ -196,29 +237,138 @@ int main()
         CHECK(third.Assign(set, 3, "other") == 1);
         r = start(third);
         CHECK(r.state == WeightsBState::InUse && !r.unpacked && unpacks == 1 && r.number == 2);
-        CHECK(Get(cacheOne / "int8_set2.bin") == one && !fs::exists(cacheOne / "int8_set1.bin") &&
+        // (the first name stays: another game may run it)
+        CHECK(Get(cacheOne / "int8_set2.bin") == one && fs::exists(cacheOne / "int8_set1.bin") &&
               Get(cacheOne / "int8_set2.txt") == otherBlend);
+        // the note that says what the folder is for is put back when it is gone
+        fs::remove(cacheOne / EngineWeightsB::kMadeFor, ec);
+        r = start(second);
+        CHECK(!r.unpacked && fs::exists(cacheOne / EngineWeightsB::kMadeFor));
+        r = {}; // the game ends
         // the cache was damaged at the same size: found by its content and made again
         Bytes bad = one;
         bad[5] ^= 1;
-        Put(cacheOne / "int8_set2.bin", bad);
+        for (const char* file : { "int8_set1.bin", "int8_set2.bin" })
+        {
+            fs::remove(cacheOne / file, ec);
+            Put(cacheOne / file, bad);
+        }
         EngineRules::WeightsBNumbers fourth;
         r = start(fourth);
         CHECK(r.state == WeightsBState::InUse && r.unpacked && unpacks == 2);
         CHECK(Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin")) == one);
-        CHECK(!fs::exists(cacheOne / "int8_set2.bin") || r.number == 2);
-        // only the list changed in the weights set: it is copied, the records stay
+        CHECK(r.number == 1 && !fs::exists(cacheOne / "int8_set2.bin"));
+        // only the list changed in the weights set (another blend weight): other weights to the plugin, so another
+        // folder and another number
+        const int before = r.number;
         Put(weights / "One" / listName, list);
+        r = {};
         r = start(fourth);
-        CHECK(!r.unpacked && Get(r.folder / EngineWeightsB::RecordsName(r.number, ".txt")) == list);
+        CHECK(r.state == WeightsBState::InUse && r.number != before && r.folder == cacheOf(one, list) &&
+              Get(r.folder / EngineWeightsB::RecordsName(r.number, ".txt")) == list && !fs::exists(cacheOne));
         Put(weights / "One" / listName, otherBlend);
-        // a newer version of the same weights set replaces the older unpacked one
+        // a newer version of the same weights set replaces the older unpacked one, but not while a game runs that one
         const Bytes newer = Records(200000, 9);
         Put(weights / "One" / diffName, Diff(stock, newer));
-        r = start(fourth);
-        CHECK(r.state == WeightsBState::InUse && r.unpacked && !fs::exists(cacheOne) &&
+        {
+            const auto otherGame = r;
+            r = start(fourth);
+            CHECK(r.state == WeightsBState::InUse && r.unpacked && r.folder == cacheOf(newer, otherBlend));
+            CHECK(Get(otherGame.folder / EngineWeightsB::RecordsName(otherGame.number, ".bin")) == one &&
+                  fs::exists(otherGame.folder / EngineWeightsB::RecordsName(otherGame.number, ".txt")) &&
+                  fs::exists(otherGame.folder / "modelB_i8.plan"));
+        }
+        r = start(fourth); // that game ended: gone the next time the set is used
+        CHECK(!r.unpacked && !fs::exists(cacheOf(one, list)) &&
               Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin")) == newer);
+        r = {};
         Put(weights / "One" / diffName, goodDiff);
+        fs::remove_all(cache, ec);
+        // damaged files cost no number, however many are tried
+        {
+            EngineRules::WeightsBNumbers numbers;
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                Bytes broken = Diff(stock, Records(200000, 20 + i));
+                for (size_t at = WeightsDiff::kHeaderSize; at < broken.size(); ++at)
+                    broken[at] ^= 0xA5;
+                Put(weights / "Broken" / diffName, broken);
+                Put(weights / "Broken" / listName, list);
+                EngineWeightsB::Job other = MakeJob(os, set, "Broken");
+                EngineRules::VerifiedSets verified;
+                CHECK(EngineWeightsB::Prepare(other, numbers, verified, cancel).state == WeightsBState::Damaged);
+            }
+            r = start(numbers);
+            CHECK(r.state == WeightsBState::InUse && r.number == 1);
+            r = {};
+            fs::remove_all(cache, ec);
+        }
+        // the kernel set's own files cannot be read: that is what it says, not "disk full"
+        {
+            const fs::path ownList = job.ownDir / "int8_set3.txt";
+            fs::remove(ownList, ec);
+            EngineRules::WeightsBNumbers numbers;
+            CHECK(start(numbers).state == WeightsBState::OwnUnreadable);
+            Put(ownList, list);
+            Put(job.ownDir / "int8_set3.bin", a);
+            CHECK(start(numbers).state == WeightsBState::OwnUnreadable && !fs::exists(cacheOne));
+            Put(job.ownDir / "int8_set3.bin", stock);
+        }
+        // two at once on one folder, with their own numbers and checks: both run it, one after the other in one
+        // process and really side by side as two games
+        {
+            EngineRules::WeightsBNumbers numbersA, numbersB;
+            EngineWeightsB::Result ra, rb;
+            const WeightsDiff::Unpack slow = [](const unsigned char* p, size_t n, unsigned char* out, size_t size)
+            {
+                Sleep(200);
+                return WeightsDiff::UnpackLzms(p, n, out, size);
+            };
+            const auto game = [&](EngineRules::WeightsBNumbers& numbers, EngineWeightsB::Result& result)
+            {
+                EngineRules::VerifiedSets verified;
+                result = EngineWeightsB::Prepare(job, numbers, verified, cancel, slow);
+            };
+            std::thread ta([&] { game(numbersA, ra); }), tb([&] { game(numbersB, rb); });
+            ta.join();
+            tb.join();
+            for (const auto* game1 : { &ra, &rb })
+                CHECK(game1->state == WeightsBState::InUse && game1->hold &&
+                      Get(game1->folder / EngineWeightsB::RecordsName(game1->number, ".bin")) == one);
+            ra = {};
+            rb = {};
+            for (int round = 0; round < 5; ++round)
+            {
+                fs::remove_all(cache, ec);
+                PROCESS_INFORMATION games[2] {};
+                wchar_t exe[MAX_PATH] {};
+                GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                for (auto& p : games)
+                {
+                    std::wstring line = L"\"" + std::wstring(exe) + L"\" child \"" + os.wstring() + L"\" \"" +
+                                        std::wstring(set.begin(), set.end()) + L"\"";
+                    STARTUPINFOW si { sizeof(si) };
+                    CHECK(CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &p));
+                }
+                for (auto& p : games)
+                {
+                    DWORD code = 99;
+                    if (WaitForSingleObject(p.hProcess, 20000) != WAIT_OBJECT_0)
+                        TerminateProcess(p.hProcess, 98);
+                    GetExitCodeProcess(p.hProcess, &code);
+                    if (code != 0)
+                        printf("  game ended with %lu\n", code);
+                    CHECK(code == 0);
+                    CloseHandle(p.hThread);
+                    CloseHandle(p.hProcess);
+                }
+                bool leftovers = false;
+                for (const auto& f : fs::directory_iterator(cacheOne, ec))
+                    leftovers = leftovers || f.path().extension() == ".tmp";
+                CHECK(!leftovers);
+            }
+            fs::remove_all(cache, ec);
+        }
         // no number left
         EngineRules::WeightsBNumbers full;
         for (int i = 0; i < 6; ++i)
@@ -250,15 +400,13 @@ int main()
             const WeightsDiff::Unpack slow = [](const unsigned char* p, size_t n, unsigned char* out, size_t size)
             {
                 inside = true;
-                while (!letGo)
-                    Sleep(1);
+                WaitFor([] { return letGo.load(); });
                 return WeightsDiff::UnpackLzms(p, n, out, size);
             };
             EngineRules::WeightsBNumbers numbers;
             EngineRules::VerifiedSets verified;
             std::thread worker([&] { r = EngineWeightsB::Prepare(job, numbers, verified, cancel, slow); });
-            while (!inside)
-                Sleep(1);
+            CHECK(WaitFor([] { return inside.load(); }));
             const ULONGLONG t0 = GetTickCount64();
             cancel = true;
             worker.join();
@@ -268,16 +416,45 @@ int main()
             r = start(numbers);
             CHECK(r.state == WeightsBState::InUse && r.unpacked && !r.cancelled);
         }
+        r = {};
         fs::remove_all(cache, ec);
     }
 
     // ---- the engine's state: A -> B -> stock, live, as the render thread calls it
     Engine::TestLoader() = StubLoader;
     Engine::SetAdapter("NVIDIA GeForce RTX 5070 Ti", 0x10DE);
-    const auto choose = [&](const std::string& name, bool again = false)
+    int unpacks = 0;
+    std::atomic<bool> holdUnpack { false };
+    Engine::TestUnpack() = [&](const unsigned char* p, size_t n, unsigned char* out, size_t size)
     {
-        Engine::OnLatch(set, root, "", again, { name, name.empty() ? fs::path() : weights / name });
-        WaitForCheck();
+        ++unpacks;
+        WaitFor([&] { return !holdUnpack; });
+        return WeightsDiff::UnpackLzms(p, n, out, size);
+    };
+    // One frame of the render thread, and frames until nothing is being read
+    const auto frame = [&](const std::string& name, bool wantsB = true, const std::string& latched = std::string())
+    {
+        Engine::OnLatch(latched.empty() ? set : latched, root, "", false,
+                        { name, name.empty() ? fs::path() : weights / name }, wantsB);
+    };
+    const auto preparing = []
+    {
+        std::lock_guard<std::mutex> lock(Engine::S().mutex);
+        return Engine::S().preparingB;
+    };
+    const auto settle = [&](const std::string& name)
+    {
+        CHECK(WaitFor(
+            [&]
+            {
+                frame(name);
+                return !Engine::Checking() && !preparing();
+            }));
+    };
+    const auto choose = [&](const std::string& name)
+    {
+        frame(name);
+        settle(name);
     };
     // the folder and number the next Model B create really runs with; Model A must always run
     const auto createB = [&]
@@ -301,16 +478,19 @@ int main()
     CHECK(Engine::WeightsBNow("") == WeightsBState::Stock && !Engine::NeedsRetry());
 
     // One -> Two -> One -> stock
-    Engine::OnLatch(set, root, "", false, { "One", weights / "One" });
-    CHECK(Engine::Checking() || Engine::WeightsBNow("One") == WeightsBState::InUse); // on the worker, never here
-    WaitForCheck();
+    const int loadsBefore = g_loads;
+    frame("One");
+    CHECK(!Engine::Checking()); // the engine set is as it was: every pass runs on
+    settle("One");
+    CHECK(g_loads == loadsBefore);
     CHECK(Engine::WeightsBNow("One") == WeightsBState::InUse && !Engine::NeedsRetry());
     createB();
     const int numberOne = g_numberB;
     const std::string keyOne = Engine::KeyPart();
     CHECK(fs::path(g_folderB) == cacheOne && numberOne != 3 && numberOne != 0);
     CHECK(Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(numberOne, ".bin")) == one);
-    CHECK(keyOne == "|e=1b|w" + std::to_string(numberOne) + ":" + EngineRules::Hex8(Crc(one)));
+    CHECK(keyOne == "|e=1b|w" + std::to_string(numberOne) + ":" + EngineRules::Hex8(Crc(one)) + "." +
+                        EngineRules::Hex8(Crc(otherBlend)));
     CHECK(Engine::WeightsBNow("Two") == WeightsBState::Stock); // the setting moved, the check has not looked yet
     choose("Two");
     createB();
@@ -338,9 +518,16 @@ int main()
             printf("  '%s': state %d\n", name, (int) Engine::WeightsBNow(name));
         CHECK(Engine::WeightsBNow(name) == state && g_warns == 1);
         isStock();
-        CHECK(Engine::NeedsRetry() == EngineRules::WeightsBRetry(state));
         choose(name); // looked at once
         CHECK(g_warns == 1);
+        // the engine set has nothing to check again; the flip of the switch looks at the file alone, and says nothing
+        // when it is the same fault
+        const int loads = g_loads;
+        CHECK(!Engine::NeedsRetry());
+        Engine::RequestRetryB();
+        choose(name);
+        CHECK(g_warns == 1 && g_loads == loads && Engine::WeightsBNow(name) == state);
+        isStock();
     };
     Put(weights / "Fp8" / "WEIGHTS_CC_SMALL_FP8.12345678.diff", a);
     refused("Fp8", WeightsBState::NoInt8File);
@@ -371,23 +558,180 @@ int main()
     putSet("Huge", huge, list);
     refused("Huge", WeightsBState::Damaged);
 
-    // The file is put right and the player flips the switch (or presses Try again): it runs
+    // The file is put right and the player flips the switch, or picks the entry again: it runs
     putSet("Huge", Diff(stock, Records(200000, 4)), list);
-    Engine::Retry();
-    WaitForCheck();
+    choose("Huge");
+    CHECK(Engine::WeightsBNow("Huge") == WeightsBState::Damaged);
+    Engine::RequestRetryB();
+    choose("Huge");
     CHECK(Engine::WeightsBNow("Huge") == WeightsBState::InUse && !Engine::NeedsRetry());
+
+    // Only the list of the weights set changed: another key and other weights to the plugin
+    choose("One");
+    createB();
+    {
+        const std::string key = Engine::KeyPart();
+        const int number = g_numberB;
+        choose("");
+        Put(weights / "One" / listName, list);
+        choose("One");
+        createB();
+        CHECK(Engine::KeyPart() != key && g_numberB != number && Get(fs::path(g_folderB) /
+              EngineWeightsB::RecordsName(g_numberB, ".txt")) == list);
+        choose("");
+        Put(weights / "One" / listName, otherBlend);
+    }
+
+    // No pass runs Model B on the engine: nothing is unpacked. It is picked up when one does.
+    {
+        putSet("Later", Diff(stock, Records(200000, 5)), list);
+        const int before = unpacks;
+        for (int i = 0; i < 20; ++i)
+        {
+            frame("Later", false);
+            CHECK(!preparing() && !Engine::Checking());
+            Sleep(1);
+        }
+        CHECK(unpacks == before && Engine::WeightsBNow("Later") == WeightsBState::Stock);
+        choose("Later");
+        CHECK(unpacks == before + 1 && Engine::WeightsBNow("Later") == WeightsBState::InUse);
+        // ... the same at the first look at the set
+        putSet("Later2", Diff(stock, Records(200000, 6)), list);
+        Engine::Shutdown();
+        frame("Later2", false);
+        CHECK(WaitFor([] { return !Engine::Checking(); }));
+        frame("Later2", false);
+        CHECK(unpacks == before + 1 && !preparing());
+        isStock();
+        choose("Later2");
+        CHECK(unpacks == before + 2 && Engine::WeightsBNow("Later2") == WeightsBState::InUse);
+    }
+
+    // While a set is unpacked both models run on as they are, with the key they were built with
+    {
+        choose("One");
+        createB();
+        const std::string key = Engine::KeyPart();
+        const std::wstring folder = g_folderB;
+        const int unpacksBefore = unpacks;
+        // (the six numbers are spent by now)
+        putSet("Held", Diff(stock, Records(200000, 7)), list);
+        choose("Held");
+        CHECK(Engine::WeightsBNow("Held") == WeightsBState::NoNumber && unpacks == unpacksBefore);
+        choose("One");
+        Engine::WeightsBNumbers() = {};
+        holdUnpack = true;
+        frame("Held");
+        CHECK(WaitFor(
+            [&]
+            {
+                frame("Held");
+                return Engine::WeightsBNow("Held") == WeightsBState::Reading;
+            }));
+        CHECK(!Engine::Checking() && preparing() && Engine::KeyPart() == key && Engine::BuiltWeightsB("Held") == "One");
+        createB();
+        CHECK(g_folderB == folder && Engine::Route().PassRunsOnEngine(1) && Engine::Route().PassRunsOnEngine(2));
+        // another choice meanwhile: this one is let go of at once
+        const ULONGLONG t0 = GetTickCount64();
+        frame("Two");
+        CHECK(GetTickCount64() - t0 < 1000 && Engine::BuiltWeightsB("Two") == "One");
+        settle("Two");
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && Engine::BuiltWeightsB("Two") == "Two");
+        holdUnpack = false;
+        choose("Held");
+        CHECK(Engine::WeightsBNow("Held") == WeightsBState::InUse && Engine::KeyPart() != key);
+    }
+    // Before a file for this set is found nothing says that one is being read
+    {
+        g_holdLoader = true;
+        Engine::Shutdown();
+        frame("One");
+        CHECK(Engine::Checking() && Engine::WeightsBNow("One") == WeightsBState::Stock);
+        g_holdLoader = false;
+        settle("One");
+    }
+
+    // The plugin does not start with the unpacked records: the kernel set's own in the same create, Model A untouched
+    {
+        g_failUnder = cache.wstring();
+        choose("Two");
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse);
+        createB(); // (the engine's, or this fails)
+        CHECK(fs::path(g_folderB) == root / set / "modelB" && g_numberB == 3);
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::CannotStart && Engine::KeyPart() == "|e=1b|wf");
+        CHECK(Engine::Route().PassRunsOnEngine(1) && Engine::Route().PassRunsOnEngine(2) && !Engine::NeedsRetry());
+        createB();
+        CHECK(g_numberB == 3); // not tried again by itself
+        g_failUnder.clear();
+        Engine::RequestRetryB();
+        choose("Two");
+        createB();
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && g_numberB != 3 && Engine::KeyPart() != "|e=1b|wf");
+    }
+
+    // With a set chosen the check is never done on the render thread, though everything was read before
+    {
+        Engine::Shutdown();
+        g_holdLoader = true;
+        const ULONGLONG t0 = GetTickCount64();
+        frame("Two");
+        CHECK(GetTickCount64() - t0 < 1000 && Engine::Checking());
+        g_holdLoader = false;
+        settle("Two");
+        CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse);
+    }
+    // A plugin that cannot run Model B: nothing is unpacked for it, nothing is said
+    {
+        g_hasB = false;
+        putSet("Old", Diff(stock, Records(200000, 8)), list);
+        const int before = unpacks;
+        Engine::Shutdown();
+        choose("Old");
+        CHECK(Engine::Input().modelBOld && unpacks == before && Engine::WeightsBNow("Old") == WeightsBState::Stock);
+        CHECK(!Engine::ModelBNow("Old").usable);
+        g_hasB = true;
+    }
+    // On a set without Model B, or a card that cannot run the set, a Preset B weights set moves nothing
+    {
+        const std::string nv = "NVFP4 (RTX 50)";
+        Put(os / "nvfp4" / "a.bin", a);
+        Put(root / nv / "set.txt",
+            Text("format=2\r\nname=" + nv + "\r\nengine=nvfp4\r\nengine_dll=nr_engine.dll\r\nfiles_from=nvfp4\r\n"
+                 "host_version=v0.10.3.2\r\nweights.Original=0\r\nfile.1=a.bin|" + std::to_string(a.size()) + "|" +
+                 EngineRules::Hex8(Crc(a)) + "\r\n"));
+        frame("One", true, nv);
+        CHECK(WaitFor([] { return !Engine::Checking(); }));
+        const int loads = g_loads;
+        for (const char* name : { "Two", "One", "", "Two" })
+        {
+            frame(name, true, nv);
+            CHECK(!Engine::Checking() && !preparing());
+        }
+        CHECK(g_loads == loads && Engine::KeyPart() == "|e=1" && !Engine::ModelBNow("Two").usable);
+        CHECK(Engine::BuiltWeightsB("Two") == "Two"); // the DLL's file: the forwarder's key moves at once
+        Engine::SetAdapter("NVIDIA GeForce RTX 2070", 0x10DE);
+        frame("One");
+        g_warns = 0;
+        for (const char* name : { "Two", "One", "", "Two" })
+            frame(name);
+        CHECK(g_warns == 0 && g_loads == loads && !Engine::Checking() && !Engine::ModelBNow("Two").usable);
+        Engine::SetAdapter("NVIDIA GeForce RTX 5070 Ti", 0x10DE);
+        Engine::Shutdown();
+    }
 
     // The set's own Model B is damaged: today's line for it, nothing about the weights set, Model A runs
     Bytes damaged = stock;
     damaged[1] ^= 1;
     Sleep(30);
     Put(root / set / "modelB" / "int8_set3.bin", damaged);
+    Engine::Shutdown();
     choose("One");
     CHECK(Engine::Input().modelBFile == "int8_set3.bin" && Engine::WeightsBNow("One") == WeightsBState::Stock);
     CHECK(Engine::Route().PassRunsOnEngine(1) && !Engine::Route().PassRunsOnEngine(2) && Engine::KeyPart() == "|e=1");
 
     Engine::Shutdown();
     Engine::TestLoader() = nullptr;
+    Engine::TestUnpack() = nullptr;
     fs::remove_all(os, ec);
     printf(failures ? "nr_engine_weights_b_smoke: %d FAILED\n" : "nr_engine_weights_b_smoke: OK\n", failures);
     return failures ? 1 : 0;

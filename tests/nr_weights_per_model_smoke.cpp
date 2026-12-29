@@ -51,6 +51,10 @@ int main()
     NoteFile(int8, "WEIGHTS_CC_SMALL_FP8.1A2B3C4D.diff");
     CHECK(int8.b8 && int8.b);
     CHECK(!m.b8 && !none.b8);
+    Models plain; // an INT8 file is a difference file
+    NoteFile(plain, "WEIGHTS_CC_SMALL_INT8.1A2B3C4D.bin");
+    NoteFile(plain, "WEIGHTS_CC_SMALL_INT8.1A2B3C4D.txt");
+    CHECK(!plain.b8);
 
     // Migration: both models take the old set, whatever is on disk (the first config read runs before the
     // OptiScaler folder is known, so there is nothing to look at)

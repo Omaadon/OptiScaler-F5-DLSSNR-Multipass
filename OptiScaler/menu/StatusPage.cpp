@@ -378,7 +378,7 @@ void RenderFork(Config* config, float menuResScale)
                 Row("  Model",
                     NrModelText(config->DlssNrPreset.value_or_default(), setA, setB,
                                 DlssNr::WeightsOutcome::NotInUse(kindA) ? DlssNr::WeightsOutcome::ShortText(kindA) : "",
-                                notInUseB ? DlssNr::WeightsOutcome::ShortText(kindB) : ""));
+                                notInUseB ? DlssNr::WeightsOutcome::ShortText(kindB) : summary.weightsBNotInUse));
                 if (!summary.weightsB.empty())
                     Row("  Preset B weights", summary.weightsB);
                 Row("  Passes", NrPassesText(config->DlssNrPasses.value_or_default(),

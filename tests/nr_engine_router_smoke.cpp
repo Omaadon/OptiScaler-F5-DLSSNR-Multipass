@@ -717,6 +717,7 @@ int main()
         static std::vector<int> presets;
         static std::vector<std::pair<std::wstring, int>> configuredB;
         static bool configureBFails = false;
+        static std::wstring failFolder; // only this Model B folder is refused
         static int configuredA = 0;
         struct B
         {
@@ -736,7 +737,7 @@ int main()
             static int ConfigureB(const wchar_t* dir, int weights)
             {
                 configuredB.emplace_back(dir, weights);
-                return configureBFails ? 0 : 1;
+                return configureBFails || (!failFolder.empty() && dir == failFolder) ? 0 : 1;
             }
         };
         const auto make = [](bool withB)
@@ -824,6 +825,32 @@ int main()
             void* back = CreateOn(s, 2, dev);
             CHECK(s.Owns(back) && configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
             for (void* f : { passA, own, chosen, back })
+                s.Release(f);
+
+            // Records the plugin refuses: the set's own take over in the same call, once, and Model A sees nothing of it
+            const int fwd = g_fwdCreates;
+            failFolder = L"C:/cache/modelB_2";
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            CHECK(!s.ModelBFellBack());
+            size_t asked = configuredB.size();
+            void* fell = CreateOn(s, 2, dev);
+            CHECK(s.Owns(fell) && configuredB.size() == asked + 2 && configuredB[asked].first == failFolder &&
+                  configuredB.back().first == L"C:/set/modelB" && configuredB.back().second == 3);
+            CHECK(s.ModelBFellBack() && s.ModelBReady() && !s.ModelBFailed());
+            CHECK(!s.FailedEarlier() && g_fwdCreates == fwd && s.PassRunsOnEngine(1) && s.PassRunsOnEngine(2));
+            void* again = CreateOn(s, 2, dev); // the refused ones are not asked for again
+            CHECK(s.Owns(again) && configuredB.back().first == L"C:/set/modelB");
+            // the set's own fail too: the DLL, as without a weights set
+            s.SetModelB(true, failFolder, 2, L"C:/set/modelB", 3);
+            CHECK(!s.ModelBFellBack());
+            configureBFails = true;
+            asked = configuredB.size();
+            void* dll = CreateOn(s, 2, dev);
+            CHECK(!s.Owns(dll) && configuredB.size() == asked + 2 && g_fwdCreates == fwd + 1 && s.ModelBFailed() &&
+                  !s.FailedEarlier() && s.PassRunsOnEngine(1));
+            configureBFails = false;
+            failFolder.clear();
+            for (void* f : { fell, again, dll })
                 s.Release(f);
         }
         // Several passes at once (pass 1 on Preset B, pass 2 on Preset A with changed Model A weights): the wait is for

@@ -41,6 +41,7 @@ inline bool StartsWithNoCase(std::string_view text, std::string_view prefix)
 inline void NoteFile(Models& m, std::string_view file)
 {
     const bool bin = file.size() >= 4 && StartsWithNoCase(file.substr(file.size() - 4), ".bin");
+    const bool diff = file.size() >= 5 && StartsWithNoCase(file.substr(file.size() - 5), ".diff");
     if (StartsWithNoCase(file, "WEIGHTS_HT.") || StartsWithNoCase(file, "WEIGHTS_PL."))
     {
         m.a = true;
@@ -51,9 +52,9 @@ inline void NoteFile(Models& m, std::string_view file)
         m.b = true;
         m.bBin = m.bBin || bin;
     }
-    else if (StartsWithNoCase(file, "WEIGHTS_CC_SMALL_INT8."))
+    else if (StartsWithNoCase(file, "WEIGHTS_CC_SMALL_INT8.") && diff)
     {
-        m.b8 = true;
+        m.b8 = true; // only the difference file: the INT8 sets read no full one
     }
 }
 

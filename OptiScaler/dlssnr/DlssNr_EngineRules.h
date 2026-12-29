@@ -890,7 +890,7 @@ inline const File* ListedB(const Manifest& m, const std::string& name)
 enum class Int8Files
 {
     None,       // no INT8 file at all
-    OtherStock, // INT8 files, all made for other records
+    OtherStock, // difference files, all made for other records
     Incomplete, // the difference file or its list is missing
     Found
 };
@@ -900,7 +900,10 @@ inline Int8Files FindInt8Files(const std::vector<std::string>& names, uint32_t s
     bool any = false, diff = false, list = false;
     for (const std::string& name : names)
     {
-        any = any || WeightsRules::StartsWithNoCase(name, std::string(WeightsRules::kResourceBInt8) + ".");
+        // Only a difference file says that: a .bin or another file under the same name is nothing the set can read
+        WeightsRules::Models models;
+        WeightsRules::NoteFile(models, name);
+        any = any || models.b8;
         diff = diff || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".diff"));
         list = list || EqualsNoCase(name, Int8WeightsFile(stockCrc, ".txt"));
     }
@@ -961,14 +964,16 @@ inline bool RecordsListFits(std::string_view list, std::string_view own)
 // how the folder looks. Every state but InUse runs the kernel set's own Model B records.
 enum class WeightsBState
 {
-    Stock,       // none chosen
-    InUse,       // the set's INT8 file runs
-    Reading,     // the check is running
-    NoInt8File,  // the folder has none
-    OtherStock,  // made for another version of the kernel set's records
-    Damaged,     // the difference file or its list is damaged or missing
-    NoNumber,    // no weights number of the plugin is free any more this session
-    CannotUnpack // the unpacked records could not be made or written
+    Stock,         // none chosen
+    InUse,         // the set's INT8 file runs
+    Reading,       // there is a file for this set, and it is being read
+    NoInt8File,    // the folder has none
+    OtherStock,    // made for another version of the kernel set's records
+    Damaged,       // the difference file or its list is damaged or missing
+    NoNumber,      // no weights number of the plugin is free any more this session
+    CannotUnpack,  // the unpacked records could not be made or written
+    OwnUnreadable, // the kernel set's own Model B files could not be read, which the difference is against
+    CannotStart    // the plugin could not start Model B with them
 };
 
 inline bool WeightsBWarns(WeightsBState s)
@@ -976,7 +981,8 @@ inline bool WeightsBWarns(WeightsBState s)
     return s != WeightsBState::Stock && s != WeightsBState::InUse && s != WeightsBState::Reading;
 }
 
-// Something the player can put right outside the game: a flip of the Neural Rendering switch looks again
+// Something the player can put right outside the game: a flip of the Neural Rendering switch, or picking the entry
+// again, looks at the file again
 inline bool WeightsBRetry(WeightsBState s) { return WeightsBWarns(s) && s != WeightsBState::NoNumber; }
 
 // The one sentence about it, for the menu, the Status page and the log ("" = nothing to say)
@@ -997,13 +1003,43 @@ inline std::string WeightsBLine(WeightsBState s, const std::string& kernelSet)
     case WeightsBState::OtherStock:
         return notUsed + "its INT8 file was made for another version of the kernel set." + own;
     case WeightsBState::Damaged:
-        return notUsed + "the INT8 file is damaged. Copy the weights set again." + own;
+        return notUsed + "the INT8 file is damaged. Copy the weights set again, then pick it again." + own;
     case WeightsBState::NoNumber:
         return notUsed + "too many weights sets tried this session. Restart the game to use this one.";
     case WeightsBState::CannotUnpack:
-        return notUsed + "the INT8 file could not be unpacked (disk full or folder read-only)." + own;
+        return notUsed +
+               "the INT8 file could not be unpacked (not enough memory or disk space, or the folder is read-only)." +
+               own;
+    case WeightsBState::OwnUnreadable:
+        return notUsed + "the kernel set's own Model B files could not be read. Copy the nr_kernels folder again.";
+    case WeightsBState::CannotStart:
+        return notUsed + "Model B did not start with the INT8 file." + own;
     }
     return {};
+}
+
+// The same in a few words, for the Status page's Model row ("" = in use, or nothing to say)
+inline const char* WeightsBShort(WeightsBState s)
+{
+    switch (s)
+    {
+    case WeightsBState::NoInt8File:
+        return "no INT8 file";
+    case WeightsBState::OtherStock:
+        return "INT8 file for another kernel set";
+    case WeightsBState::Damaged:
+        return "INT8 file damaged";
+    case WeightsBState::NoNumber:
+        return "too many sets tried";
+    case WeightsBState::CannotUnpack:
+        return "cannot unpack";
+    case WeightsBState::OwnUnreadable:
+        return "kernel set unreadable";
+    case WeightsBState::CannotStart:
+        return "Model B did not start";
+    default:
+        return "";
+    }
 }
 
 // The weights numbers (1 to 7) Model B's records run under, for the session. The router's wait for old weights to leave
@@ -1013,6 +1049,12 @@ class WeightsBNumbers
 {
   public:
     // `scope`: the kernel set (each has its own plugin, so its own numbers). `records`: what tells the records apart.
+    // Would Assign find a number? Asked before the records are unpacked: a number is only spent on good ones.
+    bool HasRoom(const std::string& scope, int stockNumber, const std::string& records) const
+    {
+        WeightsBNumbers copy = *this;
+        return copy.Assign(scope, stockNumber, records) != 0;
+    }
     // `preferred`: taken when it is free. 0 = none is free.
     int Assign(const std::string& scope, int stockNumber, const std::string& records, int preferred = 0)
     {
@@ -1034,6 +1076,90 @@ class WeightsBNumbers
   private:
     std::map<std::string, std::map<int, std::string>> _used;
 };
+
+// ---- Who runs the passes on Preset B and Default, and what the menu and the Status page say about the weights set
+
+struct ModelBFacts
+{
+    bool usable = false;   // the latched set runs Model B, or will when its check ends
+    bool dllSmall = false; // Default is Model B too
+    WeightsBState state = WeightsBState::Stock;
+    std::string kernelSet;
+};
+
+// A latched set that lists Model B may still not run it: a refused card or folder, a damaged file, an old plugin, a
+// failed create. Preset B is on the DLL then, and the DLL's file is the one that counts.
+inline bool ModelBUsable(bool listsModelB, bool refused, bool checking, bool ready)
+{
+    return listsModelB && !refused && (checking || ready);
+}
+
+// Does any of these passes run on the engine's Model B once it is ready?
+inline bool AnyPassWantsModelB(const std::vector<unsigned>& presets, bool dllSmall)
+{
+    for (const unsigned preset : presets)
+        if (ModelFor({ true, true, true, dllSmall }, preset) == Net::B)
+            return true;
+    return false;
+}
+
+struct ModelBUse
+{
+    bool onEngine = false; // the engine set's Model B: its own weights, or the weights set's INT8 file
+    bool onDll = false;    // the weights set's file for the DLL
+    std::string line;      // about the engine's passes ("" = nothing to say)
+    bool warns = false;    // amber, not grey
+    std::string notInUse;  // the few words for the Model row
+};
+
+inline ModelBUse UseOfModelB(const std::vector<unsigned>& presets, const ModelBFacts& f)
+{
+    ModelBUse use;
+    for (const unsigned preset : presets)
+    {
+        if (preset == 1)
+            continue;
+        (ModelFor({ true, true, f.usable, f.dllSmall }, preset) == Net::B ? use.onEngine : use.onDll) = true;
+    }
+    if (use.onEngine)
+    {
+        use.line = WeightsBLine(f.state, f.kernelSet);
+        use.warns = WeightsBWarns(f.state);
+        if (!use.onDll)
+            use.notInUse = WeightsBShort(f.state);
+    }
+    return use;
+}
+
+// What stands behind a weights set's name in the Preset B list. `state`: what the check found, for the chosen entry
+// (Stock for the others and before a check): it wins over the file names, so the entry and the line under the list
+// never disagree.
+inline const char* WeightsBSuffix(const WeightsRules::Models& files, bool engineRunsModelB, WeightsBState state)
+{
+    if (!engineRunsModelB)
+        return !files.b ? " (no file for this model)" : "";
+    const bool noFile = state == WeightsBState::Stock ? !files.b8 : state == WeightsBState::NoInt8File;
+    return noFile ? " (no INT8 file)" : "";
+}
+
+// The menu's line about the forwarder ("both models run the DLL's own weights") is about passes on the DLL. False when
+// every pass that uses a chosen set runs on the engine, which never asks the forwarder.
+inline bool ForwarderLineCounts(const std::vector<unsigned>& presets, bool chosenA, bool chosenB, bool engineRunsA,
+                                const ModelBFacts& f)
+{
+    bool onEngine = false;
+    for (const unsigned preset : presets)
+    {
+        if (!(preset == 1 ? chosenA : chosenB))
+            continue;
+        const bool engine =
+            preset == 1 ? engineRunsA : ModelFor({ true, true, f.usable, f.dllSmall }, preset) == Net::B;
+        if (!engine)
+            return true;
+        onEngine = true;
+    }
+    return !onEngine;
+}
 
 // Reuse bottleneck, per evaluation, for an engine feature: what the plugin is asked (nr_engine_set_reuse)
 enum class ReuseMode

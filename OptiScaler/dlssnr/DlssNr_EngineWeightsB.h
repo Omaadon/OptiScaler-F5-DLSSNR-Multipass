@@ -1,16 +1,20 @@
 #pragma once
 // [DlssNr] WeightsSetB on an INT8 engine set: makes the folder the plugin reads Model B from out of a weights set's
 // INT8 file. That file is a difference file (DlssNr_WeightsDiff.h) against the kernel set's own Model B records; the
-// result (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the result>\, as int8_set<number>.bin
-// and .txt with a copy of the kernel set's modelB_i8.plan. All of it runs on the engine check's worker thread
-// (DlssNr_Engine.h) and stops when that check is cancelled. No config and no graphics API:
+// result (over 200 MB) is unpacked once into nr_kernels\cache\modelB_<CRC32 of the records>_<CRC32 of their list>\, as
+// int8_set<number>.bin and .txt with a copy of the kernel set's modelB_i8.plan. All of it runs on a worker thread of
+// DlssNr_Engine.h and stops when that is cancelled. No config and no graphics API:
 // tests/nr_engine_weights_b_smoke.cpp runs it on real folders. The rules (names, numbers, words) are in
 // DlssNr_EngineRules.h.
 //
 // The cache is only trusted by content: the unpacked records are read once per session and must have the size and CRC32
 // the difference file names; after that their size and write time stand for them (EngineRules::VerifiedSets), as for
 // the kernel set's own files. The weights number is part of the file name and is given out per session: the number the
-// cache already has is taken when it is free, otherwise the file is renamed inside its folder.
+// cache already has is taken when it is free, otherwise the file gets a second name (a hard link) in its folder.
+//
+// Two games can share one OptiScaler folder. So a file is written under a name of its own process and then renamed, one
+// that is already there and good is used as it is, and the records in use are held open without the right to delete
+// them (HoldRecords): Windows then refuses to let another process, or this one, take them away.
 
 #include "DlssNr_EngineRules.h"
 #include "DlssNr_WeightsUnpack.h"
@@ -47,8 +51,9 @@ struct Job
     std::filesystem::path ownDir;    // the kernel set's modelB folder; its files are checked already
     std::filesystem::path cacheRoot; // nr_kernels\cache
     std::string kernelSet;
-    int stockNumber = 0;     // model_b
-    EngineRules::File stock; // the own records, as listed in set.txt
+    int stockNumber = 0;                // model_b
+    EngineRules::File stock;            // the own records, as listed in set.txt
+    std::atomic<bool>* found = nullptr; // set once there is a file for these records (the menu says it is being read)
 };
 
 struct Result
@@ -57,10 +62,22 @@ struct Result
     std::filesystem::path folder; // InUse: what the plugin is configured with
     int number = 0;
     uint32_t crc = 0;      // of the records in use
+    uint32_t listCrc = 0;  // and of their list, which holds the blend weight
     bool unpacked = false; // unpacked now, not taken from the cache
     bool cancelled = false;
-    std::string detail; // for the log
+    std::string detail;         // for the log
+    std::shared_ptr<void> hold; // InUse: keeps the records from being deleted
 };
+
+// Open for reading, shared for reading only. Null when it cannot be opened; a create that finds the file gone then runs
+// the kernel set's own records (Router::Create).
+inline std::shared_ptr<void> HoldRecords(const std::filesystem::path& file)
+{
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return nullptr;
+    return std::shared_ptr<void>(h, [](void* handle) { CloseHandle(handle); });
+}
 
 inline bool ReadWhole(const std::filesystem::path& file, unsigned long long size, const std::atomic<bool>& cancel,
                       Bytes& out)
@@ -90,10 +107,13 @@ inline bool ReadSmall(const std::filesystem::path& file, const std::atomic<bool>
     return !ec && size > 0 && size <= kMaxSmallFile && ReadWhole(file, size, cancel, out);
 }
 
-// Written beside its place and then renamed: a file with the final name is always a whole one
-inline bool WriteWhole(const std::filesystem::path& file, const Bytes& data, const std::atomic<bool>& cancel)
+// Written beside its place, under a name no other process or thread uses, and then renamed: a file with the final name
+// is always a whole one. `replace` = false: a file that is there by then stays (another process was first).
+inline bool WriteWhole(const std::filesystem::path& file, const Bytes& data, const std::atomic<bool>& cancel,
+                       bool replace = true)
 {
-    const std::filesystem::path temp = std::filesystem::path(file) += L".tmp";
+    const std::filesystem::path temp = std::filesystem::path(file) +=
+        L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
     std::error_code ec;
     bool ok = true;
     {
@@ -107,9 +127,7 @@ inline bool WriteWhole(const std::filesystem::path& file, const Bytes& data, con
         out.close();
         ok = !out.fail() && !cancel;
     }
-    if (ok)
-        std::filesystem::rename(temp, file, ec);
-    if (ok && !ec)
+    if (ok && MoveFileExW(temp.c_str(), file.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0))
         return true;
     std::filesystem::remove(temp, ec);
     return false;
@@ -117,10 +135,18 @@ inline bool WriteWhole(const std::filesystem::path& file, const Bytes& data, con
 
 inline bool WriteWhenOther(const std::filesystem::path& file, const Bytes& data, const std::atomic<bool>& cancel)
 {
-    Bytes there;
-    if (ReadSmall(file, cancel, there) && there == data)
-        return true;
-    return WriteWhole(file, data, cancel);
+    // Refused for a moment while another process reads or writes the same file (with the same content): tried again
+    for (int tries = 0; tries < 50 && !cancel; ++tries)
+    {
+        Bytes there;
+        if ((ReadSmall(file, cancel, there) && there == data) || WriteWhole(file, data, cancel))
+            return true;
+        std::error_code ec;
+        if (!std::filesystem::exists(file, ec)) // nobody has it: the folder cannot be written
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
 }
 
 inline std::string RecordsName(int number, const char* extension)
@@ -131,16 +157,52 @@ inline std::string RecordsName(int number, const char* extension)
 // What says which weights set and which own records a cache folder was made for
 inline constexpr const char* kMadeFor = "made_for.txt";
 
-// Removes a cache folder's own files by name, then the folder when nothing else is in it
+// Unfinished files of a game that was closed while it wrote (over 200 MB). One that is being written cannot be deleted,
+// and one that is about to get its final name is younger than a minute.
+inline void RemoveLeftovers(const std::filesystem::path& dir)
+{
+    std::vector<std::filesystem::path> old;
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::filesystem::directory_iterator it(dir, ec);
+    for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+    {
+        std::error_code ignored;
+        if (it->path().extension() == L".tmp" &&
+            now - std::filesystem::last_write_time(it->path(), ignored) > std::chrono::minutes(1) && !ignored)
+            old.push_back(it->path());
+    }
+    for (const auto& file : old)
+        std::filesystem::remove(file, ec);
+}
+
+// Removes a cache folder's own files by name, then the folder when nothing else is in it. The records go first: while a
+// process holds them, everything stays.
 inline void RemoveCacheFolder(const std::filesystem::path& dir)
 {
     std::error_code ec;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
-        for (const char* extension : { ".bin", ".txt", ".bin.tmp", ".txt.tmp" })
-            std::filesystem::remove(dir / RecordsName(n, extension), ec);
-    for (const char* name : { "modelB_i8.plan", "modelB_i8.plan.tmp", "made_for.txt", "made_for.txt.tmp" })
-        std::filesystem::remove(dir / name, ec);
+    {
+        std::filesystem::remove(dir / RecordsName(n, ".bin"), ec);
+        if (ec)
+            return;
+    }
+    for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
+        std::filesystem::remove(dir / RecordsName(n, ".txt"), ec);
+    std::filesystem::remove(dir / "modelB_i8.plan", ec);
+    std::filesystem::remove(dir / kMadeFor, ec);
+    RemoveLeftovers(dir);
     std::filesystem::remove(dir, ec);
+}
+
+// After a write that failed: the folder goes unless it holds records, which are another process's then
+inline void RemoveIfNoRecords(const std::filesystem::path& dir)
+{
+    std::error_code ec;
+    for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax; ++n)
+        if (std::filesystem::exists(dir / RecordsName(n, ".bin"), ec) || ec)
+            return;
+    RemoveCacheFolder(dir);
 }
 
 // A weights set that was replaced by a newer one leaves its old unpacked records behind (over 200 MB): the folders made
@@ -180,7 +242,14 @@ struct Unpacking
         static std::atomic<bool> busy { false };
         return busy;
     }
-    ~Unpacking() { Busy() = false; }
+    ~Unpacking()
+    {
+        // Freed before the next one may start
+        Bytes().swap(file);
+        Bytes().swap(stock);
+        Bytes().swap(out);
+        Busy() = false;
+    }
 };
 
 // Null when cancelled. Throws bad_alloc like any allocation.
@@ -278,58 +347,66 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
         return end(State::Damaged, diffName + ": " + WeightsDiff::Reason(status));
     result.crc = WeightsDiff::detail::Rd32(header + 20);
 
+    if (job.found != nullptr)
+        *job.found = true;
+
     // The records list: copied as it is, after a look that the plugin will take it
     Bytes list, ownList, plan;
     if (!ReadSmall(job.ownDir / RecordsName(job.stockNumber, ".txt"), cancel, ownList) ||
         !ReadSmall(job.ownDir / "modelB_i8.plan", cancel, plan))
-        return end(State::CannotUnpack, "the kernel set's own Model B files could not be read");
+        return end(State::OwnUnreadable, "its list or plan");
     const auto text = [](const Bytes& b)
     { return std::string_view(reinterpret_cast<const char*>(b.data()), b.size()); };
     if (!ReadSmall(job.choice.folder / listName, cancel, list) ||
         !EngineRules::RecordsListFits(text(list), text(ownList)))
         return end(State::Damaged, listName + " does not fit the kernel set's records");
 
-    // Unpacked before? Any number's file will do: the content decides
-    const std::string folderName = "modelB_" + EngineRules::Hex8(result.crc);
+    result.listCrc = WeightsDiff::Crc32(list.data(), list.size());
+
+    // The list is part of the folder's name: other records or another list are another file to the plugin, which knows
+    // its records by their path
+    const std::string folderName = "modelB_" + EngineRules::Hex8(result.crc) + "_" + EngineRules::Hex8(result.listCrc);
     const fs::path dir = job.cacheRoot / folderName;
     const auto entryFor = [&](int number)
     { return EngineRules::File { RecordsName(number, ".bin"), job.stock.size, result.crc, {} }; };
     const auto stampFor = [&](int number) { return EngineRules::FolderStamp(dir, { entryFor(number) }, folderName); };
+    const auto good = [&](int number)
+    {
+        const std::string stamp = stampFor(number); // empty = not there, or another size
+        if (stamp.empty())
+            return false;
+        if (!verified.Has(stamp) &&
+            !EngineRules::CheckFile(dir / RecordsName(number, ".bin"), entryFor(number), cancel))
+            return false;
+        verified.Add(stamp);
+        return true;
+    };
+
+    // Unpacked before? Any number's file will do: the content decides
     int cached = 0;
     for (int n = 1; n <= EngineRules::WeightsBNumbers::kMax && cached == 0; ++n)
     {
-        const std::string stamp = stampFor(n); // empty = not there, or another size
-        if (stamp.empty())
-            continue;
-        if (verified.Has(stamp) || EngineRules::CheckFile(dir / RecordsName(n, ".bin"), entryFor(n), cancel))
+        // Asked first: a file that another game finishes just after the look at it is not a damaged one
+        const bool there = fs::exists(dir / RecordsName(n, ".bin"), ec);
+        if (there && good(n))
             cached = n;
         if (cancel)
             return end(State::Reading, {});
+        if (there && cached == 0)
+            fs::remove(dir / RecordsName(n, ".bin"), ec); // damaged: of no use to anybody
     }
-
-    result.number = numbers.Assign(job.kernelSet, job.stockNumber, folderName, cached);
-    if (result.number == 0)
+    if (!numbers.HasRoom(job.kernelSet, job.stockNumber, folderName))
         return end(State::NoNumber, "all weights numbers are taken");
-    const fs::path records = dir / RecordsName(result.number, ".bin");
-    const std::string madeForText =
-        job.choice.name + "\n" + EngineRules::Hex8(job.stock.crc) + "\n"; // the weights set, and what it is against
-    const Bytes madeFor(madeForText.begin(), madeForText.end());
 
-    if (cached != 0 && cached != result.number)
-    {
-        fs::rename(dir / RecordsName(cached, ".bin"), records, ec);
-        if (ec)
-            return end(State::CannotUnpack, "the cached records could not be renamed: " + ec.message());
-        fs::remove(dir / RecordsName(cached, ".txt"), ec);
-    }
+    std::shared_ptr<Unpacking> work;
     if (cached == 0)
     {
-        const auto work = BeginUnpacking(cancel);
+        work = BeginUnpacking(cancel);
         if (!work)
             return end(State::Reading, {});
         work->stockCrc = job.stock.crc;
         if (!ReadWhole(job.ownDir / RecordsName(job.stockNumber, ".bin"), job.stock.size, cancel, work->stock))
-            return end(State::CannotUnpack, "the kernel set's own Model B records could not be read");
+            return end(State::OwnUnreadable, "its records");
         if (!ReadWhole(diffFile, diffSize, cancel, work->file))
             return end(State::Damaged, diffName + " could not be read");
         if (!RunUnpacking(work, unpack, cancel))
@@ -343,20 +420,51 @@ inline Result PrepareUnguarded(const Job& job, EngineRules::WeightsBNumbers& num
                        diffName + ": " + WeightsDiff::Reason(work->status) +
                            (work->osError != 0 ? " (error " + std::to_string(work->osError) + ")" : std::string()));
         }
-        RemoveCacheFolder(dir); // what an earlier, interrupted or damaged one left
-        fs::create_directories(dir, ec);
-        if (!WriteWhole(records, work->out, cancel))
+    }
+
+    // The records are good: now they get their number, and a file under it
+    result.number = numbers.Assign(job.kernelSet, job.stockNumber, folderName, cached);
+    const fs::path records = dir / RecordsName(result.number, ".bin");
+    const std::string madeForText =
+        job.choice.name + "\n" + EngineRules::Hex8(job.stock.crc) + "\n"; // the weights set, and what it is against
+    const Bytes madeFor(madeForText.begin(), madeForText.end());
+    fs::create_directories(dir, ec);
+    RemoveLeftovers(dir);
+    // First of all, so a game closed half way through does not leave records nothing would ever remove
+    if (!fs::exists(dir / kMadeFor, ec))
+        WriteWhole(dir / kMadeFor, madeFor, cancel);
+    if (cached != result.number)
+    {
+        // Another process may have written the same file since: then it is used, never replaced or deleted
+        bool there = good(result.number);
+        if (!there && cached != 0)
         {
-            RemoveCacheFolder(dir);
+            fs::create_hard_link(dir / RecordsName(cached, ".bin"), records, ec);
+            there = !ec;
+            if (!there) // no hard links on this drive: a copy
+            {
+                Bytes copy;
+                there = ReadWhole(dir / RecordsName(cached, ".bin"), job.stock.size, cancel, copy) &&
+                        WriteWhole(records, copy, cancel, false);
+            }
+        }
+        else if (!there)
+        {
+            there = WriteWhole(records, work->out, cancel, false);
+            result.unpacked = there;
+        }
+        if (!there && !good(result.number))
+        {
+            RemoveIfNoRecords(dir);
             return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
         }
-        result.unpacked = true;
     }
-    if (!WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||
+    work.reset();
+    result.hold = HoldRecords(records);
+    if (!result.hold || !WriteWhenOther(dir / RecordsName(result.number, ".txt"), list, cancel) ||
         !WriteWhenOther(dir / "modelB_i8.plan", plan, cancel))
         return end(State::CannotUnpack, EngineRules::PathText(dir) + " cannot be written");
-    if (result.unpacked && WriteWhenOther(dir / kMadeFor, madeFor, cancel))
-        RemoveOlder(job.cacheRoot, dir, madeFor, cancel);
+    RemoveOlder(job.cacheRoot, dir, madeFor, cancel);
     verified.Add(stampFor(result.number));
     result.folder = dir;
     return end(State::InUse, diffName);

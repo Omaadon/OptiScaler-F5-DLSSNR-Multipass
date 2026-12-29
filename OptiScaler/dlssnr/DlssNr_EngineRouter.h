@@ -162,10 +162,14 @@ class Router
         _ready = ready && _plugin.Usable();
         _packDir = packDir;
         _modelB = false;
+        _ownDirB.clear();
+        _fellBackB = false;
     }
     // The set's Model B files are checked and its folder and weights number are what the plugin is given. Only counts
-    // when the plugin has the export (an older plugin cannot run it).
-    void SetModelB(bool ready, const std::wstring& folderB, int weights)
+    // when the plugin has the export (an older plugin cannot run it). `ownFolder` and `ownWeights`: the set's own Model
+    // B when `folderB` is a player's weights set; a create that fails with that one runs the set's own instead.
+    void SetModelB(bool ready, const std::wstring& folderB, int weights, const std::wstring& ownFolder = {},
+                   int ownWeights = 0)
     {
         std::lock_guard<std::mutex> lock(_m);
         _modelB = ready;
@@ -173,6 +177,20 @@ class Router
         _reasonB.clear();
         _packDirB = folderB;
         _weightsB = weights;
+        _ownDirB = ownFolder;
+        _ownWeightsB = ownWeights;
+        _fellBackB = false;
+    }
+    std::string ModelBFellBackReason()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        return _fellBackReason;
+    }
+    // Model B could not start with the player's weights set and runs on the set's own (until the next SetModelB)
+    bool ModelBFellBack()
+    {
+        std::lock_guard<std::mutex> lock(_m);
+        return _fellBackB;
     }
     // The model DLL is known to have the small network (EngineRules::SmallModelIn): Default and 3 are Model B then
     void SetDllSmall(bool has)
@@ -275,6 +293,7 @@ class Router
         bool useEngine = false;
         bool modelB = false;
         bool insertedDevice = false;
+        bool startAgain = false;
         {
             std::lock_guard<std::mutex> lock(_m);
             const EngineRules::Net net = EngineRules::ModelFor(FactsLocked(), (unsigned) preset);
@@ -326,16 +345,31 @@ class Router
                 RetireLocked(device, plugin);
                 return feature;
             }
+            // A Model B that cannot start with the player's weights set starts with the set's own, in this same call
+            // (as the DLL would take over below). Once: there is nothing left to fall back to after it.
+            if (modelB && !_ownDirB.empty() && packB == _packDirB)
+            {
+                _packDirB = _ownDirB;
+                _weightsB = _ownWeightsB;
+                _ownDirB.clear();
+                _fellBackB = true;
+                _fellBackReason = failure;
+                RetireLocked(device, plugin);
+                startAgain = true;
+            }
             // A Model B that cannot start only takes Preset B off the engine; a Model A failure takes the engine off
-            if (modelB)
+            else if (modelB)
                 NoteModelBFailureLocked(failure);
             else
                 NoteFailureLocked(failure);
-            ++_counters.engineFallbacks;
-            ++_counters.forwarderCreates;
-            // A create that failed half way may have left buffers behind: whatever the plugin keeps for a size that
-            // no live feature of this device uses is set aside (it is freed behind the fence, like after a resize)
-            RetireLocked(device, plugin);
+            if (!startAgain)
+            {
+                ++_counters.engineFallbacks;
+                ++_counters.forwarderCreates;
+                // A create that failed half way may have left buffers behind: whatever the plugin keeps for a size that
+                // no live feature of this device uses is set aside (it is freed behind the fence, like after a resize)
+                RetireLocked(device, plugin);
+            }
         }
         else
         {
@@ -345,6 +379,9 @@ class Router
             _lastEngineCall = false;
             _lastError.clear();
         }
+        if (startAgain)
+            return Create(snippet, data, device, cmd, caps, w, h, preset, intensity, style, structure, tone, skin,
+                          autoMask, uiCorrection);
         return fwd.create ? fwd.create(snippet, data, device, cmd, caps, w, h, preset, intensity, style, structure,
                                        tone, skin, autoMask, uiCorrection)
                           : nullptr;
@@ -782,6 +819,10 @@ class Router
     bool _dllSmall = false;     // the model DLL has the small network
     std::wstring _packDirB;     // Model B's folder
     int _weightsB = 0;          // Model B's weights number
+    std::wstring _ownDirB;      // the set's own Model B while a player's weights set runs (empty = no way back needed)
+    int _ownWeightsB = 0;
+    bool _fellBackB = false; // that way back was taken
+    std::string _fellBackReason;
     EvalHints _hints;
     std::map<void*, Feature> _features;
     std::map<std::pair<uintptr_t, ID3D12Device*>, Plugin> _devices; // (plugin id, device) -> that plugin
