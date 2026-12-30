@@ -115,7 +115,7 @@ pub fn older(from: &str, to: &str) -> Option<bool> {
 /// Is this the release the game already has, as far as name and hash tell?
 pub fn same_release(manifest_path: &Path, name: &str, sha256: &str) -> Result<bool> {
     let m = Manifest::load(manifest_path)?;
-    Ok(m.release.eq_ignore_ascii_case(name) && m.release_sha256.as_deref().map_or(true, |s| s.eq_ignore_ascii_case(sha256)))
+    Ok(m.release.eq_ignore_ascii_case(name) && m.release_sha256.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(sha256)))
 }
 
 fn from_release(source: &str) -> bool {
@@ -296,7 +296,7 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
             }
             (None, Some((now, crc32))) => {
                 // Without a list of what was kept at install, keeping is the safe default.
-                let was_kept = m.kept.as_ref().map_or(true, |k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
+                let was_kept = m.kept.as_ref().is_none_or(|k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
                 let choice = choices.get(path).copied().unwrap_or_else(|| {
                     if put_back || !(was_kept || hand_added_set(&game_dir, path, &dests)) {
                         Choice::default_for(path)
