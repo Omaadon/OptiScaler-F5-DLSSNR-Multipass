@@ -101,6 +101,7 @@ fn a_download_is_kept_only_if_it_is_the_promised_file() {
         sha256: sha256_bytes(&body),
         url: format!("{}{}", base, path),
         file: None,
+        packs: Vec::new(),
     };
     let files = || {
         let mut v: Vec<String> = std::fs::read_dir(app.downloads().join("nightly")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

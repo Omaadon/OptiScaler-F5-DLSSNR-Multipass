@@ -3,11 +3,12 @@ use crate::error::{Error, Result};
 use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::{local_now, stamp_name};
 use crate::manifest::{Entry, BACKUP_DIR, MANIFEST_NAME};
-use crate::mapping::{check_proxy, map_entry, Mapped};
-use crate::package::StagedPackage;
+use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, NVFP4_SOURCE, PACK_SOURCE};
+use crate::package::{StagedFile, StagedPackage};
+use crate::packs::Kind;
 use crate::{ini, paths};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -164,10 +165,33 @@ impl Plan {
         let mut dests: Vec<(String, String, String, u64)> = Vec::new(); // (dest, source, sha, size)
         let mut not_installed = Vec::new();
         let mut left_out = Vec::new();
+        let mut pack_links: HashMap<&str, String> = HashMap::new(); // pack id -> the link that left files of it out
+        let mut nvfp4_link = None;
         for f in &staged.files {
-            match map_entry(&f.zip_path, proxy) {
+            let pack = match f.zip_path.strip_prefix(PACK_SOURCE).and_then(|r| r.split_once('/')) {
+                Some((id, path)) => Some((
+                    staged.packs.iter().find(|p| p.id == id).ok_or_else(|| Error::Plan(format!("unknown pack in {}", f.zip_path)))?,
+                    path,
+                )),
+                None => None,
+            };
+            let mapped = match pack {
+                Some((p, path)) => map_pack((p.kind == Kind::Kernels).then_some(p.name.as_str()), path)
+                    .map(Mapped::Install)
+                    .ok_or_else(|| Error::Plan(format!("the pack {} may not bring {}", p.name, path)))?,
+                None => match f.zip_path.strip_prefix(NVFP4_SOURCE) {
+                    Some(dest) => Mapped::Install(dest.to_string()),
+                    None => map_entry(&f.zip_path, proxy),
+                },
+            };
+            match mapped {
                 Mapped::Install(dest) => {
                     if let Some(link) = paths::reparse_ancestor(&game_dir, &dest) {
+                        if let Some((p, _)) = pack {
+                            pack_links.insert(p.id.as_str(), link.clone());
+                        } else if f.zip_path.starts_with(NVFP4_SOURCE) {
+                            nvfp4_link = Some(link.clone());
+                        }
                         left_out.push(Skipped {
                             path: dest,
                             reason: format!("\"{}\" in the game folder is a junction or link; files are not written through it", link),
@@ -184,7 +208,36 @@ impl Plan {
                 not_installed.push(Skipped { path: name.clone(), reason: reason.to_string() });
             }
         }
-        dests.sort_by(|a, b| a.0.cmp(&b.0));
+        // A kernels pack wins over the release's file of the same path (the set list that names what the pack adds).
+        // Its files can only be in its own set's folder; every other double destination stays an error.
+        let of_kernel_pack: HashSet<String> = dests
+            .iter()
+            .filter(|d| staged.packs.iter().any(|p| p.kind == Kind::Kernels && d.1.starts_with(&format!("{}{}/", PACK_SOURCE, p.id))))
+            .map(|d| d.0.to_ascii_lowercase())
+            .collect();
+        dests.retain(|d| d.1.starts_with(PACK_SOURCE) || !of_kernel_pack.contains(&d.0.to_ascii_lowercase()));
+        let mut warnings = warnings;
+        for p in &staged.packs {
+            if let Some(link) = pack_links.get(p.id.as_str()) {
+                let prefix = format!("{}{}/", PACK_SOURCE, p.id);
+                let what = if dests.iter().any(|d| d.1.starts_with(&prefix)) { "Only partly installed" } else { "Not installed" };
+                warnings.push(format!("{}: {}. \"{}\" in the game folder is a junction or link, and files are never written through it.", what, p.name, link));
+            }
+        }
+        if let Some(link) = nvfp4_link {
+            warnings.push(format!("Not installed: wilsjo2's nvfp4 files. \"{}\" in the game folder is a junction or link, and files are never written through it.", link));
+        }
+        dests.sort_by_key(|d| d.0.to_ascii_lowercase());
+        // A kernel set's engine dll is the release's own where it has one: a pack's may be older.
+        let engines: Vec<(&str, &StagedFile)> = staged.files.iter().filter(|f| !f.zip_path.starts_with(PACK_SOURCE)).filter_map(|f| Some((engine_set(&f.zip_path)?, f))).collect();
+        let all_alike = engines.windows(2).all(|w| w[0].1.sha256 == w[1].1.sha256);
+        for d in dests.iter_mut().filter(|d| d.1.starts_with(PACK_SOURCE)) {
+            let Some(set) = engine_set(&d.0) else { continue };
+            let same_set = engines.iter().find(|e| e.0.eq_ignore_ascii_case(set));
+            if let Some((_, f)) = same_set.or_else(|| engines.first().filter(|_| all_alike)) {
+                (d.1, d.2, d.3) = (f.zip_path.clone(), f.sha256.clone(), f.size);
+            }
+        }
         for w in dests.windows(2) {
             if w[0].0.eq_ignore_ascii_case(&w[1].0) {
                 return Err(Error::Plan(format!("the release would put two files at {}", w[0].0)));
@@ -195,6 +248,7 @@ impl Plan {
         let mut adds = Vec::new();
         let mut existing = Vec::new();
         let mut kept: Vec<&str> = Vec::new();
+        let mut kept_nvfp4 = 0;
         let mut stamp: Option<String> = None;
         for (dest, source, sha, size) in &dests {
             let target = paths::join(&game_dir, dest);
@@ -203,11 +257,13 @@ impl Plan {
                     let (sha_old, crc, _) = hash_file(&target)?;
                     let choice = match choices.get(dest) {
                         Some(c) => *c,
+                        None if use_defaults && hand_added_set(&game_dir, dest, &dests) => Choice::Keep,
                         None if use_defaults => Choice::default_for(dest),
                         None => Choice::Replace,
                     };
                     existing.push(Existing { path: dest.clone(), choice, sha256: sha_old.clone(), is_proxy: dest.eq_ignore_ascii_case(proxy) });
                     if choice == Choice::Keep {
+                        kept_nvfp4 += usize::from(source.starts_with(NVFP4_SOURCE) && !crate::nvfp4::is_text(dest));
                         kept.push(dest);
                         continue;
                     }
@@ -227,6 +283,10 @@ impl Plan {
                 Err(e) => return Err(Error::io("look at", &target, e)),
             }
             adds.push(Entry::Add { path: dest.clone(), sha256: sha.clone(), size: *size, source: source.clone() });
+        }
+
+        if kept_nvfp4 > 0 {
+            warnings.push(format!("You keep other versions of {} of wilsjo2's nvfp4 files. The kernel sets that need them may not work.", kept_nvfp4));
         }
 
         // Ini edits: computed on the staged bytes so the resulting hash is known before anything runs.
@@ -273,6 +333,45 @@ impl Plan {
             warnings,
         })
     }
+}
+
+/// Is `dest` the set list of a kernel set the player added to by hand? Then ours could take their additions off the
+/// list: the set's folder holds something nothing in this plan brings, and no pack brings the set.
+fn hand_added_set(game_dir: &Path, dest: &str, dests: &[(String, String, String, u64)]) -> bool {
+    let parts: Vec<&str> = dest.split('/').collect();
+    let [a, b, set, file] = parts[..] else { return false };
+    if !(a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt")) {
+        return false;
+    }
+    let dir = format!("OptiScaler/nr_kernels/{}", set);
+    let prefix = format!("{}/", dir).to_ascii_lowercase();
+    !dests.iter().any(|d| d.1.starts_with(PACK_SOURCE) && d.0.to_ascii_lowercase().starts_with(&prefix)) && holds_more(game_dir, &dir, dests)
+}
+
+/// Is there a file or folder below `rel` that nothing in the plan brings? Our own leftovers do not count.
+fn holds_more(game_dir: &Path, rel: &str, dests: &[(String, String, String, u64)]) -> bool {
+    fs::read_dir(paths::join(game_dir, rel)).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".f5part") || name.contains(".f5kept") || name.contains(".f5bak_") {
+            return false;
+        }
+        let child = format!("{}/{}", rel, name);
+        let lower = child.to_ascii_lowercase();
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && !paths::is_reparse(&m)) {
+            let below = format!("{}/", lower);
+            !dests.iter().any(|d| d.0.to_ascii_lowercase().starts_with(&below)) || holds_more(game_dir, &child, dests)
+        } else {
+            !dests.iter().any(|d| d.0.to_ascii_lowercase() == lower)
+        }
+    })
+}
+
+/// `<set>` of `OptiScaler/nr_kernels/<set>/nr_engine.dll`.
+fn engine_set(path: &str) -> Option<&str> {
+    let mut p = path.split('/');
+    let (a, b, set, file) = (p.next()?, p.next()?, p.next()?, p.next()?);
+    let is = a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("nr_engine.dll");
+    (is && p.next().is_none()).then_some(set)
 }
 
 /// `canonicalize` on Windows returns `\\?\C:\...`; keep paths in the form the player knows.

@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use f5setup_core::mapping::{self, Mapped};
+use f5setup_core::nvfp4;
+use f5setup_core::packs;
 use f5setup_core::registry::{self, InstallRecord};
 use f5setup_core::*;
 use serde::Serialize;
@@ -186,6 +188,83 @@ async fn download_release(handle: tauri::AppHandle, state: tauri::State<'_, Stat
     Ok(res?.display().to_string())
 }
 
+/// A pack of the release `look_up_release` found.
+fn offered_pack(state: &State, channel: fetch::Channel, id: &str) -> Res<packs::PackOffer> {
+    let offers = state.offers.lock().unwrap();
+    let pack = offers.iter().find(|o| o.channel == channel).and_then(|o| o.packs.iter().find(|p| p.id == id));
+    pack.cloned().ok_or_else(|| ui_error("error", "That extra is not part of the release any more. Press Check again, or untick it and go on without it."))
+}
+
+/// Download one pack of the release. The window only names it.
+#[tauri::command]
+async fn download_pack(handle: tauri::AppHandle, state: tauri::State<'_, State>, channel: fetch::Channel, id: String) -> Res<()> {
+    let _busy = Busy::take(&state)?;
+    let pack = offered_pack(&state, channel, &id)?;
+    let app = dirs()?;
+    state.stop_download.store(false, Ordering::SeqCst);
+    state.log.line("DOWNLOAD", &pack.url, "");
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state: tauri::State<'_, State> = handle.state();
+        fetch::download_pack(&app, channel, &pack, &mut |done| {
+            let _ = handle.emit("download", Bytes { done, total: pack.size });
+            !state.stop_download.load(Ordering::SeqCst)
+        })
+    })
+    .await
+    .map_err(join_err)?;
+    match &res {
+        Ok(p) => state.log.line("DOWNLOADED", &p.display().to_string(), "size and SHA-256 match"),
+        Err(e) => state.log.line("DOWNLOAD_FAILED", &id, &e.to_string()),
+    }
+    res.map(|_| ()).map_err(UiError::from)
+}
+
+/// What the release's packs are for this game: which can be ticked, which are on this PC, and what the ticked ones
+/// need of wilsjo2's files.
+#[tauri::command]
+async fn extras_status(state: tauri::State<'_, State>, channel: fetch::Channel, exe_path: String, ticked: Vec<String>) -> Res<packs::Status> {
+    let app = dirs()?;
+    let offered: Vec<_> = state.offers.lock().unwrap().iter().filter(|o| o.channel == channel).flat_map(|o| o.packs.clone()).collect();
+    tauri::async_runtime::spawn_blocking(move || packs::status(&app, nvfp4::source(), channel, &offered, Path::new(&exe_path).parent(), &ticked))
+        .await
+        .map_err(join_err)
+}
+
+/// Download wilsjo2's nvfp4 files (our copy of his release).
+#[tauri::command]
+async fn download_nvfp4(handle: tauri::AppHandle, state: tauri::State<'_, State>) -> Res<()> {
+    let _busy = Busy::take(&state)?;
+    let src = nvfp4::source();
+    let app = dirs()?;
+    state.stop_download.store(false, Ordering::SeqCst);
+    state.log.line("DOWNLOAD", &src.url, "");
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state: tauri::State<'_, State> = handle.state();
+        nvfp4::download(&app, src, fetch::github, &mut |done| {
+            let _ = handle.emit("download", Bytes { done, total: src.ours.size });
+            !state.stop_download.load(Ordering::SeqCst)
+        })
+    })
+    .await
+    .map_err(join_err)?;
+    match &res {
+        Ok(()) => state.log.line("DOWNLOADED", &src.ours.zip, "size and SHA-256 match"),
+        Err(e) => state.log.line("DOWNLOAD_FAILED", &src.ours.zip, &e.to_string()),
+    }
+    res.map_err(UiError::from)
+}
+
+/// "I have the file": take wilsjo2's files from a zip on this PC.
+#[tauri::command]
+async fn import_nvfp4(state: tauri::State<'_, State>, path: String) -> Res<()> {
+    let _busy = Busy::take(&state)?;
+    let app = dirs()?;
+    let from = PathBuf::from(&path);
+    let res = tauri::async_runtime::spawn_blocking(move || nvfp4::import(&app, nvfp4::source(), &from)).await.map_err(join_err)?;
+    state.log.line(if res.is_ok() { "IMPORTED" } else { "IMPORT_REFUSED" }, &path, &res.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+    res.map_err(UiError::from)
+}
+
 #[derive(Serialize)]
 struct RuntimeItem {
     #[serde(flatten)]
@@ -268,12 +347,26 @@ fn cancel_download(state: tauri::State<'_, State>) {
 /// Open the release (the folder the setup is in, or a zip the player chose), unpack what is needed, build the
 /// change list. Nothing in the game folder changes.
 #[tauri::command]
-async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_path: String, proxy: String, preset: String, addons: Vec<String>, runtime: Option<String>) -> Res<Plan> {
+#[allow(clippy::too_many_arguments)]
+async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_path: String, proxy: String, preset: String, addons: Vec<String>, runtime: Option<String>, channel: Option<fetch::Channel>, extras: Vec<String>) -> Res<Plan> {
     let _busy = Busy::take(&state)?;
     let choices: HashMap<String, Choice> = HashMap::new(); // defaults; the player changes them on the review screen
     clear_pending(&state);
     let app = dirs()?;
     let log = &state.log;
+    // Extras only go in with the release they were offered with.
+    let mut picked = Vec::new();
+    if let (Some(channel), false) = (channel, extras.is_empty()) {
+        let release = state.offers.lock().unwrap().iter().find(|o| o.channel == channel).map(|o| fetch::release_file(&app, o));
+        if release.as_deref() != zip_path.as_deref().map(Path::new) {
+            return Err(ui_error("error", "The extras belong to another release than the one chosen. Press Check again, or untick them to go on without them."));
+        }
+        for id in &extras {
+            picked.push((channel, offered_pack(&state, channel, id)?));
+        }
+    } else if !extras.is_empty() {
+        return Err(ui_error("error", "Extras are only offered with Latest and Nightly."));
+    }
     // The folder is always the one the running exe is in; the UI never passes a folder path.
     let zip_arg = zip_path.clone();
     let zip_path = zip_path.unwrap_or_else(|| "release folder".to_string());
@@ -304,6 +397,17 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err(e);
             }
+        }
+        for (channel, pack) in &picked {
+            if let Err(e) = packs::add_to_stage(&app, *channel, pack, &mut staged) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        }
+        let chosen: Vec<packs::PackOffer> = picked.iter().map(|p| p.1.clone()).collect();
+        if let Err(e) = nvfp4::add_to_stage(&app, nvfp4::source(), &chosen, Path::new(&exe_path).parent(), &mut staged) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
         }
         match Pending::build(Path::new(&exe_path), &staged, &proxy_name, &release, &preset, &addons, &choices) {
             Ok(plan) => Ok(Pending { plan, staged, exe: PathBuf::from(&exe_path), proxy: proxy_name.clone(), release, preset, addons }),
@@ -497,7 +601,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             first_window, proxy_names, detect_release, prepare, replan, apply_prepared, cancel_prepared, list_installs, forget_install, remove_check, remove_install, open_log,
             preset_rules, configure_info, settings_preview, settings_commit, look_up_release, download_release, cancel_download,
-            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime
+            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status, download_nvfp4, import_nvfp4
         ])
         .build(tauri::generate_context!())
         .expect("OptiScaler-F5 Setup could not start")

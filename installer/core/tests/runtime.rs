@@ -97,7 +97,7 @@ fn the_list_is_sound_and_every_card_gets_a_version() {
 
 #[test]
 fn card_names() {
-    for (n, s) in [("DriverDesc REG_SZ NVIDIA GeForce RTX 5070 Ti", Some(50)), ("NVIDIA GeForce RTX 3060 Laptop GPU", Some(30)), ("NVIDIA GeForce RTX 2080 SUPER", Some(20)), ("NVIDIA GeForce RTX 4090", Some(40)), ("NVIDIA GeForce GTX 1080", None), ("AMD Radeon RX 9070 XT", None), ("NVIDIA RTX 6000 Ada Generation", None), ("Intel(R) Arc(TM) B580", None)] {
+    for (n, s) in [("DriverDesc REG_SZ NVIDIA GeForce RTX 5070 Ti", Some(50)), ("NVIDIA GeForce RTX 3060 Laptop GPU", Some(30)), ("NVIDIA GeForce RTX 2080 SUPER", Some(20)), ("NVIDIA GeForce RTX 2050", Some(30)), ("NVIDIA GeForce RTX 4090", Some(40)), ("NVIDIA GeForce GTX 1080", None), ("AMD Radeon RX 9070 XT", None), ("NVIDIA RTX 6000 Ada Generation", None), ("Intel(R) Arc(TM) B580", None)] {
         assert_eq!(runtime::series_of(n), s, "{}", n);
     }
 }

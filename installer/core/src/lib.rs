@@ -13,7 +13,9 @@ pub mod ini;
 pub mod log;
 pub mod manifest;
 pub mod mapping;
+pub mod nvfp4;
 pub mod package;
+pub mod packs;
 pub mod paths;
 pub mod plan;
 pub mod progress;
@@ -24,6 +26,7 @@ pub mod rules;
 pub mod runtime;
 pub mod settings;
 pub mod snapshot;
+pub mod space;
 
 pub use apply::{apply, apply_progress};
 pub use error::{Error, Result};

@@ -181,6 +181,8 @@ td { vertical-align: middle; }
 .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .tick { display: flex; gap: 8px; align-items: baseline; margin: 6px 0; font: 14px/1.45 var(--read); cursor: pointer; }
 .tick input { accent-color: var(--accent); }
+.tick input:disabled + span { color: var(--dim); cursor: default; }
+.under-tick { margin-left: 28px; }
 .setting { display: flex; gap: 16px; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 .setting .what { flex: 1; font: 14px/1.45 var(--read); }
 .setting .help { color: var(--dim); }

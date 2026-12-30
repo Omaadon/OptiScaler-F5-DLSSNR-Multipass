@@ -1,7 +1,9 @@
 //! Open a release zip, refuse unsafe entries before extracting anything, stage the files we need.
 use crate::error::{Error, Result};
 use crate::hashing::hex;
-use crate::paths;
+use crate::mapping::{NVFP4_SOURCE, NVFP4_STAGE, PACK_SOURCE, PACK_STAGE};
+use crate::packs::Kind;
+use crate::{paths, space};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
@@ -45,10 +47,24 @@ pub struct StagedPackage {
     pub files: Vec<StagedFile>,
     /// Zip files that were not extracted because the caller did not want them.
     pub skipped: Vec<String>,
+    /// Optional packs unpacked among them (see `packs`); their files are named `pack:<id>/<path in the pack>`.
+    pub packs: Vec<StagedPack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedPack {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
 }
 
 impl StagedPackage {
     pub fn path_of(&self, zip_path: &str) -> PathBuf {
+        for (source, folder) in [(PACK_SOURCE, PACK_STAGE), (NVFP4_SOURCE, NVFP4_STAGE)] {
+            if let Some(rest) = zip_path.strip_prefix(source) {
+                return paths::join(&self.root.join(folder), rest);
+            }
+        }
         paths::join(&self.root, zip_path)
     }
     pub fn find(&self, zip_path: &str) -> Option<&StagedFile> {
@@ -189,6 +205,7 @@ impl Package {
 
     fn stage_inner(&self, staging_dir: &Path, want: impl Fn(&str) -> bool) -> Result<StagedPackage> {
         fs::create_dir_all(staging_dir).map_err(|e| Error::io("create staging folder", staging_dir, e))?;
+        space::need(staging_dir, self.entries.iter().filter(|e| !e.is_dir && want(&e.name)).map(|e| e.size).sum())?;
         let mut zip = match self.folder {
             Some(_) => None,
             None => {
@@ -236,6 +253,6 @@ impl Package {
             }
             files.push(StagedFile { zip_path: e.name.clone(), sha256: hex(&sha.finalize()), size });
         }
-        Ok(StagedPackage { root: staging_dir.to_path_buf(), files, skipped })
+        Ok(StagedPackage { root: staging_dir.to_path_buf(), files, skipped, packs: Vec::new() })
     }
 }
