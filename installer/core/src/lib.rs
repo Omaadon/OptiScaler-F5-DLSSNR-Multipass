@@ -25,6 +25,7 @@ pub mod release;
 pub mod remove;
 pub mod rules;
 pub mod runtime;
+pub mod sets;
 pub mod settings;
 pub mod snapshot;
 pub mod space;

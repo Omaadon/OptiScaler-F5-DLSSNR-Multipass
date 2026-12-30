@@ -83,6 +83,7 @@ pub fn apply_with(plan: &Plan, staged: &StagedPackage, app: &AppDirs, log: &Logg
         release_sha256: plan.release_sha256.clone(),
         kept: Some(plan.existing.iter().filter(|e| e.choice == Choice::Keep).map(|e| e.path.clone()).collect()),
         update: None,
+        packs: Some(plan.packs.clone()),
     };
     m.create(&manifest_path)?; // fails with AlreadyInstalled if a record is there
     log.line("INSTALL_START", &game_dir.display().to_string(), &format!("release={} proxy={}", plan.release, plan.proxy_name));

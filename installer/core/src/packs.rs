@@ -4,6 +4,7 @@
 use crate::error::{Error, Result};
 use crate::fetch::{self, Channel};
 use crate::log::AppDirs;
+use crate::manifest::{Entry, InstalledPack, Manifest};
 use crate::mapping::{self, map_pack};
 use crate::nvfp4;
 use crate::package::{Package, StagedPack, StagedPackage};
@@ -172,6 +173,37 @@ pub fn status(app: &AppDirs, src: &nvfp4::Source, channel: Channel, packs: &[Pac
     Status { packs: states, nvfp4: nvfp4::state(app, src, &picked, game_dir) }
 }
 
+/// The packs in a game. A record from before they were listed says it through its files: a kernels pack is in if its
+/// set.txt came from it, a weights pack if any of its files did, and a set of the release's own (`offered`) if all of
+/// wilsjo2's files it needs are there.
+pub fn in_game(m: &Manifest, game_dir: &Path, offered: &[PackOffer]) -> Vec<InstalledPack> {
+    if let Some(list) = &m.packs {
+        return list.clone();
+    }
+    let mut out: Vec<InstalledPack> = Vec::new();
+    for e in &m.entries {
+        let Entry::Add { path, source, .. } = e else { continue };
+        let Some((id, _)) = source.strip_prefix(mapping::PACK_SOURCE).and_then(|r| r.split_once('/')) else { continue };
+        let parts: Vec<&str> = path.split('/').collect();
+        let (kind, name) = match parts[..] {
+            [_, folder, set, file] if folder.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt") => (Kind::Kernels, set.to_string()),
+            [_, folder, ..] if folder.eq_ignore_ascii_case("nr_weights") => {
+                (Kind::Weights, offered.iter().find(|p| p.id == id).map_or("Model weights".to_string(), |p| p.name.clone()))
+            }
+            _ => continue,
+        };
+        if !out.iter().any(|p| p.id == id) {
+            out.push(InstalledPack { id: id.to_string(), name, kind, sha256: String::new() });
+        }
+    }
+    for p in offered.iter().filter(|p| p.kind == Kind::Builtin && !p.nvfp4.is_empty()) {
+        if nvfp4::missing(Some(game_dir), std::slice::from_ref(p)).is_empty() {
+            out.push(InstalledPack { id: p.id.clone(), name: p.name.clone(), kind: p.kind, sha256: String::new() });
+        }
+    }
+    out
+}
+
 /// Put a downloaded pack among the unpacked release files, so the install treats it like any other: listed, recorded,
 /// undone. A pack that holds anything it may not bring is refused as a whole.
 pub fn add_to_stage(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut StagedPackage) -> Result<()> {
@@ -185,7 +217,11 @@ fn stage_pack(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut Stage
     let set = match p.kind {
         Kind::Kernels => Some(p.name.as_str()),
         Kind::Weights => None,
-        Kind::Builtin => return Ok(()), // its set is among the release files; only nvfp4 files are added
+        // its set is among the release files; only nvfp4 files are added, and the record says it is in
+        Kind::Builtin => {
+            staged.packs.push(StagedPack { id: p.id.clone(), name: p.name.clone(), kind: p.kind, sha256: String::new() });
+            return Ok(());
+        }
     };
     let zip = fetch::pack_file(app, channel, p)?;
     if !fetch::whole(&zip, p.size, &p.sha256)? {
@@ -205,6 +241,6 @@ fn stage_pack(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut Stage
         f.zip_path = format!("{}{}/{}", mapping::PACK_SOURCE, p.id, f.zip_path);
         f
     }));
-    staged.packs.push(StagedPack { id: p.id.clone(), name: p.name.clone(), kind: p.kind });
+    staged.packs.push(StagedPack { id: p.id.clone(), name: p.name.clone(), kind: p.kind, sha256: p.sha256.clone() });
     Ok(())
 }

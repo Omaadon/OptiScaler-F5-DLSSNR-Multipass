@@ -56,6 +56,8 @@ pub struct StagedPack {
     pub id: String,
     pub name: String,
     pub kind: Kind,
+    /// Of the pack's zip, for the install record; "" if it has none.
+    pub sha256: String,
 }
 
 impl StagedPackage {
