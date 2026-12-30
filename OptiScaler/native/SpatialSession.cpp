@@ -338,7 +338,7 @@ struct Generation
     bool Prepare(Queue* queue)
     {
         auto* d = key.device;
-        if (!producer.PrepareInList(d, key.width, key.height, 1, 2) ||
+        if (!producer.PrepareInList(d, key.width, key.height, 1, 2, NativeProducer::InListMode::Compact) ||
             FAILED(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
             FAILED(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
                                         IID_PPV_ARGS(&preparation))) ||
