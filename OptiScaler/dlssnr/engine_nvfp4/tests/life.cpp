@@ -2170,7 +2170,8 @@ static bool PrepareSet(const std::filesystem::path& os, const std::string& name,
         say("refused");
         return false;
     }
-    st.gpuRefusal = GpuRefusal(gpuName, m.kind, 0x10DE, HasRtx20Code(m));
+    st.rtx20Only = IsRtx20Only(m);
+    st.gpuRefusal = GpuRefusal(gpuName, m.kind, 0x10DE, HasRtx20Code(m), st.rtx20Only);
     st.filesFrom = m.filesFrom;
     st.filesVersion = m.filesVersion;
     out.number = WeightsNumber(m, weights);
