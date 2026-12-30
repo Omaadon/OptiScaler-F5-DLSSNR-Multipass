@@ -312,7 +312,7 @@ fn a_packs_set_list_stays_and_its_engine_is_updated() {
     fx.write("Game.exe", "exe");
     fx.first = snapshot(&fx.game).unwrap();
     let mut st = fx.stage(V1);
-    st.packs.push(StagedPack { id: "p".into(), name: "S".into(), kind: f5setup_core::packs::Kind::Kernels });
+    st.packs.push(StagedPack { id: "p".into(), name: "S".into(), kind: f5setup_core::packs::Kind::Kernels, sha256: String::new() });
     for (name, data) in [("OptiScaler/nr_kernels/S/set.txt", "the pack's set"), ("OptiScaler/nr_kernels/S/extra.bin", "extra")] {
         let source = format!("{}p/{}", PACK_SOURCE, name);
         let at = st.path_of(&source);
@@ -843,7 +843,7 @@ fn a_file_written_after_the_list_was_checked_does_not_move() {
             fs::write(&dll, "written just now").unwrap();
         }
     });
-    assert!(res.unwrap_err().to_string().contains("changed while the update ran"));
+    assert!(res.unwrap_err().to_string().contains("changed while the change ran"));
     assert_eq!(fx.read("dxgi.dll"), "written just now");
     assert_eq!(fx.read("OptiScaler/a.dll"), "a v1");
 }

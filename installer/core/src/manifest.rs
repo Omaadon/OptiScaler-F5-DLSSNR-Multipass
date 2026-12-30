@@ -1,5 +1,6 @@
 //! What was done to a game folder. Written beside the exe as OptiScaler-F5.install.json.
 use crate::error::{Error, Result};
+use crate::packs::Kind;
 use crate::{mapping, paths};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -116,9 +117,24 @@ pub struct Manifest {
     /// Files the release brings where the player kept their own. None: set up before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<Vec<String>>,
-    /// An update that is not finished (see `change`). While it is here the record has version 2.
+    /// A change (Update or Extras) that is not finished (see `change`). While it is here the record has version 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<Journal>,
+    /// The optional packs in the game. None: set up before this was recorded (see `packs::in_game`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<Vec<InstalledPack>>,
+}
+
+/// An optional pack that is in a game.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPack {
+    pub id: String,
+    /// For kernel sets also the folder name under OptiScaler/nr_kernels.
+    pub name: String,
+    pub kind: Kind,
+    /// Of the pack's zip; "" if not known (or it has none).
+    #[serde(default)]
+    pub sha256: String,
 }
 
 /// What an update does to the files, written before the first one moves.
@@ -191,6 +207,13 @@ impl Manifest {
                 Entry::Backup { path: op.path.clone(), backup_path: b.clone(), crc32: String::new(), sha256: String::new() }.check(&self.proxy_name, &self.exe)?;
             }
         }
+        // a pack's name becomes a folder name
+        for p in self.packs.iter().flatten() {
+            paths::check_file_name(&p.name)?;
+            if p.id.is_empty() || !p.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err(Error::BadPath { path: p.id.clone(), reason: "not the id of a pack".into() });
+            }
+        }
         for d in &self.created_dirs {
             let d = paths::check_rel(d)?;
             if !d.to_ascii_lowercase().split('/').next().map_or(false, |f| f == "optiscaler" || f == "optiscaler-f5 backup") {
@@ -208,7 +231,7 @@ impl Manifest {
     /// What to tell the player who wants to change an unfinished game.
     pub fn not_ready(&self) -> String {
         if self.update.is_some() {
-            return "An update of this game stopped half-way. In Installed games, press Update or Remove for it first.".into();
+            return "A change of this game stopped half-way. In Installed games, press Update or Remove for it first.".into();
         }
         "An earlier setup, change or removal of this game did not finish. Remove it first, then set the game up again.".into()
     }

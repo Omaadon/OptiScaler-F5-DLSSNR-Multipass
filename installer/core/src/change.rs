@@ -1,9 +1,11 @@
-//! Update an installed game to another release. The new release's files are compared with the install record and with
-//! what is on disk, shown as a change list (`preview`), and then applied (`apply`).
+//! Change many files of an installed game: Update (to another release) and Extras (add, take out or replace optional
+//! packs). What comes and what goes is compared with the install record and with what is on disk, shown as a change
+//! list (`preview`, `extras_preview`), and then applied (`apply`, `extras_apply`).
 //!
-//! What is never touched: the player's OptiScaler.ini (it only goes in when there is none), the Neural Rendering file,
-//! files of optional packs (apart from a kernel set's `nr_engine.dll`, which is always the release's) and anything the
-//! release does not bring and the setup did not put there.
+//! What is never touched: the player's OptiScaler.ini (an update only puts one in when there is none), the Neural
+//! Rendering file, and anything neither a release nor a pack brings and the setup did not put there. An update leaves
+//! the files of optional packs (apart from a kernel set's `nr_engine.dll`, which is always the release's); Extras leaves
+//! the release's files, apart from a kernel set that goes with its pack.
 //!
 //! Safety: every new file is first written and checked as `<name>.f5new` beside its target, and only then swapped in;
 //! the old one waits as `<name>.f5old` (or in the backup folder, if it stays). The record holds a journal of all of
@@ -14,14 +16,15 @@ use crate::apply::{copy_hashed, ensure_parents, write_readme};
 use crate::error::{Error, Result};
 use crate::hashing::{hash_file, sha256_bytes, sha256_file};
 use crate::log::{AppDirs, Logger};
-use crate::manifest::{Entry, Journal, Manifest, Op, BACKUP_DIR};
-use crate::mapping::{map_entry, Mapped, NVFP4_SOURCE, PACK_SOURCE, RUNTIME_SOURCE};
+use crate::manifest::{Entry, InstalledPack, Journal, Manifest, Op, BACKUP_DIR};
+use crate::mapping::{map_entry, map_pack, Mapped, NVFP4_SOURCE, PACK_SOURCE, RUNTIME_SOURCE};
 use crate::package::{StagedFile, StagedPackage};
+use crate::packs::{self, Kind, PackOffer};
 use crate::plan::{engine_set, free_stamp, hand_added_set, Choice, Existing, Skipped};
 use crate::progress::Progress;
 use crate::remove::kept_name;
 use crate::settings::{faults, store_default_ini};
-use crate::{paths, registry, space};
+use crate::{ini, nvfp4, paths, registry, sets, space};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -30,8 +33,12 @@ use std::path::{Path, PathBuf};
 const INI: &str = "OptiScaler.ini";
 /// The DLSS frame generation files; not every release is built with them.
 const STREAMLINE: &str = "optiscaler/streamline/";
+/// The only places a pack writes, and takes files out of.
+const KERNELS: &str = "optiscaler/nr_kernels/";
+const WEIGHTS: &str = "optiscaler/nr_weights/";
+const NVFP4: &str = "optiscaler/nvfp4/";
 
-const README: &str = "OptiScaler-F5 Setup moved these files here while it updated OptiScaler-F5.\r\n\r\nFiles the game had itself come back with OptiScaler-F5 Setup > Installed games > Remove. A file you had changed stays here; copy it back by hand if you want it.\r\n";
+const README: &str = "OptiScaler-F5 Setup moved these files here while it changed OptiScaler-F5.\r\n\r\nFiles the game had itself come back with OptiScaler-F5 Setup > Installed games > Remove. A file you had changed stays here; copy it back by hand if you want it.\r\n";
 
 /// The release an update goes to.
 #[derive(Clone, Debug)]
@@ -73,6 +80,8 @@ pub struct Preview {
     pub existing: Vec<Existing>,
     pub left_out: Vec<Skipped>,
     pub warnings: Vec<String>,
+    /// Said under the list.
+    pub notes: Vec<String>,
     /// Nothing at all would change.
     pub up_to_date: bool,
     pub game_running: bool,
@@ -87,6 +96,8 @@ struct Work {
     /// The record as it will be once everything is in.
     next: Manifest,
     preview: Preview,
+    /// Bytes of new files.
+    bytes: u64,
 }
 
 /// `v0.1.43` and `nightly-20261230` of a release name, to say which of two is newer. A nightly of a version is built
@@ -130,7 +141,7 @@ fn on_disk(game_dir: &Path, rel: &str) -> Result<Option<(String, String)>> {
     let p = paths::join(game_dir, rel);
     match fs::symlink_metadata(&p) {
         Ok(m) if m.is_file() && !paths::is_reparse(&m) => hash_file(&p).map(|h| Some((h.0, h.1))).map_err(|e| locked(e, rel)),
-        Ok(_) => Err(Error::Plan(format!("{} exists and is a folder or link, not a file; it is left alone, so the game cannot be updated", rel))),
+        Ok(_) => Err(Error::Plan(format!("{} exists and is a folder or link, not a file; it is left alone, so the game cannot be changed", rel))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io("look at", &p, e)),
     }
@@ -161,50 +172,297 @@ fn adds(m: &Manifest) -> HashMap<String, (String, String)> {
         .collect()
 }
 
-fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &HashMap<String, Choice>) -> Result<Work> {
-    let m = Manifest::load(manifest_path)?;
-    let game_dir = Manifest::game_dir_of(manifest_path)?;
-    if m.unfinished() {
-        return Err(Error::Plan(m.not_ready()));
+/// A change list being put together; Update and Extras fill it, each with what comes and what goes.
+struct Walk {
+    m: Manifest,
+    game_dir: PathBuf,
+    /// The record's Add entry of each path, and the hash the file should have.
+    recorded: HashMap<String, (String, String)>,
+    hashes: HashMap<String, String>,
+    next: Manifest,
+    ops: Vec<Op>,
+    pre: Preview,
+    /// Files the player keeps where we bring one.
+    kept: Vec<String>,
+    /// The backup folder of this change, once a file needs one.
+    stamp: Option<String>,
+    /// Extras, not Update.
+    extras: bool,
+    bytes: u64,
+}
+
+impl Walk {
+    fn new(manifest_path: &Path, to: Option<&str>) -> Result<Walk> {
+        let m = Manifest::load(manifest_path)?;
+        let game_dir = Manifest::game_dir_of(manifest_path)?;
+        if m.unfinished() {
+            return Err(Error::Plan(m.not_ready()));
+        }
+        let pre = Preview {
+            from: m.release.clone(),
+            to: to.unwrap_or(&m.release).to_string(),
+            older: to.and_then(|to| older(&m.release, to)),
+            update: Vec::new(),
+            add: Vec::new(),
+            delete: Vec::new(),
+            restore: Vec::new(),
+            backup: Vec::new(),
+            missing: Vec::new(),
+            stays: Vec::new(),
+            existing: Vec::new(),
+            left_out: Vec::new(),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+            up_to_date: false,
+            game_running: paths::exe_is_running(&game_dir.join(&m.exe)),
+            token: String::new(),
+        };
+        let recorded = adds(&m);
+        let hashes = m.expected_hashes().into_iter().map(|(p, h, _)| (p.to_ascii_lowercase(), h)).collect();
+        Ok(Walk { next: m.clone(), m, game_dir, recorded, hashes, ops: Vec::new(), pre, kept: Vec::new(), stamp: None, extras: to.is_none(), bytes: 0 })
     }
-    let proxy = m.proxy_name.clone();
+
+    fn in_backup(&mut self, rel: &str) -> Result<String> {
+        if self.stamp.is_none() {
+            self.stamp = Some(free_stamp(&self.game_dir)?);
+        }
+        Ok(format!("{}/{}/{}", BACKUP_DIR, self.stamp.as_deref().unwrap_or_default(), rel))
+    }
+
+    fn drop_add(&mut self, path: &str) {
+        self.next.entries.retain(|e| !matches!(e, Entry::Add { path: p, .. } | Entry::IniSet { path: p, .. } if p.eq_ignore_ascii_case(path)));
+    }
+
+    /// A step that puts `f` at its path.
+    fn put(&mut self, mut op: Op, f: &StagedFile) {
+        op.new = Some(f.sha256.clone());
+        op.source = f.zip_path.clone();
+        self.bytes += f.size;
+        self.ops.push(op);
+    }
+
+    /// What comes, sorted by path, each path once.
+    fn come(&mut self, new: &[(String, &StagedFile)], choices: &HashMap<String, Choice>) -> Result<()> {
+        let proxy = self.m.proxy_name.clone();
+        let dests: Vec<(String, String, String, u64)> = new.iter().map(|(d, f)| (d.clone(), f.zip_path.clone(), f.sha256.clone(), f.size)).collect();
+        for (path, f) in new {
+            let key = path.to_ascii_lowercase();
+            let add = Entry::Add { path: path.clone(), sha256: f.sha256.clone(), size: f.size, source: f.zip_path.clone() };
+            let ours = self.recorded.get(&key).cloned();
+            // The player's settings file: only when there is none.
+            if path.eq_ignore_ascii_case(INI) {
+                if fs::symlink_metadata(self.game_dir.join(INI)).is_ok() {
+                    continue;
+                }
+                self.drop_add(path);
+                self.next.entries.push(add);
+                self.put(Op { path: path.clone(), ..Op::default() }, f);
+                self.pre.add.push(path.clone());
+                continue;
+            }
+            // In an update a pack's file stays the pack's, apart from a set's engine dll.
+            if let Some((_, source)) = &ours {
+                if !self.extras && !from_release(source) && engine_set(path).is_none() {
+                    continue;
+                }
+            }
+            let disk = on_disk(&self.game_dir, path)?;
+            // The game's own file, put back by hand: its old backup entry is void and it counts as not ours.
+            let put_back = disk.as_ref().is_some_and(|(sha, _)| {
+                self.m.entries.iter().any(|e| matches!(e, Entry::Backup { path: p, sha256, backup_path, .. }
+                    if p.eq_ignore_ascii_case(path) && sha256 == sha && fs::symlink_metadata(paths::join(&self.game_dir, backup_path)).is_err()))
+            });
+            if put_back {
+                self.next.entries.retain(|e| !matches!(e, Entry::Backup { path: p, .. } if p.eq_ignore_ascii_case(path)));
+                self.drop_add(path);
+            }
+            let want = self.hashes.get(&key).filter(|_| ours.is_some() && !put_back).cloned();
+            match (want, disk) {
+                (Some(want), Some((now, _))) => {
+                    if now == f.sha256 {
+                        // with Extras the record also says which of the two it is now, a pack's file or not
+                        if want != now || (self.extras && ours.as_ref().is_some_and(|(_, s)| *s != f.zip_path)) {
+                            self.drop_add(path);
+                            self.next.entries.push(add);
+                        }
+                        continue;
+                    }
+                    let mut op = Op { path: path.clone(), old: Some(now.clone()), ..Op::default() };
+                    self.pre.update.push(path.clone());
+                    if now != want {
+                        op.aside = Some(self.in_backup(path)?);
+                        self.pre.backup.push(Line { path: path.clone(), why: "you changed it; it stays in the backup folder".into() });
+                    }
+                    self.put(op, f);
+                    self.drop_add(path);
+                    self.next.entries.push(add);
+                }
+                (Some(_), None) => {
+                    self.put(Op { path: path.clone(), ..Op::default() }, f);
+                    self.pre.add.push(path.clone());
+                    self.pre.missing.push(path.clone());
+                    self.drop_add(path);
+                    self.next.entries.push(add);
+                }
+                (None, None) => {
+                    self.put(Op { path: path.clone(), ..Op::default() }, f);
+                    self.pre.add.push(path.clone());
+                    self.next.entries.push(add);
+                }
+                (None, Some((now, crc32))) => {
+                    // Without a list of what was kept at install, keeping is the safe default for an update. An extra
+                    // was asked for, also over a file kept before.
+                    let was_kept = self.m.kept.as_ref().is_none_or(|k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
+                    let choice = choices.get(path).copied().unwrap_or_else(|| {
+                        if put_back || self.extras || !(was_kept || hand_added_set(&self.game_dir, path, &dests)) {
+                            Choice::default_for(path)
+                        } else {
+                            Choice::Keep
+                        }
+                    });
+                    self.pre.existing.push(Existing { path: path.clone(), choice, sha256: now.clone(), is_proxy: path.eq_ignore_ascii_case(&proxy) });
+                    if choice == Choice::Keep {
+                        self.kept.push(path.clone());
+                        if now != f.sha256 {
+                            self.pre.stays.push(Line { path: path.clone(), why: "your own file is kept".into() });
+                        }
+                        continue;
+                    }
+                    let mut op = Op { path: path.clone(), old: Some(now.clone()), ..Op::default() };
+                    let to = self.in_backup(path)?;
+                    // A second backup entry for one path could not be put back by Remove: such a file stays in the backup.
+                    let first = !self.next.entries.iter().any(|e| matches!(e, Entry::Backup { path: p, .. } if p.eq_ignore_ascii_case(path)));
+                    if first {
+                        self.next.entries.push(Entry::Backup { path: path.clone(), backup_path: to.clone(), crc32, sha256: now });
+                    }
+                    self.pre.backup.push(Line { path: path.clone(), why: if first { "there already; Remove puts it back".into() } else { "there already; it stays in the backup folder".into() } });
+                    op.aside = Some(to);
+                    self.put(op, f);
+                    self.pre.add.push(path.clone());
+                    self.next.entries.push(add);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take out a file the record has as ours. One the player changed stays in an update; with Extras it goes to the
+    /// backup folder. The game's own file from before comes back.
+    fn take_out(&mut self, path: &str) -> Result<()> {
+        let key = path.to_ascii_lowercase();
+        let disk = on_disk(&self.game_dir, path)?;
+        let changed = disk.as_ref().is_some_and(|d| Some(&d.0) != self.hashes.get(&key));
+        if changed && !self.extras {
+            self.pre.stays.push(Line { path: path.to_string(), why: "not in the new release, but you changed it".into() });
+            return Ok(());
+        }
+        let original = self.m.entries.iter().rev().find_map(|e| match e {
+            Entry::Backup { path: p, backup_path, .. } if p.eq_ignore_ascii_case(path) => Some(backup_path.clone()),
+            _ => None,
+        });
+        let had_original = original.is_some();
+        let original = match original {
+            Some(b) if fs::symlink_metadata(paths::join(&self.game_dir, &b)).is_ok_and(|m| m.is_file()) && paths::reparse_ancestor(&self.game_dir, &b).is_none() => Some(b),
+            _ => None,
+        };
+        self.drop_add(path);
+        if let Some(b) = &original {
+            self.next.entries.retain(|e| !matches!(e, Entry::Backup { backup_path, .. } if backup_path == b));
+            self.pre.restore.push(path.to_string());
+        }
+        let mut aside = None;
+        if disk.is_some() {
+            if changed {
+                aside = Some(self.in_backup(path)?);
+                self.pre.backup.push(Line { path: path.to_string(), why: "you changed it; it stays in the backup folder".into() });
+            }
+            self.pre.delete.push(path.to_string());
+            if had_original && original.is_none() {
+                self.pre.warnings.push(format!("{} is taken out. The game's own file from before is no longer in the backup folder, so it cannot be put back.", path));
+            }
+        }
+        if disk.is_some() || original.is_some() {
+            self.ops.push(Op { path: path.to_string(), old: disk.map(|d| d.0), aside, restore: original, ..Op::default() });
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Work> {
+        // Choices for files that are no longer in question stay remembered.
+        let asked: HashSet<String> = self.pre.existing.iter().map(|e| e.path.to_ascii_lowercase()).collect();
+        for k in self.m.kept.iter().flatten() {
+            // with Extras, a file of ours that went in there is no longer the player's kept one
+            let replaced = self.extras && self.ops.iter().any(|o| o.new.is_some() && o.path.eq_ignore_ascii_case(k));
+            if !replaced && !asked.contains(&k.to_ascii_lowercase()) {
+                self.kept.push(k.clone());
+            }
+        }
+        // with Extras an older record has no such list, and keeps none
+        self.next.kept = (!self.extras || self.m.kept.is_some()).then(|| std::mem::take(&mut self.kept));
+        let Walk { m, game_dir, next, ops, mut pre, bytes, .. } = self;
+        if pre.existing.iter().any(|e| e.is_proxy && e.choice == Choice::Keep) {
+            pre.warnings.push(format!("{} is your own file and stays, so the game does not load OptiScaler-F5.", m.proxy_name));
+        }
+        // The same files under another name or from another zip still move the record.
+        let same_release = next.release.eq_ignore_ascii_case(&m.release) && m.release_sha256.as_ref().zip(next.release_sha256.as_ref()).is_none_or(|(a, b)| a.eq_ignore_ascii_case(b));
+        pre.up_to_date = ops.is_empty() && next.entries == m.entries && next.default_ini == m.default_ini && next.packs == m.packs && same_release;
+        next.check()?;
+        // What was shown, without the backup folder's name: that holds the time, which moves on between the two calls.
+        let shown = serde_json::to_string(&(&game_dir, &pre.update, &pre.add, &pre.delete, &pre.restore, &pre.backup, &pre.existing, &next.release, &next.default_ini, &next.packs))
+            .and_then(|a| Ok(a + &serde_json::to_string(&ops.iter().map(|o| (&o.path, &o.old, &o.new, o.aside.is_some(), o.restore.is_some())).collect::<Vec<_>>())?))
+            .map_err(|e| Error::Apply(e.to_string()))?;
+        pre.token = sha256_bytes(shown.as_bytes());
+        Ok(Work { m, game_dir, ops, next, preview: pre, bytes })
+    }
+}
+
+fn skipped(path: String, link: &str) -> Skipped {
+    Skipped { path, reason: format!("\"{}\" in the game folder is a junction or link; files are not written through it", link) }
+}
+
+/// Sorted by path; two files for one path are refused.
+fn sorted(new: &mut [(String, &StagedFile)]) -> Result<()> {
+    new.sort_by_key(|n| n.0.to_ascii_lowercase());
+    match new.windows(2).find(|w| w[0].0.eq_ignore_ascii_case(&w[1].0)) {
+        Some(w) => Err(Error::Plan(format!("the release would put two files at {}", w[0].0))),
+        None => Ok(()),
+    }
+}
+
+fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &HashMap<String, Choice>) -> Result<Work> {
+    let mut w = Walk::new(manifest_path, Some(to.release))?;
+    let proxy = w.m.proxy_name.clone();
 
     // What the new release brings, by path in the game.
-    let mut left_out = Vec::new();
     let mut new: Vec<(String, &StagedFile)> = Vec::new();
     for f in &staged.files {
         let Mapped::Install(dest) = map_entry(&f.zip_path, &proxy) else { continue };
         if dest.eq_ignore_ascii_case(crate::runtime::FILE) {
             continue;
         }
-        match paths::reparse_ancestor(&game_dir, &dest) {
-            Some(link) => left_out.push(Skipped { path: dest, reason: format!("\"{}\" in the game folder is a junction or link; files are not written through it", link) }),
+        match paths::reparse_ancestor(&w.game_dir, &dest) {
+            Some(link) => w.pre.left_out.push(skipped(dest, &link)),
             None => new.push((dest, f)),
         }
     }
     if !new.iter().any(|n| n.0 == proxy) {
         return Err(Error::Plan("the release zip has no OptiScaler.dll".into()));
     }
-    new.sort_by_key(|n| n.0.to_ascii_lowercase());
-    if let Some(w) = new.windows(2).find(|w| w[0].0.eq_ignore_ascii_case(&w[1].0)) {
-        return Err(Error::Plan(format!("the release would put two files at {}", w[0].0)));
-    }
+    sorted(&mut new)?;
 
-    let recorded = adds(&m);
-    let hashes: HashMap<String, String> = m.expected_hashes().into_iter().map(|(p, h, _)| (p.to_ascii_lowercase(), h)).collect();
     // A kernel set the player or a pack added to: its engine dll still follows the release.
     let engines: Vec<(&str, &StagedFile)> = new.iter().filter_map(|n| Some((engine_set(&n.0)?, n.1))).collect();
     let all_alike = engines.windows(2).all(|w| w[0].1.sha256 == w[1].1.sha256);
     let brought: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).collect();
     let mut extra_engines: Vec<(String, &StagedFile)> = Vec::new();
-    for (key, (path, _)) in &recorded {
+    for (key, (path, _)) in &w.recorded {
         let Some(set) = engine_set(path) else { continue };
-        if brought.contains(key) || paths::reparse_ancestor(&game_dir, path).is_some() {
+        if brought.contains(key) || paths::reparse_ancestor(&w.game_dir, path).is_some() {
             continue;
         }
         // only a set that stays: one a pack brought (nvfp4 files go to OptiScaler/nvfp4, not into a set)
-        let folder = format!("optiscaler/nr_kernels/{}/", set.to_ascii_lowercase());
-        let stays = recorded.iter().any(|(k, (_, source))| k.starts_with(&folder) && !from_release(source));
+        let folder = format!("{}{}/", KERNELS, set.to_ascii_lowercase());
+        let stays = w.recorded.iter().any(|(k, (_, source))| k.starts_with(&folder) && !from_release(source));
         let engine = engines.iter().find(|e| e.0.eq_ignore_ascii_case(set)).or_else(|| engines.first().filter(|_| all_alike));
         if let (true, Some((_, f))) = (stays, engine) {
             extra_engines.push((path.clone(), f));
@@ -212,227 +470,355 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
     }
     new.extend(extra_engines);
     new.sort_by_key(|n| n.0.to_ascii_lowercase());
-
-    let mut next = m.clone();
-    let mut ops: Vec<Op> = Vec::new();
-    let mut pre = Preview {
-        from: m.release.clone(),
-        to: to.release.to_string(),
-        older: older(&m.release, to.release),
-        update: Vec::new(),
-        add: Vec::new(),
-        delete: Vec::new(),
-        restore: Vec::new(),
-        backup: Vec::new(),
-        missing: Vec::new(),
-        stays: Vec::new(),
-        existing: Vec::new(),
-        left_out,
-        warnings: Vec::new(),
-        up_to_date: false,
-        game_running: paths::exe_is_running(&game_dir.join(&m.exe)),
-        token: String::new(),
-    };
-    let dests: Vec<(String, String, String, u64)> = new.iter().map(|(d, f)| (d.clone(), f.zip_path.clone(), f.sha256.clone(), f.size)).collect();
-    let mut kept: Vec<String> = Vec::new();
-    let mut stamp: Option<String> = None;
-    let mut in_backup = |rel: &str| -> Result<String> {
-        if stamp.is_none() {
-            stamp = Some(free_stamp(&game_dir)?);
-        }
-        Ok(format!("{}/{}/{}", BACKUP_DIR, stamp.as_deref().unwrap_or_default(), rel))
-    };
-    let drop_add = |next: &mut Manifest, path: &str| {
-        next.entries.retain(|e| !matches!(e, Entry::Add { path: p, .. } | Entry::IniSet { path: p, .. } if p.eq_ignore_ascii_case(path)));
-    };
-
-    for (path, f) in &new {
-        let key = path.to_ascii_lowercase();
-        let add = Entry::Add { path: path.clone(), sha256: f.sha256.clone(), size: f.size, source: f.zip_path.clone() };
-        let ours = recorded.get(&key);
-        // The player's settings file: only when there is none.
-        if path.eq_ignore_ascii_case(INI) {
-            if fs::symlink_metadata(game_dir.join(INI)).is_ok() {
-                continue;
-            }
-            drop_add(&mut next, path);
-            next.entries.push(add);
-            ops.push(Op { path: path.clone(), new: Some(f.sha256.clone()), source: f.zip_path.clone(), ..Op::default() });
-            pre.add.push(path.clone());
-            continue;
-        }
-        // A pack's file stays the pack's, apart from a set's engine dll.
-        if let Some((_, source)) = ours {
-            if !from_release(source) && engine_set(path).is_none() {
-                continue;
-            }
-        }
-        let disk = on_disk(&game_dir, path)?;
-        // The game's own file, put back by hand: its old backup entry is void and it counts as not ours.
-        let put_back = disk.as_ref().is_some_and(|(sha, _)| {
-            m.entries.iter().any(|e| matches!(e, Entry::Backup { path: p, sha256, backup_path, .. }
-                if p.eq_ignore_ascii_case(path) && sha256 == sha && fs::symlink_metadata(paths::join(&game_dir, backup_path)).is_err()))
-        });
-        if put_back {
-            next.entries.retain(|e| !matches!(e, Entry::Backup { path: p, .. } if p.eq_ignore_ascii_case(path)));
-            drop_add(&mut next, path);
-        }
-        let want = hashes.get(&key).filter(|_| ours.is_some() && !put_back);
-        match (want, disk) {
-            (Some(want), Some((now, _))) => {
-                if now == f.sha256 {
-                    if *want != now {
-                        drop_add(&mut next, path);
-                        next.entries.push(add);
-                    }
-                    continue;
-                }
-                let mut op = Op { path: path.clone(), old: Some(now.clone()), new: Some(f.sha256.clone()), source: f.zip_path.clone(), ..Op::default() };
-                if now == *want {
-                    pre.update.push(path.clone());
-                } else {
-                    op.aside = Some(in_backup(path)?);
-                    pre.update.push(path.clone());
-                    pre.backup.push(Line { path: path.clone(), why: "you changed it; it stays in the backup folder".into() });
-                }
-                ops.push(op);
-                drop_add(&mut next, path);
-                next.entries.push(add);
-            }
-            (Some(_), None) => {
-                ops.push(Op { path: path.clone(), new: Some(f.sha256.clone()), source: f.zip_path.clone(), ..Op::default() });
-                pre.add.push(path.clone());
-                pre.missing.push(path.clone());
-                drop_add(&mut next, path);
-                next.entries.push(add);
-            }
-            (None, None) => {
-                ops.push(Op { path: path.clone(), new: Some(f.sha256.clone()), source: f.zip_path.clone(), ..Op::default() });
-                pre.add.push(path.clone());
-                next.entries.push(add);
-            }
-            (None, Some((now, crc32))) => {
-                // Without a list of what was kept at install, keeping is the safe default.
-                let was_kept = m.kept.as_ref().is_none_or(|k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
-                let choice = choices.get(path).copied().unwrap_or_else(|| {
-                    if put_back || !(was_kept || hand_added_set(&game_dir, path, &dests)) {
-                        Choice::default_for(path)
-                    } else {
-                        Choice::Keep
-                    }
-                });
-                pre.existing.push(Existing { path: path.clone(), choice, sha256: now.clone(), is_proxy: path.eq_ignore_ascii_case(&proxy) });
-                if choice == Choice::Keep {
-                    kept.push(path.clone());
-                    if now != f.sha256 {
-                        pre.stays.push(Line { path: path.clone(), why: "your own file is kept".into() });
-                    }
-                    continue;
-                }
-                let mut op = Op { path: path.clone(), old: Some(now.clone()), new: Some(f.sha256.clone()), source: f.zip_path.clone(), ..Op::default() };
-                let to = in_backup(path)?;
-                // A second backup entry for one path could not be put back by Remove: such a file stays in the backup.
-                let first = !next.entries.iter().any(|e| matches!(e, Entry::Backup { path: p, .. } if p.eq_ignore_ascii_case(path)));
-                if first {
-                    next.entries.push(Entry::Backup { path: path.clone(), backup_path: to.clone(), crc32, sha256: now });
-                }
-                pre.backup.push(Line { path: path.clone(), why: if first { "there already; Remove puts it back".into() } else { "there already; it stays in the backup folder".into() } });
-                op.aside = Some(to);
-                ops.push(op);
-                pre.add.push(path.clone());
-                next.entries.push(add);
-            }
-        }
-    }
+    w.come(&new, choices)?;
 
     // Ours from an earlier release that the new one does not have.
-    let in_release: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).chain(pre.left_out.iter().map(|s| s.path.to_ascii_lowercase())).collect();
-    let mut gone: Vec<&(String, String)> = recorded.iter().filter(|(k, (_, s))| !in_release.contains(*k) && from_release(s)).map(|r| r.1).collect();
+    let in_release: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).chain(w.pre.left_out.iter().map(|s| s.path.to_ascii_lowercase())).collect();
+    let mut gone: Vec<(String, String)> = w.recorded.iter().filter(|(k, (_, s))| !in_release.contains(*k) && from_release(s)).map(|r| r.1.clone()).collect();
     gone.sort_by_key(|g| g.0.to_ascii_lowercase());
     // A release built without them says nothing about them: the ones in the game stay, still ours to remove.
     let no_streamline = !in_release.iter().any(|p| p.starts_with(STREAMLINE));
     for (path, _) in gone {
         let key = path.to_ascii_lowercase();
-        if path.eq_ignore_ascii_case(INI) || path.eq_ignore_ascii_case(crate::runtime::FILE) || paths::reparse_ancestor(&game_dir, path).is_some() {
+        if path.eq_ignore_ascii_case(INI) || path.eq_ignore_ascii_case(crate::runtime::FILE) || paths::reparse_ancestor(&w.game_dir, &path).is_some() {
             continue;
         }
         // part of a set that a pack also brought: the set stays whole
-        if let Some(set) = engine_set(path) {
-            let folder = format!("optiscaler/nr_kernels/{}/", set.to_ascii_lowercase());
-            if recorded.iter().any(|(k, (_, s))| k.starts_with(&folder) && !from_release(s)) {
+        if let Some(set) = engine_set(&path) {
+            let folder = format!("{}{}/", KERNELS, set.to_ascii_lowercase());
+            if w.recorded.iter().any(|(k, (_, s))| k.starts_with(&folder) && !from_release(s)) {
                 continue;
             }
         }
-        let disk = on_disk(&game_dir, path)?;
         if no_streamline && key.starts_with(STREAMLINE) {
-            if disk.is_some() {
-                pre.stays.push(Line { path: path.clone(), why: "this release does not bring it".into() });
+            if on_disk(&w.game_dir, &path)?.is_some() {
+                w.pre.stays.push(Line { path: path.clone(), why: "this release does not bring it".into() });
             }
             continue;
         }
-        if disk.as_ref().is_some_and(|d| Some(&d.0) != hashes.get(&key)) {
-            pre.stays.push(Line { path: path.clone(), why: "not in the new release, but you changed it".into() });
+        w.take_out(&path)?;
+    }
+
+    w.next.release = to.release.to_string();
+    w.next.release_sha256 = to.sha256.map(str::to_string);
+    if let Some(ini) = staged.files.iter().find(|f| f.zip_path.eq_ignore_ascii_case(INI)) {
+        w.next.default_ini = Some(ini.sha256.clone());
+    }
+    if let Some(link) = w.pre.left_out.first() {
+        w.pre.warnings.push(format!("{} files of the new release are left out: {}.", w.pre.left_out.len(), link.reason));
+    }
+    w.finish()
+}
+
+/// What Extras is asked to do. `offered` are the packs of the release page the player looked at (none without the
+/// network); `add` the ids of packs to put in, also a newer one of a pack that is in; `remove` those to take out.
+#[derive(Clone, Debug, Default)]
+pub struct Extras {
+    pub offered: Vec<PackOffer>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+/// The engine dll for a set that is new in the game: a copy of the one the release put into another set. No pack brings
+/// it: a pack's may be older.
+fn engine_copy(w: &Walk, staged: &StagedPackage, dest: &str) -> Result<StagedFile> {
+    let none = || Error::Plan("Press Update for this game first, then add extras.".into());
+    let mut donors: Vec<(&String, &String)> = Vec::new();
+    for (key, (path, source)) in &w.recorded {
+        if engine_set(path).is_none() || !from_release(source) || paths::reparse_ancestor(&w.game_dir, path).is_some() {
             continue;
         }
-        let original = m.entries.iter().rev().find_map(|e| match e {
-            Entry::Backup { path: p, backup_path, .. } if p.eq_ignore_ascii_case(path) => Some(backup_path.clone()),
-            _ => None,
-        });
-        let had_original = original.is_some();
-        let original = match original {
-            Some(b) if fs::symlink_metadata(paths::join(&game_dir, &b)).is_ok_and(|m| m.is_file()) && paths::reparse_ancestor(&game_dir, &b).is_none() => Some(b),
-            _ => None,
+        let Some(want) = w.hashes.get(key) else { continue };
+        if on_disk(&w.game_dir, path)?.is_some_and(|d| d.0 == *want) {
+            donors.push((path, want));
+        }
+    }
+    let (from, sha256) = *donors.first().ok_or_else(none)?;
+    if donors.iter().any(|d| d.1 != sha256) {
+        return Err(none());
+    }
+    let at = staged.path_of(dest);
+    if let Some(dir) = at.parent() {
+        fs::create_dir_all(dir).map_err(|e| Error::io("create staging folder", dir, e))?;
+    }
+    let _ = fs::remove_file(&at); // from an earlier look at the list
+    let from = paths::join(&w.game_dir, from);
+    copy_hashed(&from, &at, sha256, dest, None)?;
+    let size = fs::metadata(&at).map_err(|e| Error::io("look at", &at, e))?.len();
+    Ok(StagedFile { zip_path: dest.to_string(), sha256: sha256.clone(), size })
+}
+
+/// The files of wilsjo2's that are still needed once this change is done, as lower-case paths below the nvfp4 folder.
+/// Err says why that cannot be told; then all stay.
+fn nvfp4_needed(w: &Walk, ask: &Extras, staying: &[InstalledPack], new: &[(String, &StagedFile)], going: &HashSet<String>) -> Result<std::result::Result<HashSet<String>, String>> {
+    let mut needed: HashSet<String> = new.iter().filter_map(|n| n.0.to_ascii_lowercase().strip_prefix(NVFP4).map(str::to_string)).collect();
+    // An older record without the list of extras: what is in can only be told with the list of a release.
+    if w.m.packs.is_none() && ask.offered.is_empty() {
+        return Ok(Err("without the list of extras the setup cannot tell what else needs them".into()));
+    }
+    // The set.txt of a set in the game: its nvfp4 files, or false if it cannot be read.
+    let from_set = |set: &str, needed: &mut HashSet<String>| match sets::read(&w.game_dir, set) {
+        Some(list) => {
+            if list.from_nvfp4() {
+                needed.extend(list.files.iter().map(|f| f.0.to_ascii_lowercase()));
+            }
+            true
+        }
+        None => false,
+    };
+    // A set of the player's own needs what its list names.
+    let folders: Vec<String> = fs::read_dir(w.game_dir.join("OptiScaler/nr_kernels"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    for set in &folders {
+        let rel = format!("OptiScaler/nr_kernels/{}/set.txt", set);
+        let key = rel.to_ascii_lowercase();
+        if going.contains(&key) || fs::symlink_metadata(paths::join(&w.game_dir, &rel)).is_err() {
+            continue;
+        }
+        let ours = w.recorded.contains_key(&key) && on_disk(&w.game_dir, &rel)?.is_some_and(|d| Some(&d.0) == w.hashes.get(&key));
+        if !ours && !from_set(set, &mut needed) {
+            return Ok(Err(format!("the setup did not put the set \"{}\" there, so it cannot tell what it needs", set)));
+        }
+    }
+    let named = |files: &[nvfp4::Need]| files.iter().map(|f| f.0.to_ascii_lowercase()).collect::<Vec<_>>();
+    for p in staying.iter().filter(|p| p.kind != Kind::Weights) {
+        let offered = ask.offered.iter().find(|o| o.id == p.id);
+        if ask.add.contains(&p.id) {
+            needed.extend(offered.map(|o| named(&o.nvfp4)).unwrap_or_default());
+        } else if !from_set(&p.name, &mut needed) {
+            match offered {
+                Some(o) => needed.extend(named(&o.nvfp4)),
+                None => return Ok(Err(format!("the list of \"{}\" cannot be read", p.name))),
+            }
+        }
+    }
+    // the set the game is set to use, unless it goes itself
+    let in_use = fs::read(w.game_dir.join(INI)).ok().and_then(|d| ini::get_value(&d, "DlssNr", "KernelSet"));
+    if let Some(set) = folders.iter().find(|f| in_use.as_ref().is_some_and(|u| u.eq_ignore_ascii_case(f))) {
+        let rel = format!("OptiScaler/nr_kernels/{}/set.txt", set);
+        if !going.contains(&rel.to_ascii_lowercase()) && fs::symlink_metadata(paths::join(&w.game_dir, &rel)).is_ok() && !from_set(set, &mut needed) {
+            return Ok(Err(format!("the list of \"{}\", which the game uses, cannot be read", set)));
+        }
+    }
+    Ok(Ok(needed))
+}
+
+/// What the game is told to use that is about to be taken out.
+fn in_use_warnings(w: &Walk, taken: &[InstalledPack], going: &HashSet<String>) -> Vec<String> {
+    let data = fs::read(w.game_dir.join(INI)).unwrap_or_default();
+    let mut out = Vec::new();
+    let value = |key: &str| ini::get_value(&data, "DlssNr", key).unwrap_or_default();
+    let set = value("KernelSet");
+    if let Some(p) = taken.iter().find(|p| p.kind != Kind::Weights && p.name.eq_ignore_ascii_case(&set)) {
+        out.push(format!("The game is set to use the kernel set \"{}\", which is taken out. Choose another one in Configure.", p.name));
+    }
+    for key in ["WeightsSetA", "WeightsSetB"] {
+        let folder = value(key);
+        let prefix = format!("{}{}/", WEIGHTS, folder.to_ascii_lowercase());
+        let message = format!("The game is set to use the model weights \"{}\", which are taken out. Choose others in Configure.", folder);
+        if !folder.is_empty() && going.iter().any(|g| g.starts_with(&prefix)) && !out.contains(&message) {
+            out.push(message);
+        }
+    }
+    out
+}
+
+fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choices: &HashMap<String, Choice>) -> Result<Work> {
+    let mut w = Walk::new(manifest_path, None)?;
+    let in_game = packs::in_game(&w.m, &w.game_dir, &ask.offered);
+    let stale = || Error::Plan("The extras of this game changed. Go back and look at them again.".into());
+    for id in &ask.add {
+        if ask.remove.contains(id) || !ask.offered.iter().any(|p| &p.id == id) || !staged.packs.iter().any(|p| &p.id == id) {
+            return Err(stale());
+        }
+    }
+    if staged.packs.iter().any(|p| !ask.add.contains(&p.id)) || ask.remove.iter().any(|id| !in_game.iter().any(|p| &p.id == id)) {
+        return Err(stale());
+    }
+
+    // What comes: the files of the added packs, and wilsjo2's that they need and the game lacks.
+    let mut new: Vec<(String, &StagedFile)> = Vec::new();
+    let mut engines: Vec<String> = Vec::new(); // sets that need an engine dll
+    for f in &staged.files {
+        let dest = match f.zip_path.strip_prefix(PACK_SOURCE).and_then(|r| r.split_once('/')) {
+            Some((id, path)) => {
+                let p = staged.packs.iter().find(|p| p.id == id).ok_or_else(|| Error::Plan(format!("unknown pack in {}", f.zip_path)))?;
+                let dest = map_pack((p.kind == Kind::Kernels).then_some(p.name.as_str()), path)
+                    .ok_or_else(|| Error::Plan(format!("the pack {} may not bring {}", p.name, path)))?;
+                if engine_set(&dest).is_some() {
+                    engines.push(dest);
+                    continue;
+                }
+                dest
+            }
+            None => f
+                .zip_path
+                .strip_prefix(NVFP4_SOURCE)
+                .filter(|d| d.to_ascii_lowercase().starts_with(NVFP4))
+                .ok_or_else(|| Error::Plan(format!("{} is not part of an extra", f.zip_path)))?
+                .to_string(),
         };
-        drop_add(&mut next, path);
-        if let Some(b) = &original {
-            next.entries.retain(|e| !matches!(e, Entry::Backup { backup_path, .. } if backup_path == b));
-            pre.restore.push(path.clone());
+        match paths::reparse_ancestor(&w.game_dir, &dest) {
+            Some(link) => w.pre.left_out.push(skipped(dest, &link)),
+            None => new.push((dest, f)),
         }
-        if disk.is_some() {
-            pre.delete.push(path.clone());
-            if had_original && original.is_none() {
-                pre.warnings.push(format!("{} is taken out. The game's own file from before is no longer in the backup folder, so it cannot be put back.", path));
+    }
+    let mut copies: Vec<StagedFile> = Vec::new();
+    for dest in &engines {
+        if paths::reparse_ancestor(&w.game_dir, dest).is_some() {
+            continue;
+        }
+        // one the release put there stays as it is
+        let ours = w.recorded.get(&dest.to_ascii_lowercase()).is_some_and(|(_, source)| from_release(source));
+        if !ours || on_disk(&w.game_dir, dest)?.is_none() {
+            copies.push(engine_copy(&w, staged, dest)?);
+        }
+    }
+    new.extend(copies.iter().map(|f| (f.zip_path.clone(), f)));
+    sorted(&mut new)?;
+
+    // What goes: the packs that are taken out, and what a newer pack no longer has.
+    let coming: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).collect();
+    let mut held: HashSet<String> = HashSet::new(); // packs that are to go but stay
+    // A release's own set has no files of its own to take: while the game uses it, it stays in.
+    let in_use = fs::read(w.game_dir.join(INI)).ok().and_then(|d| ini::get_value(&d, "DlssNr", "KernelSet")).unwrap_or_default();
+    for p in in_game.iter().filter(|p| p.kind == Kind::Builtin && ask.remove.contains(&p.id) && p.name.eq_ignore_ascii_case(&in_use)) {
+        held.insert(p.id.clone());
+        w.pre.warnings.push(format!("\"{}\" stays: the game is set to use it. Choose another kernel set in Configure first.", p.name));
+    }
+    let taken: Vec<InstalledPack> = in_game.iter().filter(|p| ask.remove.contains(&p.id) && !held.contains(&p.id)).cloned().collect();
+    let replaced: Vec<&InstalledPack> = in_game.iter().filter(|p| ask.add.contains(&p.id)).collect();
+    let folder_of = |name: &str| format!("{}{}/", KERNELS, name.to_ascii_lowercase());
+    // an added set keeps its engine dll, also when another pack of the same folder goes
+    let kept_engines: HashSet<String> = engines.iter().map(|e| e.to_ascii_lowercase()).collect();
+    let mut gone: Vec<(String, String)> = Vec::new(); // path, pack id
+    for (key, (path, source)) in &w.recorded {
+        if coming.contains(key) || kept_engines.contains(key) || !(key.starts_with(KERNELS) || key.starts_with(WEIGHTS)) {
+            continue;
+        }
+        let of = source.strip_prefix(PACK_SOURCE).and_then(|r| r.split_once('/')).map(|r| r.0);
+        // a kernels pack goes with its whole set folder, the release's files there too: half a set would be broken
+        let owner = taken
+            .iter()
+            .find(|p| of == Some(p.id.as_str()) || (p.kind == Kind::Kernels && key.starts_with(&folder_of(&p.name))))
+            .or_else(|| replaced.iter().find(|p| of == Some(p.id.as_str())).copied());
+        if let Some(p) = owner {
+            gone.push((path.clone(), p.id.clone()));
+        }
+    }
+    gone.sort_by_key(|g| g.0.to_ascii_lowercase());
+    gone.retain(|(path, id)| {
+        let link = paths::reparse_ancestor(&w.game_dir, path);
+        if let Some(link) = &link {
+            w.pre.stays.push(Line { path: path.clone(), why: format!("\"{}\" is a link; nothing is deleted through it", link) });
+            held.insert(id.clone());
+        }
+        link.is_none()
+    });
+    let mut going: HashSet<String> = gone.iter().map(|g| g.0.to_ascii_lowercase()).collect();
+
+    // The packs as they will be.
+    let mut list: Vec<InstalledPack> = in_game.iter().filter(|p| !ask.remove.contains(&p.id) || held.contains(&p.id)).cloned().collect();
+
+    // wilsjo2's files nothing needs any more, also ones an earlier change left.
+    let ours: Vec<String> = w.recorded.values().filter(|r| r.1.starts_with(NVFP4_SOURCE) && r.0.to_ascii_lowercase().starts_with(NVFP4)).map(|r| r.0.clone()).collect();
+    if !ours.is_empty() {
+        let mut staying = list.clone();
+        for sp in staged.packs.iter().filter(|sp| !staying.iter().any(|p| p.id == sp.id)).collect::<Vec<_>>() {
+            staying.push(InstalledPack { id: sp.id.clone(), name: sp.name.clone(), kind: sp.kind, sha256: sp.sha256.clone() });
+        }
+        match nvfp4_needed(&w, ask, &staying, &new, &going)? {
+            // worth saying only when something leaves the game
+            Err(why) if !(taken.is_empty() && replaced.is_empty()) => w.pre.notes.push(format!("wilsjo2's nvfp4 files all stay: {}.", why)),
+            Err(_) => {}
+            Ok(needed) => {
+                let used = |path: &str| needed.contains(&path.to_ascii_lowercase()[NVFP4.len()..]);
+                let (texts, files): (Vec<String>, Vec<String>) = ours.into_iter().partition(|p| nvfp4::is_text(p));
+                // his licence and our note stay as long as anything of his does
+                let none_left = needed.is_empty() && files.iter().all(|p| !used(p));
+                let unused = files.into_iter().filter(|p| !used(p)).chain(texts.into_iter().filter(|_| none_left));
+                for path in unused {
+                    if !coming.contains(&path.to_ascii_lowercase()) && paths::reparse_ancestor(&w.game_dir, &path).is_none() {
+                        going.insert(path.to_ascii_lowercase());
+                        gone.push((path, String::new()));
+                    }
+                }
+                gone.sort_by_key(|g| g.0.to_ascii_lowercase());
             }
-        }
-        if disk.is_some() || original.is_some() {
-            ops.push(Op { path: path.clone(), old: disk.map(|d| d.0), restore: original, ..Op::default() });
         }
     }
 
-    // Choices for files that are no longer in question stay remembered.
-    let asked: HashSet<String> = pre.existing.iter().map(|e| e.path.to_ascii_lowercase()).collect();
-    for k in m.kept.iter().flatten() {
-        if !asked.contains(&k.to_ascii_lowercase()) {
-            kept.push(k.clone());
+    let warnings = in_use_warnings(&w, &taken, &going);
+    w.come(&new, choices)?;
+    for (path, _) in &gone {
+        w.take_out(path)?;
+    }
+    w.pre.warnings.extend(warnings);
+    let own_lists: Vec<String> = w
+        .pre
+        .stays
+        .iter()
+        .filter_map(|l| match l.path.split('/').collect::<Vec<_>>()[..] {
+            [_, k, set, file] if k.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt") && coming.contains(&l.path.to_ascii_lowercase()) => Some(set.to_string()),
+            _ => None,
+        })
+        .collect();
+    for set in own_lists {
+        w.pre.warnings.push(format!("You keep your own set.txt of \"{}\". The set then runs with your list and may not work.", set));
+    }
+
+    for sp in &staged.packs {
+        let prefix = format!("{}{}/", PACK_SOURCE, sp.id);
+        // a pack none of whose files gets in (a linked folder, all kept) is not in the game
+        if sp.kind == Kind::Builtin || w.next.entries.iter().any(|e| matches!(e, Entry::Add { source, .. } if source.starts_with(&prefix))) {
+            list.retain(|p| p.id != sp.id);
+            list.push(InstalledPack { id: sp.id.clone(), name: sp.name.clone(), kind: sp.kind, sha256: sp.sha256.clone() });
         }
     }
-    next.kept = Some(kept);
-    next.release = to.release.to_string();
-    next.release_sha256 = to.sha256.map(str::to_string);
-    if let Some(ini) = staged.files.iter().find(|f| f.zip_path.eq_ignore_ascii_case(INI)) {
-        next.default_ini = Some(ini.sha256.clone());
+    // an older record stays one while what is in it cannot be told without the network
+    w.next.packs = (w.m.packs.is_some() || !ask.offered.is_empty()).then_some(list);
+
+    for p in taken.iter().filter(|p| p.kind == Kind::Kernels && !held.contains(&p.id)) {
+        w.pre.notes.push(format!("If the release has its own version of \"{}\", it returns with the next Update.", p.name));
     }
-    if let Some(link) = pre.left_out.first() {
-        pre.warnings.push(format!("{} files of the new release are left out: {}.", pre.left_out.len(), link.reason));
+    let other = w.pre.existing.iter().filter(|e| e.choice == Choice::Keep && e.path.to_ascii_lowercase().starts_with(NVFP4) && !nvfp4::is_text(&e.path)).count();
+    if other > 0 {
+        w.pre.warnings.push(format!("You keep other versions of {} of wilsjo2's nvfp4 files. The kernel sets that need them may not work.", other));
     }
-    if pre.existing.iter().any(|e| e.is_proxy && e.choice == Choice::Keep) {
-        pre.warnings.push(format!("{} is your own file and stays, so the game does not load OptiScaler-F5.", proxy));
+    if let Some(link) = w.pre.left_out.first() {
+        w.pre.warnings.push(format!("{} files of the extras are left out: {}.", w.pre.left_out.len(), link.reason));
     }
-    // The same files under another name or from another zip still move the record.
-    let same_release = next.release.eq_ignore_ascii_case(&m.release) && m.release_sha256.as_ref().zip(next.release_sha256.as_ref()).is_none_or(|(a, b)| a.eq_ignore_ascii_case(b));
-    pre.up_to_date = ops.is_empty() && next.entries == m.entries && next.default_ini == m.default_ini && same_release;
-    next.check()?;
-    // What was shown, without the backup folder's name: that holds the time, which moves on between the two calls.
-    let shown = serde_json::to_string(&(&game_dir, &pre.update, &pre.add, &pre.delete, &pre.restore, &pre.backup, &pre.existing, &next.release, &next.default_ini))
-        .and_then(|a| Ok(a + &serde_json::to_string(&ops.iter().map(|o| (&o.path, &o.old, &o.new, o.aside.is_some(), o.restore.is_some())).collect::<Vec<_>>())?))
-        .map_err(|e| Error::Apply(e.to_string()))?;
-    pre.token = sha256_bytes(shown.as_bytes());
-    Ok(Work { m, game_dir, ops, next, preview: pre })
+    w.finish()
 }
 
 /// What an update to the release in `staged` would change. Nothing on disk is touched.
 pub fn preview(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &HashMap<String, Choice>) -> Result<Preview> {
     Ok(work(manifest_path, staged, to, choices)?.preview)
+}
+
+/// What adding, taking out and replacing these packs would change. Nothing in the game folder is touched; `staged`
+/// holds the unpacked packs (and wilsjo2's files), and gets the copies of the engine dll the new sets need.
+pub fn extras_preview(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choices: &HashMap<String, Choice>) -> Result<Preview> {
+    Ok(extras_work(manifest_path, staged, ask, choices)?.preview)
+}
+
+/// Do what `extras_preview` showed; see `apply`.
+#[allow(clippy::too_many_arguments)]
+pub fn extras_apply(
+    manifest_path: &Path,
+    app: &AppDirs,
+    staged: &StagedPackage,
+    ask: &Extras,
+    choices: &HashMap<String, Choice>,
+    token: &str,
+    log: &Logger,
+    progress: &mut dyn FnMut(&Progress),
+) -> Result<Option<String>> {
+    commit(extras_work(manifest_path, staged, ask, choices)?, manifest_path, app, staged, token, log, progress)
 }
 
 /// Do what `preview` showed. `token` is the preview's; anything that changed since then is refused. Returns a note if
@@ -448,8 +834,12 @@ pub fn apply(
     log: &Logger,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<Option<String>> {
-    let w = work(manifest_path, staged, to, choices)?;
-    let Work { mut m, game_dir, ops, mut next, preview } = w;
+    commit(work(manifest_path, staged, to, choices)?, manifest_path, app, staged, token, log, progress)
+}
+
+/// The one way a change list is carried out: journal, swap, and either the new record or a roll back.
+fn commit(w: Work, manifest_path: &Path, app: &AppDirs, staged: &StagedPackage, token: &str, log: &Logger, progress: &mut dyn FnMut(&Progress)) -> Result<Option<String>> {
+    let Work { mut m, game_dir, ops, mut next, preview, bytes } = w;
     if preview.game_running {
         log.line("UPDATE_REFUSED", &game_dir.display().to_string(), "game is running");
         return Err(Error::GameRunning { exe: m.exe.clone() });
@@ -460,8 +850,7 @@ pub fn apply(
     if preview.up_to_date {
         return Ok(None);
     }
-    let sizes: HashMap<&str, u64> = staged.files.iter().map(|f| (f.zip_path.as_str(), f.size)).collect();
-    space::need(&game_dir, ops.iter().filter(|o| o.new.is_some()).filter_map(|o| sizes.get(o.source.as_str())).sum())?;
+    space::need(&game_dir, bytes)?;
     for op in &ops {
         let target = paths::join(&game_dir, &op.path);
         if op.old.is_some() && op.aside.is_none() && fs::symlink_metadata(old_path(&target)).is_ok() {
@@ -476,7 +865,7 @@ pub fn apply(
             log.line("DEFAULTS_FAILED", INI, &e.to_string());
         }
     }
-    log.line("UPDATE_START", &game_dir.display().to_string(), &format!("{} -> {}, {} files", m.release, to.release, ops.len()));
+    log.line("UPDATE_START", &game_dir.display().to_string(), &format!("{} -> {}, {} files", m.release, next.release, ops.len()));
     let before = m.clone();
     m.version = 2;
     m.status = "updating".into();
@@ -518,7 +907,7 @@ pub fn apply(
         Ok(()) => Ok(None),
         Err(e) => {
             log.line("TIDY_FAILED", &game_dir.display().to_string(), &e.to_string());
-            Ok(Some(format!("The update is in, but old files beside the new ones could not be deleted yet ({}). Pressing Update again tidies them away.", e)))
+            Ok(Some(format!("The change is in, but old files beside the new ones could not be deleted yet ({}). Opening Update or Extras for this game again tidies them away.", e)))
         }
     }
 }
@@ -576,7 +965,7 @@ fn swap(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, staged: &Staged
         if let Some(old) = &op.old {
             // the last look before it moves: somebody may have written it since the list was made
             if &sha256_file(&target).map_err(|e| locked(e, &op.path))? != old {
-                return Err(Error::Apply(format!("{} changed while the update ran", op.path)));
+                return Err(Error::Apply(format!("{} changed while the change ran", op.path)));
             }
             let aside = aside_of(game_dir, op);
             paths::rename_no_replace(&target, &aside).map_err(|e| locked(Error::io("move aside", &target, e), &op.path))?;
@@ -639,7 +1028,7 @@ fn roll_back(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, log: &Logg
                     let kept = kept_name(&target);
                     paths::rename_no_replace(&target, &kept).map_err(|e| locked(Error::io("keep", &target, e), &op.path))?;
                     let name = kept.file_name().unwrap_or_default().to_string_lossy();
-                    log.line("KEEP", &op.path, &format!("written during the update, kept as {}", name));
+                    log.line("KEEP", &op.path, &format!("written during the change, kept as {}", name));
                 }
             }
             paths::rename_no_replace(&aside, &target).map_err(|e| locked(Error::io("put back", &target, e), &op.path))?;

@@ -2,7 +2,7 @@
 use crate::error::{Error, Result};
 use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::{local_now, stamp_name};
-use crate::manifest::{Entry, BACKUP_DIR, MANIFEST_NAME};
+use crate::manifest::{Entry, InstalledPack, BACKUP_DIR, MANIFEST_NAME};
 use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, NVFP4_SOURCE, PACK_SOURCE};
 use crate::package::{StagedFile, StagedPackage};
 use crate::packs::Kind;
@@ -75,6 +75,9 @@ pub struct Plan {
     pub left_out: Vec<Skipped>,
     /// Plain sentences to show before the player confirms (for example an unusual game folder).
     pub warnings: Vec<String>,
+    /// The optional packs that go in, for the record.
+    #[serde(default)]
+    pub packs: Vec<InstalledPack>,
 }
 
 /// Refuse folders an installer must never write into and warn about odd ones. `windir` / `profile` are the
@@ -324,7 +327,18 @@ impl Plan {
         for e in &entries {
             e.check(proxy, &exe_name)?;
         }
+        // a pack none of whose files goes in (a linked folder, all kept) is not in the game
+        let packs = staged
+            .packs
+            .iter()
+            .filter(|p| {
+                let prefix = format!("{}{}/", PACK_SOURCE, p.id);
+                p.kind == Kind::Builtin || entries.iter().any(|e| matches!(e, Entry::Add { source, .. } if source.starts_with(&prefix)))
+            })
+            .map(|p| InstalledPack { id: p.id.clone(), name: p.name.clone(), kind: p.kind, sha256: p.sha256.clone() })
+            .collect();
         Ok(Plan {
+            packs,
             game_dir,
             exe: exe_name,
             proxy_name: proxy.to_string(),

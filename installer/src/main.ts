@@ -38,7 +38,10 @@ type Progress = { done: number; total: number; tag: string; path: string };
 type Line2 = { path: string; why: string };
 type UpdateCheck = { installed: string; same: boolean; older: boolean | null };
 type Recovered = { finished: boolean; release: string };
-type UpdatePreview = { from: string; to: string; older: boolean | null; update: string[]; add: string[]; delete: string[]; restore: string[]; backup: Line2[]; missing: string[]; stays: Line2[]; existing: Existing[]; left_out: Skipped[]; warnings: string[]; up_to_date: boolean; game_running: boolean; token: string };
+type UpdatePreview = { from: string; to: string; older: boolean | null; update: string[]; add: string[]; delete: string[]; restore: string[]; backup: Line2[]; missing: string[]; stays: Line2[]; existing: Existing[]; left_out: Skipped[]; warnings: string[]; notes: string[]; up_to_date: boolean; game_running: boolean; token: string };
+type PackState = { id: string; blocked: string | null; downloaded: boolean };
+type InGame = { id: string; name: string; kind: Pack["kind"]; other: boolean; missing: boolean };
+type ExtrasInfo = { release: string; packs: InGame[]; older_game: boolean };
 
 const view = document.getElementById("view")!;
 const bottom = document.getElementById("bottom")!;
@@ -368,19 +371,20 @@ const extras = new Set<string>(); // ids of the ticked packs
 let nvfp4: Nvfp4 | null = null; // what the ticked ones need of wilsjo2's files, for the chosen game
 
 /** Whether wilsjo2's zip still has to be fetched. */
-function nvfp4Missing(): boolean {
-  return !!nvfp4 && nvfp4.game > 0 && !nvfp4.have;
+function nvfp4Missing(files: Nvfp4 | null = nvfp4): boolean {
+  return !!files && files.game > 0 && !files.have;
 }
 
-async function importNvfp4() {
+/** "I have wilsjo2's zip..."; `back` shows the page it was asked on again, with what went wrong. */
+async function importNvfp4(page: "setup" | "installed", back: (error: string) => Promise<void>) {
   const path = await pickFile("wilsjo2's zip or our copy of it", ["zip"]);
   if (!path) return;
-  show([bar("Checking the file"), h("p", { class: "path" }, path), readText("Checking and copying about 1 GB. Nothing in a game folder changes.")], [], "setup");
+  show([bar("Checking the file"), h("p", { class: "path" }, path), readText("Checking and copying about 1 GB. Nothing in a game folder changes.")], [], page);
   try {
     await working(() => invoke("import_nvfp4", { path }));
-    await backToExtras();
+    await back("");
   } catch (e) {
-    await screenStart(asErr(e).message);
+    await back(asErr(e).message);
   }
 }
 
@@ -391,14 +395,19 @@ async function backToExtras(error = "") {
 }
 
 /** The line about wilsjo2's files, once a ticked set needs them. */
-function nvfp4Lines(): Node[] {
-  if (!nvfp4) return [];
-  if (!nvfp4.game) return [statusOk("wilsjo2's nvfp4 files are in this game already.")];
-  const download = nvfp4.have ? "already downloaded" : `${mb(nvfp4.zip)} download, once for all games`;
+function nvfp4Lines(files: Nvfp4 | null = nvfp4): Node[] {
+  if (!files) return [];
+  if (!files.game) return [statusOk("wilsjo2's nvfp4 files are in this game already.")];
+  const download = files.have ? "already downloaded" : `${mb(files.zip)} download, once for all games`;
   return [
-    readText(`Also needs nvfp4 files made by wilsjo2: ${mb(nvfp4.game)} in the game (${download}).`),
-    ...(nvfp4.have ? [] : [readText(`From ${nvfp4.url}`, true)]),
+    readText(`Also needs nvfp4 files made by wilsjo2: ${mb(files.game)} in the game (${download}).`),
+    ...(files.have ? [] : [readText(`From ${files.url}`, true)]),
   ];
+}
+
+function packLabel(p: Pack): string {
+  const sizes = p.kind === "builtin" ? "Its files come with the release." : `${mb(p.size)} download, ${mb(p.unpacked)} unpacked.`;
+  return `${p.name}. ${sizes} ${p.about}`;
 }
 
 /** The ticked packs of the release that would be installed. */
@@ -418,8 +427,7 @@ function extrasSection(): Node[] {
   return [
     title,
     ...offer.packs.flatMap((p) => {
-      const sizes = p.kind === "builtin" ? "Its files come with the release." : `${mb(p.size)} download, ${mb(p.unpacked)} unpacked.`;
-      const box = tick(`${p.name}. ${sizes} ${p.about}`, extras.has(p.id) && !p.blocked, (on) => {
+      const box = tick(packLabel(p), extras.has(p.id) && !p.blocked, (on) => {
         if (on) extras.add(p.id);
         else extras.delete(p.id);
         const top = view.scrollTop;
@@ -438,7 +446,7 @@ function extrasSection(): Node[] {
       ? [
           h("div", { class: "row" },
             btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer, missing)),
-            ...(nvfp4Missing() ? [btn("I have wilsjo2's zip...", "", () => void importNvfp4())] : [])),
+            ...(nvfp4Missing() ? [btn("I have wilsjo2's zip...", "", () => void importNvfp4("setup", backToExtras))] : [])),
           readText("Download them to go on, or untick them."),
         ]
       : tickedPacks().length ? [statusOk("Extras downloaded")] : []),
@@ -446,17 +454,17 @@ function extrasSection(): Node[] {
 }
 
 /** One after the other; Cancel or a failure stops at that one. */
-async function downloadExtras(o: Offer, missing: Pack[]) {
+async function downloadExtras(o: Offer, missing: Pack[], files = nvfp4, page: "setup" | "installed" = "setup", back: (error: string) => Promise<void> = backToExtras) {
   for (const [i, p] of missing.entries()) {
-    const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), "setup");
-    if (error) return backToExtras(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
+    const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), page);
+    if (error) return back(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
     p.downloaded = true;
   }
-  if (nvfp4Missing()) {
-    const error = await downloading("wilsjo2's nvfp4 files", nvfp4!.zip, () => invoke<void>("download_nvfp4"), "setup");
-    if (error) return backToExtras(error === "cancelled" ? "" : `${error} You can untick the sets that need these files and go on without them.`);
+  if (nvfp4Missing(files)) {
+    const error = await downloading("wilsjo2's nvfp4 files", files!.zip, () => invoke<void>("download_nvfp4"), page);
+    if (error) return back(error === "cancelled" ? "" : `${error} You can untick the sets that need these files and go on without them.`);
   }
-  await backToExtras();
+  await back("");
 }
 
 // ---------- the Neural Rendering file (nvngx_dlssnr.dll) ----------
@@ -775,6 +783,7 @@ function screenPlan(plan: Plan) {
     );
   const go = btn("Set up this game", "primary", async () => {
     go.disabled = true;
+    const withExtras = tickedPacks().length > 0;
     const prog = progressScreen("Installing", 3, plan.entries.length);
     try {
       const m = await working(() => invoke<{ entries: unknown[]; game_dir: string }>("apply_prepared"));
@@ -786,7 +795,8 @@ function screenPlan(plan: Plan) {
         key = keyName(info.values.find((v) => v.key === "ShortcutKey")!.value);
       } catch { /* the install is fine, only the hint is left out */ }
       if (keepProxy) key = "";
-      screenDone("Installed", [h("span", {}, `${n(m.entries.length, "step")} done in ${m.game_dir}`)], key);
+      const game: Install = { exe_path: exePath, game_dir: m.game_dir, manifest_path: `${m.game_dir}\\OptiScaler-F5.install.json`, release: plan.release, proxy_name: plan.proxy_name, installed_at: "" };
+      screenDone("Installed", [h("span", {}, `${n(m.entries.length, "step")} done in ${m.game_dir}`)], key, "", withExtras ? game : null);
     } catch (e) {
       prog.finish();
       const err = asErr(e);
@@ -799,7 +809,8 @@ function screenPlan(plan: Plan) {
 }
 
 // ---------- screen 3: result ----------
-function screenDone(title: string, lines: Node[], key = "", err = "") {
+/** `choose`: the game just got extras, so what it uses of them can be picked. */
+function screenDone(title: string, lines: Node[], key = "", err = "", choose: Install | null = null) {
   const nodes: Node[] = [stepStrip(err ? 3 : 4, err ? 3 : null)];
   if (err) {
     nodes.push(h("div", { class: "big bad", role: "alert" }, "Not installed"), errorPanel(err, "It did not work"));
@@ -810,13 +821,18 @@ function screenDone(title: string, lines: Node[], key = "", err = "") {
   }
   show(nodes, [
     btn("Open log", "", () => void invoke("open_log")),
+    ...(choose ? [chooseUse(choose)] : []),
     btn("Installed games", "", () => void screenInstalled()),
     btn("Set up another game", "primary", () => { exePath = ""; runtimeFor = ""; runtimePick = null; preset = "d3d12"; addons = []; extras.clear(); proxy = defaultProxy; proxyPicked = false; void screenStart(); }),
   ], "setup");
 }
 
+function chooseUse(i: Install): HTMLButtonElement {
+  return btn("Choose what the game uses...", "", () => void screenConfigure(i));
+}
+
 // ---------- screen 4: installed games ----------
-const STATES = { complete: ["ok", "Complete"], half_updated: ["warn", "Update stopped half-way"], unfinished: ["warn", "Unfinished"], unreadable: ["error", "Unreadable"], gone: ["dim", "Folder is gone"] };
+const STATES = { complete: ["ok", "Complete"], half_updated: ["warn", "Change stopped half-way"], unfinished: ["warn", "Unfinished"], unreadable: ["error", "Unreadable"], gone: ["dim", "Folder is gone"] };
 async function screenInstalled() {
   for (const k of Object.keys(recovered)) delete recovered[k];
   let list: Install[] = [];
@@ -828,7 +844,7 @@ async function screenInstalled() {
       h("td", {}, h("span", { class: `tag t-${STATES[i.state ?? "complete"][0]}` }, STATES[i.state ?? "complete"][1])),
       h("td", { class: "path" }, `${i.release} as ${i.proxy_name}`),
       h("td", {}, h("div", { class: "acts" },
-        ...(i.state === "complete" || i.state === "half_updated" ? [btn("Update...", "small", () => void screenUpdate(i))] : []),
+        ...(i.state === "complete" || i.state === "half_updated" ? [btn("Update...", "small", () => void screenUpdate(i)), btn("Extras...", "small", () => void openExtras(i))] : []),
         ...(i.state !== "complete" ? [] : [
           btn("Configure...", "small", () => void screenConfigure(i)),
           btn("Reset to preset...", "small", () => void screenPreset(i)),
@@ -848,7 +864,7 @@ async function screenInstalled() {
         ? h("div", { class: "panel" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Game"), h("th", {}, "State"), h("th", {}, "Release"), h("th", {}))), h("tbody", {}, ...rows)))
         : readText("No game has been set up with this app yet."),
       ...(list.some((i) => i.state === "unfinished") ? [readText("Unfinished: a setup, change or removal was interrupted. Remove puts that game folder back as it was.", true)] : []),
-      ...(list.some((i) => i.state === "half_updated") ? [readText("Update stopped half-way: press Update to put the game right and try again, or Remove to take OptiScaler-F5 out. Do not start the game before that.", true)] : []),
+      ...(list.some((i) => i.state === "half_updated") ? [readText("Change stopped half-way: press Update or Extras to put the game right and try again, or Remove to take OptiScaler-F5 out. Do not start the game before that.", true)] : []),
       ...(list.some((i) => i.state === "unreadable") ? [readText("Unreadable: the install record in the game folder is damaged or cannot be opened. Remove shows the reason.", true)] : []),
       ...(list.some((i) => i.state === "gone") ? [readText("Folder is gone: the game was deleted or moved, or its drive is not connected. Forget only takes it off this list.", true)] : []),
     ],
@@ -1037,25 +1053,28 @@ function screenRemoved(r: Report) {
 }
 
 // ---------- screen 6: update an installed game ----------
-function updateError(i: Install, e: unknown, retry: () => void) {
-  show([bar("Update"), h("p", { class: "path" }, i.exe_path), errorPanel(asErr(e).message)], [btn("Back", "", () => void screenInstalled()), btn("Try again", "primary", retry)], "installed");
+function updateError(i: Install, e: unknown, retry: () => void, title = "Update") {
+  show([bar(title), h("p", { class: "path" }, i.exe_path), errorPanel(asErr(e).message)], [btn("Back", "", () => void screenInstalled()), btn("Try again", "primary", retry)], "installed");
 }
 
-/** What was done about a stopped update, by install record; said on the update screen. */
+/** What was done about a stopped change, by install record; said on the update and extras screens. */
 const recovered: Record<string, string> = {};
+
+/** A change that had stopped half-way is put right first of all, and without the network. */
+async function putRight(i: Install) {
+  const r = await working(() => invoke<Recovered | null>("recover_update", { manifestPath: i.manifest_path }));
+  if (!r) return;
+  i.release = r.release;
+  i.state = "complete";
+  recovered[i.manifest_path] = r.finished
+    ? "The change that had stopped half-way is finished now."
+    : "The change that had stopped half-way was undone: the game is as it was before it.";
+}
 
 /** Choose where the new release comes from, look it up, download it. */
 async function screenUpdate(i: Install, channel: Channel = "latest", error = "") {
-  // first of all, and without the network: a stopped update is put right
   try {
-    const r = await working(() => invoke<Recovered | null>("recover_update", { manifestPath: i.manifest_path }));
-    if (r) {
-      i.release = r.release;
-      i.state = "complete";
-      recovered[i.manifest_path] = r.finished
-        ? "The update that had stopped half-way is finished now: the game has the new release."
-        : "The update that had stopped half-way was undone: the game has the release from before it.";
-    }
+    await putRight(i);
   } catch (e) {
     updateError(i, e, () => void screenUpdate(i, channel, error));
     return;
@@ -1127,28 +1146,59 @@ async function screenUpdatePlan(i: Install, channel: Channel) {
   show([bar("Checking"), h("p", { class: "path" }, i.exe_path), readText("Opening the release and checking the game folder. This can take a few seconds.")], [], "installed");
   try {
     const p = await working(() => invoke<UpdatePreview>("prepare_update", { manifestPath: i.manifest_path, channel }));
-    drawUpdatePlan(i, channel, p);
+    drawUpdatePlan(i, updateList(i, channel, p), p);
   } catch (e) {
     updateError(i, e, () => void screenUpdatePlan(i, channel));
   }
 }
 
-function drawUpdatePlan(i: Install, channel: Channel, p: UpdatePreview) {
-  const back = btn("Back", "", async () => { await invoke("cancel_prepared"); await screenUpdate(i, channel); });
+/** The words and ways of one change list: an update, or extras. */
+type ChangeList = {
+  title: string;
+  lead: string;
+  apply: string;
+  applying: string;
+  done: string;
+  said: (p: UpdatePreview) => string; // on the done page, "" for nothing
+  empty: string; // the change list has no file
+  brings: string; // why there may be a file of someone else where one of ours would go
+  back: () => Promise<void>;
+  again: () => void;
+  more: Node[]; // buttons of the done page
+};
+
+function updateList(i: Install, channel: Channel, p: UpdatePreview): ChangeList {
+  const same = p.from.toLowerCase() === p.to.toLowerCase();
+  return {
+    title: "Update",
+    lead: same ? `The game's files, compared with ${p.to}.` : `${p.from} to ${p.to}`,
+    apply: "Update this game",
+    applying: "Updating",
+    done: "Updated",
+    said: () => `The game has ${p.to} now.`,
+    empty: "No file changes. Only the install record moves to the new release.",
+    brings: "The new release brings a file where one is already.",
+    back: () => screenUpdate(i, channel),
+    again: () => void screenUpdatePlan(i, channel),
+    more: [],
+  };
+}
+
+function drawUpdatePlan(i: Install, c: ChangeList, p: UpdatePreview) {
+  const back = btn("Back", "", async () => { await invoke("cancel_prepared"); await c.back(); });
   const choose = async (next: Record<string, "replace" | "keep">) => {
     const top = view.scrollTop;
     const label = document.activeElement?.getAttribute("aria-label") ?? "";
     try {
       const q = await working(() => invoke<UpdatePreview>("replan_update", { choices: next }));
-      drawUpdatePlan(i, channel, q);
+      drawUpdatePlan(i, c, q);
       view.scrollTop = top;
       Array.from(view.querySelectorAll<HTMLElement>("select")).find((e) => e.getAttribute("aria-label") === label)?.focus({ preventScroll: true });
     } catch (e) {
-      updateError(i, e, () => void screenUpdatePlan(i, channel));
+      updateError(i, e, c.again, c.title);
     }
   };
-  const same = p.from.toLowerCase() === p.to.toLowerCase();
-  const nodes: Node[] = [bar("Update"), h("p", { class: "path" }, i.exe_path), readText(same ? `The game's files, compared with ${p.to}.` : `${p.from} to ${p.to}`)];
+  const nodes: Node[] = [bar(c.title), h("p", { class: "path" }, i.exe_path), readText(c.lead)];
   if (p.game_running) nodes.push(errorPanel("The game is running. Close it, then press Check again.", "Game running"));
   if (p.older) nodes.push(statusWarn("This goes back to an older release."));
   nodes.push(...p.warnings.map(statusWarn));
@@ -1158,15 +1208,16 @@ function drawUpdatePlan(i: Install, channel: Channel, p: UpdatePreview) {
     ...groupLines(p.update, "UPDATE", "accent"),
     ...groupLines(added, "ADD", "ok"),
     ...p.missing.map((f) => ({ tag: "ADD", color: "ok", text: `${f}   (was missing)` })),
-    ...p.delete.map((f) => ({ tag: "DELETE", color: "orange", text: f })),
+    ...groupLines(p.delete, "DELETE", "orange"),
     ...p.restore.map((f) => ({ tag: "RESTORE", color: "ok", text: `${f}   (the game's own file comes back)` })),
     ...p.backup.map((b) => ({ tag: "BACKUP", color: "warn", text: `${b.path}   (${b.why})` })),
   ];
-  if (!p.up_to_date) nodes.push(bar("Changes"), panel(lines, "No file changes. Only the install record moves to the new release."));
+  if (!p.up_to_date) nodes.push(bar("Changes"), panel(lines, c.empty));
+  nodes.push(...p.notes.map((t) => readText(t)));
   if (p.stays.length) nodes.push(bar("Stays as it is", p.stays.length), panel(p.stays.map((s) => ({ tag: "STAYS", color: "warn", text: `${s.path}   (${s.why})` }))));
   if (p.existing.length) {
     const current = () => Object.fromEntries(p.existing.map((e) => [e.path, e.choice])) as Record<string, "replace" | "keep">;
-    nodes.push(bar("Files that are not ours", p.existing.length), readText("The new release brings a file where one is already. Replace moves yours to the backup folder. Keep leaves it, and ours is not installed."));
+    nodes.push(bar("Files that are not ours", p.existing.length), readText(`${c.brings} Replace moves yours to the backup folder. Keep leaves it, and ours is not installed.`));
     for (const e of p.existing) {
       const sel = h("select", { "aria-label": `What to do with the existing ${e.path}` },
         h("option", { value: "replace" }, "Replace (original kept in the backup folder)"),
@@ -1178,33 +1229,207 @@ function drawUpdatePlan(i: Install, channel: Channel, p: UpdatePreview) {
   }
   if (p.left_out.length)
     nodes.push(bar("Left out", p.left_out.length), panel(p.left_out.map((s) => ({ tag: "LEFT OUT", color: "dim", text: `${s.path}: ${s.reason}` }))));
-  const go = btn("Update this game", "primary", async () => {
+  const go = btn(c.apply, "primary", async () => {
     go.disabled = true;
     const total = p.update.length + p.add.length + p.delete.length;
-    const prog = progressScreen("Updating", null, total);
+    const prog = progressScreen(c.applying, null, total);
     try {
       const note = await working(() => invoke<string | null>("apply_update", { token: p.token }));
       prog.finish();
       runtimeFor = "";
       show(
-        [h("div", { class: "big", role: "status" }, "Updated"), h("p", { class: "path" }, i.exe_path), readText(`The game has ${p.to} now.`), ...(note ? [statusWarn(note)] : [])],
-        [btn("Open log", "", () => void invoke("open_log")), btn("Installed games", "primary", () => void screenInstalled())],
+        [h("div", { class: "big", role: "status" }, c.done), h("p", { class: "path" }, i.exe_path), ...(c.said(p) ? [readText(c.said(p))] : []), ...(note ? [statusWarn(note)] : [])],
+        [btn("Open log", "", () => void invoke("open_log")), ...c.more, btn("Installed games", "primary", () => void screenInstalled())],
         "installed",
       );
     } catch (e) {
       prog.finish();
       const err = asErr(e);
       const said = err.code === "rolled_back" ? `The old version is back; nothing was left changed. ${err.message}` : err.message;
-      updateError(i, { code: err.code, message: said }, () => void screenUpdatePlan(i, channel));
+      updateError(i, { code: err.code, message: said }, c.again, c.title);
     }
   }) as HTMLButtonElement;
   go.disabled = p.game_running || p.up_to_date;
   const actions: Node[] = [back];
   if (p.game_running) {
-    actions.push(btn("Check again", "", () => void screenUpdatePlan(i, channel)));
-    nodes.push(readText("Update this game is off while the game runs.", true));
+    actions.push(btn("Check again", "", c.again));
+    nodes.push(readText(`${c.apply} is off while the game runs.`, true));
   }
   show(nodes, [...actions, go], "installed");
+}
+
+// ---------- screen 7: extras of an installed game ----------
+/** What was ticked on the Extras page: newly in, out, and replaced with the page's version. */
+type Picks = { channel: Channel; add: Set<string>; remove: Set<string>; replace: Set<string> };
+
+function openExtras(i: Install) {
+  const channel: Channel = /nightly/i.test(i.release) ? "nightly" : "latest";
+  return screenExtras(i, { channel, add: new Set(), remove: new Set(), replace: new Set() });
+}
+
+/** Draw the Extras page again after a tick, where it was. */
+async function redrawExtras(i: Install, picks: Picks, focus: string) {
+  const top = view.scrollTop;
+  await screenExtras(i, picks);
+  view.scrollTop = top;
+  document.getElementById(focus)?.focus({ preventScroll: true });
+}
+
+async function screenExtras(i: Install, picks: Picks, error = "") {
+  try {
+    await putRight(i);
+  } catch (e) {
+    updateError(i, e, () => void screenExtras(i, picks, error), "Extras");
+    return;
+  }
+  const channel = picks.channel;
+  const sel = h("select", { id: "extras-from" }, h("option", { value: "latest" }, "Latest release"), h("option", { value: "nightly" }, "Nightly build")) as HTMLSelectElement;
+  sel.value = channel;
+  // what was to come is of the other list; what is to go stays ticked off
+  sel.onchange = () => void redrawExtras(i, { channel: sel.value as Channel, add: new Set(), remove: picks.remove, replace: new Set() }, "extras-from");
+  const head: Node[] = [
+    bar("Extras"),
+    h("p", { class: "path" }, i.exe_path),
+    ...(recovered[i.manifest_path] ? [statusOk(recovered[i.manifest_path])] : []),
+    readText("A tick means the pack is in the game. Tick one to add it, untick one to take it out."),
+    h("label", { class: "field-label", for: "extras-from" }, "Extras from"),
+    h("div", { class: "row" }, sel),
+    ...(channel === "nightly" ? [readText("Built every night from the newest changes. It has had less testing than a release.", true)] : []),
+  ];
+  const back = btn("Back", "", () => void screenInstalled());
+  const again = () => { delete offers[channel]; void screenExtras(i, picks); };
+  let offer = offers[channel];
+  let failed = "";
+  if (!offer) {
+    show([...head, readText("Asking GitHub for the newest release.")], [], "installed");
+    const stop = btn("Cancel", "", () => { stop.disabled = true; void invoke("cancel_download"); });
+    try {
+      offer = await working(() => {
+        bottom.replaceChildren(stop);
+        return invoke<Offer>("look_up_release", { channel });
+      });
+      offers[channel] = offer;
+    } catch (e) {
+      const err = asErr(e);
+      failed = err.code === "cancelled" ? "The list of extras was not fetched." : err.message;
+    }
+  }
+  let info: ExtrasInfo;
+  let files: Nvfp4 | null = null;
+  try {
+    info = await working(() => invoke<ExtrasInfo>("extras_info", { manifestPath: i.manifest_path, channel: offer ? channel : null }));
+    // what was ticked for a list that is gone cannot be downloaded
+    if (!offer) { picks.add.clear(); picks.replace.clear(); }
+    if (offer?.packs.length) {
+      const ticked = [...picks.add, ...picks.replace];
+      const status = await working(() => invoke<{ packs: PackState[]; nvfp4: Nvfp4 | null }>("extras_status", { channel, exePath: i.exe_path, ticked }));
+      for (const p of offer.packs) Object.assign(p, status.packs.find((s) => s.id === p.id));
+      files = status.nvfp4;
+    }
+  } catch (e) {
+    updateError(i, e, again, "Extras");
+    return;
+  }
+  const listed = offer?.packs ?? [];
+  const inGame = new Map(info.packs.map((p) => [p.id, p]));
+  const coming: Pack[] = [];
+  const rows: Node[] = [];
+  const note = (box: HTMLElement, id: string, text: string): Node => {
+    const line = readText(text, true);
+    line.id = `why-${id}`;
+    line.classList.add("under-tick");
+    box.querySelector("input")!.setAttribute("aria-describedby", line.id);
+    return line;
+  };
+  const row = (label: string, id: string, checked: boolean, off: boolean, set: (on: boolean) => void, focus = `pack-${id}`): HTMLElement => {
+    const box = tick(label, checked, (on) => { set(on); void redrawExtras(i, picks, focus); }, off);
+    box.querySelector("input")!.id = focus;
+    return box;
+  };
+  const flip = (set: Set<string>, id: string, on: boolean) => { if (on) set.add(id); else set.delete(id); };
+  for (const p of listed) {
+    const has = inGame.get(p.id);
+    const checked = has ? !picks.remove.has(p.id) : picks.add.has(p.id) && !p.blocked;
+    const box = row(packLabel(p), p.id, checked, !has && !!p.blocked, (on) => {
+      if (has) { flip(picks.remove, p.id, !on); picks.replace.delete(p.id); }
+      else flip(picks.add, p.id, on);
+    });
+    rows.push(box);
+    const why = [has ? "In the game." : "", has?.missing ? "Some of its files are missing." : "", p.blocked ?? ""].filter((t) => t).join(" ");
+    if (why) rows.push(note(box, p.id, why));
+    if ((has?.other || has?.missing) && checked && !p.blocked) {
+      const size = p.size ? ` (${mb(p.size)})` : ""; // a release's own set has no zip
+      const newer = row(has.other ? `Replace it with the one on this page${size}.` : `Put its missing files back${size}.`, p.id, picks.replace.has(p.id), false, (on) => flip(picks.replace, p.id, on), `replace-${p.id}`);
+      newer.classList.add("under-tick");
+      rows.push(newer);
+    }
+    if (!p.blocked && (has ? checked && picks.replace.has(p.id) : checked)) coming.push(p);
+  }
+  for (const p of info.packs.filter((p) => !listed.some((l) => l.id === p.id))) {
+    const box = row(p.name, p.id, !picks.remove.has(p.id), false, (on) => flip(picks.remove, p.id, !on));
+    const state = offer ? "In the game. Not on this page." : "In the game.";
+    rows.push(box, note(box, p.id, p.missing ? `${state} Some of its files are missing.` : state));
+  }
+  const none = offer && !listed.length
+    ? [readText(channel === "latest" ? "This release has no extras. The nightly build has them." : "This build has no extras.")]
+    : [];
+  const older = info.older_game && listed.length
+    ? [
+        statusWarn(`These extras are made for ${offer!.name}. The game has ${info.release}. Update the game first if a set does not work.`),
+        h("div", { class: "row" }, btn("Update...", "small", () => void screenUpdate(i, channel))),
+      ]
+    : [];
+  const needsFiles = coming.length > 0 ? files : null;
+  const missing = coming.filter((p) => !p.downloaded);
+  const total = missing.reduce((a, p) => a + p.size, 0) + (nvfp4Missing(needsFiles) ? needsFiles!.zip : 0);
+  const returnHere = async (e: string) => screenExtras(i, picks, e);
+  const actions: Node[] = [back];
+  if (missing.length || nvfp4Missing(needsFiles)) {
+    if (nvfp4Missing(needsFiles)) actions.push(btn("I have wilsjo2's zip...", "", () => void importNvfp4("installed", returnHere)));
+    actions.push(btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer!, missing, needsFiles, "installed", returnHere)));
+  } else {
+    const next = btn("Show what will change", "primary", () => void screenExtrasPlan(i, picks));
+    next.disabled = !coming.length && !picks.remove.size;
+    actions.push(next);
+  }
+  show(
+    [
+      ...(error ? [errorPanel(error)] : []),
+      ...head,
+      ...(failed ? [errorPanel(failed), h("div", { class: "row" }, btn("Check again", "", again)), readText("What is in the game can still be taken out.", true)] : []),
+      ...older,
+      ...none,
+      ...(rows.length ? rows : none.length || failed ? [] : [readText("No extras.")]),
+      ...nvfp4Lines(needsFiles),
+    ],
+    actions,
+    "installed",
+  );
+}
+
+async function screenExtrasPlan(i: Install, picks: Picks) {
+  show([bar("Checking"), h("p", { class: "path" }, i.exe_path), readText("Unpacking the extras and checking the game folder. This can take a few seconds.")], [], "installed");
+  const channel = offers[picks.channel] ? picks.channel : null;
+  // a ticked pack this card cannot use is not asked for
+  const usable = [...picks.add, ...picks.replace].filter((id) => offers[picks.channel]?.packs.some((p) => p.id === id && !p.blocked));
+  try {
+    const p = await working(() => invoke<UpdatePreview>("prepare_extras", { manifestPath: i.manifest_path, channel, add: usable, remove: [...picks.remove] }));
+    drawUpdatePlan(i, {
+      title: "Extras",
+      lead: `The game's extras. The release in the game (${p.to}) stays.`,
+      apply: "Change this game",
+      applying: "Changing",
+      done: "Extras changed",
+      said: (q) => (q.add.length || q.update.length ? "The files are in the game. Choose what it uses in Configure or in the in-game menu." : ""),
+      empty: "No file changes. Only the setup's record changes.",
+      brings: "An extra brings a file where one is already.",
+      back: () => screenExtras(i, picks),
+      again: () => void screenExtrasPlan(i, picks),
+      more: [chooseUse(i)],
+    }, p);
+  } catch (e) {
+    updateError(i, e, () => void screenExtrasPlan(i, picks), "Extras");
+  }
 }
 
 document.getElementById("nav-setup")!.onclick = () => void screenStart();
