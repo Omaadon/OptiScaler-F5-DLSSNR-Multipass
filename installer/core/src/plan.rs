@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::{local_now, stamp_name};
 use crate::manifest::{Entry, BACKUP_DIR, MANIFEST_NAME};
-use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, PACK_SOURCE};
+use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, NVFP4_SOURCE, PACK_SOURCE};
 use crate::package::{StagedFile, StagedPackage};
 use crate::packs::Kind;
 use crate::{ini, paths};
@@ -166,6 +166,7 @@ impl Plan {
         let mut not_installed = Vec::new();
         let mut left_out = Vec::new();
         let mut pack_links: HashMap<&str, String> = HashMap::new(); // pack id -> the link that left files of it out
+        let mut nvfp4_link = None;
         for f in &staged.files {
             let pack = match f.zip_path.strip_prefix(PACK_SOURCE).and_then(|r| r.split_once('/')) {
                 Some((id, path)) => Some((
@@ -178,13 +179,18 @@ impl Plan {
                 Some((p, path)) => map_pack((p.kind == Kind::Kernels).then_some(p.name.as_str()), path)
                     .map(Mapped::Install)
                     .ok_or_else(|| Error::Plan(format!("the pack {} may not bring {}", p.name, path)))?,
-                None => map_entry(&f.zip_path, proxy),
+                None => match f.zip_path.strip_prefix(NVFP4_SOURCE) {
+                    Some(dest) => Mapped::Install(dest.to_string()),
+                    None => map_entry(&f.zip_path, proxy),
+                },
             };
             match mapped {
                 Mapped::Install(dest) => {
                     if let Some(link) = paths::reparse_ancestor(&game_dir, &dest) {
                         if let Some((p, _)) = pack {
                             pack_links.insert(p.id.as_str(), link.clone());
+                        } else if f.zip_path.starts_with(NVFP4_SOURCE) {
+                            nvfp4_link = Some(link.clone());
                         }
                         left_out.push(Skipped {
                             path: dest,
@@ -218,6 +224,9 @@ impl Plan {
                 warnings.push(format!("{}: {}. \"{}\" in the game folder is a junction or link, and files are never written through it.", what, p.name, link));
             }
         }
+        if let Some(link) = nvfp4_link {
+            warnings.push(format!("Not installed: wilsjo2's nvfp4 files. \"{}\" in the game folder is a junction or link, and files are never written through it.", link));
+        }
         dests.sort_by_key(|d| d.0.to_ascii_lowercase());
         // A kernel set's engine dll is the release's own where it has one: a pack's may be older.
         let engines: Vec<(&str, &StagedFile)> = staged.files.iter().filter(|f| !f.zip_path.starts_with(PACK_SOURCE)).filter_map(|f| Some((engine_set(&f.zip_path)?, f))).collect();
@@ -239,6 +248,7 @@ impl Plan {
         let mut adds = Vec::new();
         let mut existing = Vec::new();
         let mut kept: Vec<&str> = Vec::new();
+        let mut kept_nvfp4 = 0;
         let mut stamp: Option<String> = None;
         for (dest, source, sha, size) in &dests {
             let target = paths::join(&game_dir, dest);
@@ -253,6 +263,7 @@ impl Plan {
                     };
                     existing.push(Existing { path: dest.clone(), choice, sha256: sha_old.clone(), is_proxy: dest.eq_ignore_ascii_case(proxy) });
                     if choice == Choice::Keep {
+                        kept_nvfp4 += usize::from(source.starts_with(NVFP4_SOURCE));
                         kept.push(dest);
                         continue;
                     }
@@ -272,6 +283,10 @@ impl Plan {
                 Err(e) => return Err(Error::io("look at", &target, e)),
             }
             adds.push(Entry::Add { path: dest.clone(), sha256: sha.clone(), size: *size, source: source.clone() });
+        }
+
+        if kept_nvfp4 > 0 {
+            warnings.push(format!("You keep other versions of {} of wilsjo2's nvfp4 files. The kernel sets that need them may not work.", kept_nvfp4));
         }
 
         // Ini edits: computed on the staged bytes so the resulting hash is known before anything runs.

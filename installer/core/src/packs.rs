@@ -5,10 +5,11 @@ use crate::error::{Error, Result};
 use crate::fetch::{self, Channel};
 use crate::log::AppDirs;
 use crate::mapping::{self, map_pack};
+use crate::nvfp4;
 use crate::package::{Package, StagedPack, StagedPackage};
 use crate::paths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const LIST: &str = "Optional-Packs.json";
@@ -54,16 +55,25 @@ pub fn parse(data: &[u8]) -> Result<Vec<Pack>> {
     let all = v.get("packs").and_then(|p| p.as_array()).filter(|a| a.len() <= 64).ok_or_else(bad)?;
     let (mut ids, mut zips, mut sets) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut out = Vec::new();
+    let mut files: HashMap<String, (u64, String)> = HashMap::new(); // one nvfp4 path is one file, whoever names it
     for e in all {
         if !matches!(e.get("kind").and_then(|k| k.as_str()), Some("kernels" | "weights" | "builtin")) {
             continue;
         }
-        let p = Pack::deserialize(e).map_err(|_| bad())?;
+        let mut p = Pack::deserialize(e).map_err(|_| bad())?;
         let plain = |s: &str| s.len() <= 64 && paths::check_file_name(s).is_ok_and(|n| n == s);
         let id_ok = plain(&p.id) && p.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
         let text_ok = plain(&p.name) && p.about.len() <= 300 && !p.about.chars().any(char::is_control);
         let nvfp4_ok = p.nvfp4.len() <= 4096
-            && p.nvfp4.iter().all(|(path, _, crc)| paths::check_rel(path).is_ok() && crc.len() == 8 && crc.bytes().all(|b| b.is_ascii_hexdigit()));
+            && p.nvfp4.iter_mut().all(|(path, size, crc)| {
+                let Ok(plain_path) = paths::check_rel(path) else { return false };
+                *path = plain_path;
+                let file = (*size, crc.to_ascii_uppercase());
+                !mapping::is_program(path)
+                    && crc.len() == 8
+                    && crc.bytes().all(|b| b.is_ascii_hexdigit())
+                    && *files.entry(path.to_ascii_lowercase()).or_insert_with(|| file.clone()) == file
+            });
         if !id_ok || !text_ok || !nvfp4_ok || p.series.len() > 8 || !ids.insert(p.id.clone()) {
             return Err(bad());
         }
@@ -96,11 +106,6 @@ pub fn unsuited(series: &[u32], card: Option<u32>) -> Option<String> {
     Some(format!("For RTX {} cards. Yours is RTX {}.", list, card))
 }
 
-/// Why a pack cannot be ticked. The one place that decides.
-pub fn blocked(p: &Pack, card: Option<u32>) -> Option<String> {
-    unsuited(&p.series, card).or_else(|| (!p.nvfp4.is_empty()).then(|| "Needs wilsjo2's nvfp4 files (coming next)".into()))
-}
-
 /// A pack of a release that can be downloaded: the list's entry joined with its zip on the release page.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct PackOffer {
@@ -113,22 +118,31 @@ pub struct PackOffer {
     pub size: u64,
     pub sha256: String,
     pub url: String,
+    #[serde(skip)]
+    pub nvfp4: Vec<nvfp4::Need>,
     /// Why it cannot be ticked on this PC.
     pub blocked: Option<String>,
     /// On this PC already, whole.
     pub downloaded: bool,
 }
 
-/// Why a pack cannot be ticked for this game: the card, or the folder it would go to is a link.
+/// Why a pack cannot be ticked for this game: the card, or a folder it would write to is a link. The one place that
+/// decides.
 pub fn why_not(p: &PackOffer, game_dir: Option<&Path>) -> Option<String> {
     p.blocked.clone().or_else(|| {
-        let below = match p.kind {
-            Kind::Kernels => format!("OptiScaler/nr_kernels/{}/x", p.name),
-            Kind::Weights => "OptiScaler/nr_weights/x".to_string(),
-            Kind::Builtin => return None,
+        let game = game_dir?;
+        let said = |link: String| format!("\"{}\" in this game's folder is a link, and files are never written through it.", link);
+        let own = match p.kind {
+            Kind::Kernels => Some(format!("OptiScaler/nr_kernels/{}/x", p.name)),
+            Kind::Weights => Some("OptiScaler/nr_weights/x".to_string()),
+            Kind::Builtin => None,
         };
-        let link = paths::reparse_ancestor(game_dir?, &below)?;
-        Some(format!("\"{}\" in this game's folder is a link, and files are never written through it.", link))
+        if let Some(link) = own.and_then(|below| paths::reparse_ancestor(game, &below)) {
+            return Some(said(link));
+        }
+        // a linked nvfp4 folder that has every file already is no problem
+        let link = paths::reparse_ancestor(game, "OptiScaler/nvfp4/x")?;
+        (!nvfp4::missing(Some(game), std::slice::from_ref(p)).is_empty()).then(|| said(link))
     })
 }
 
@@ -144,6 +158,20 @@ pub fn states(app: &AppDirs, channel: Channel, packs: &[PackOffer], game_dir: Op
     packs.iter().map(|p| PackState { id: p.id.clone(), blocked: why_not(p, game_dir), downloaded: fetch::have_pack(app, channel, p) }).collect()
 }
 
+/// The packs and, for the ticked ones, wilsjo2's files.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub packs: Vec<PackState>,
+    pub nvfp4: Option<nvfp4::State>,
+}
+
+pub fn status(app: &AppDirs, src: &nvfp4::Source, channel: Channel, packs: &[PackOffer], game_dir: Option<&Path>, ticked: &[String]) -> Status {
+    let states = states(app, channel, packs, game_dir);
+    let picked: Vec<PackOffer> =
+        packs.iter().zip(&states).filter(|(p, s)| s.blocked.is_none() && ticked.contains(&p.id)).map(|(p, _)| p.clone()).collect();
+    Status { packs: states, nvfp4: nvfp4::state(app, src, &picked, game_dir) }
+}
+
 /// Put a downloaded pack among the unpacked release files, so the install treats it like any other: listed, recorded,
 /// undone. A pack that holds anything it may not bring is refused as a whole.
 pub fn add_to_stage(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut StagedPackage) -> Result<()> {
@@ -157,7 +185,7 @@ fn stage_pack(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut Stage
     let set = match p.kind {
         Kind::Kernels => Some(p.name.as_str()),
         Kind::Weights => None,
-        Kind::Builtin => return Err(Error::Plan(format!("{} is part of the release already.", p.name))),
+        Kind::Builtin => return Ok(()), // its set is among the release files; only nvfp4 files are added
     };
     let zip = fetch::pack_file(app, channel, p)?;
     if !fetch::whole(&zip, p.size, &p.sha256)? {

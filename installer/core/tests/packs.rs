@@ -55,17 +55,16 @@ fn real_list() -> Vec<u8> {
 fn a_pack_suits_the_cards_it_names_and_no_others() {
     let l = packs::parse(&real_list()).unwrap();
     assert_eq!(l.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["int8-rtx20", "int8-rtx30", "nvfp4", "weights", "fp8"]);
-    let free = |card| l.iter().filter(|p| p.kind != Kind::Builtin && packs::blocked(p, card).is_none()).map(|p| p.id.as_str()).collect::<Vec<_>>();
+    let free = |card| l.iter().filter(|p| p.kind != Kind::Builtin && packs::unsuited(&p.series, card).is_none()).map(|p| p.id.as_str()).collect::<Vec<_>>();
     assert_eq!(free(Some(20)), ["int8-rtx20", "weights"]);
     for card in [30, 40, 50] {
-        assert_eq!(free(Some(card)), ["int8-rtx30", "weights"]); // NVFP4 waits for wilsjo2's files
+        assert_eq!(free(Some(card)), if card == 50 { vec!["int8-rtx30", "nvfp4", "weights"] } else { vec!["int8-rtx30", "weights"] });
     }
     assert!(free(None).is_empty());
-    assert_eq!(packs::blocked(&l[0], Some(50)).unwrap(), "For RTX 20 cards. Yours is RTX 50.");
-    assert_eq!(packs::blocked(&l[1], Some(20)).unwrap(), "For RTX 30, 40 and 50 cards. Yours is RTX 20.");
-    assert_eq!(packs::blocked(&l[1], None).unwrap(), "Needs a GeForce RTX card. None was found.");
-    assert_eq!(packs::blocked(&l[2], Some(50)).unwrap(), "Needs wilsjo2's nvfp4 files (coming next)");
-    assert_eq!(packs::blocked(&l[2], Some(30)).unwrap(), "For RTX 50 cards. Yours is RTX 30.");
+    assert_eq!(packs::unsuited(&l[0].series, Some(50)).unwrap(), "For RTX 20 cards. Yours is RTX 50.");
+    assert_eq!(packs::unsuited(&l[1].series, Some(20)).unwrap(), "For RTX 30, 40 and 50 cards. Yours is RTX 20.");
+    assert_eq!(packs::unsuited(&l[1].series, None).unwrap(), "Needs a GeForce RTX card. None was found.");
+    assert_eq!(packs::unsuited(&l[2].series, Some(30)).unwrap(), "For RTX 50 cards. Yours is RTX 30.");
 }
 
 #[test]
@@ -167,6 +166,7 @@ fn here(url: &str) -> bool {
 
 fn offer(id: &str, kind: Kind, name: &str, data: &[u8], url: String) -> PackOffer {
     PackOffer {
+        nvfp4: Vec::new(),
         id: id.into(),
         kind,
         name: name.into(),

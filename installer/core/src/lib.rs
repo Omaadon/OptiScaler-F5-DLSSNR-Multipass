@@ -13,6 +13,7 @@ pub mod ini;
 pub mod log;
 pub mod manifest;
 pub mod mapping;
+pub mod nvfp4;
 pub mod package;
 pub mod packs;
 pub mod paths;

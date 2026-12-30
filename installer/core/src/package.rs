@@ -1,7 +1,7 @@
 //! Open a release zip, refuse unsafe entries before extracting anything, stage the files we need.
 use crate::error::{Error, Result};
 use crate::hashing::hex;
-use crate::mapping::{PACK_SOURCE, PACK_STAGE};
+use crate::mapping::{NVFP4_SOURCE, NVFP4_STAGE, PACK_SOURCE, PACK_STAGE};
 use crate::packs::Kind;
 use crate::{paths, space};
 use sha2::{Digest, Sha256};
@@ -60,10 +60,12 @@ pub struct StagedPack {
 
 impl StagedPackage {
     pub fn path_of(&self, zip_path: &str) -> PathBuf {
-        match zip_path.strip_prefix(PACK_SOURCE) {
-            Some(rest) => paths::join(&self.root.join(PACK_STAGE), rest),
-            None => paths::join(&self.root, zip_path),
+        for (source, folder) in [(PACK_SOURCE, PACK_STAGE), (NVFP4_SOURCE, NVFP4_STAGE)] {
+            if let Some(rest) = zip_path.strip_prefix(source) {
+                return paths::join(&self.root.join(folder), rest);
+            }
         }
+        paths::join(&self.root, zip_path)
     }
     pub fn find(&self, zip_path: &str) -> Option<&StagedFile> {
         self.files.iter().find(|f| f.zip_path == zip_path)

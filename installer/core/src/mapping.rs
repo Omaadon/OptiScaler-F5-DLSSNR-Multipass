@@ -51,6 +51,16 @@ pub const PACK_SOURCE: &str = "pack:";
 /// Where the packs are unpacked, below the staging folder.
 pub const PACK_STAGE: &str = "extras-unpacked";
 
+/// How a file of wilsjo2's nvfp4 folder is named among the staged files: `nvfp4:<path in the game>`.
+pub const NVFP4_SOURCE: &str = "nvfp4:";
+pub const NVFP4_STAGE: &str = "nvfp4-unpacked";
+
+/// A program or script: nothing a pack or a set may bring (but see `map_pack`).
+pub fn is_program(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".exe", ".dll", ".asi", ".sys", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".vbs"].iter().any(|e| lower.ends_with(e))
+}
+
 /// Where a file of an optional pack goes, or None if the pack may not bring it. A kernels pack (`kernel_set` = its
 /// name) writes only into its own set's folder, a weights pack only brings `nr_weights/**`. Neither brings a program,
 /// apart from the engine dll at the top of a kernel set.
@@ -66,9 +76,7 @@ pub fn map_pack(kernel_set: Option<&str>, path: &str) -> Option<String> {
     if !path[..from.len()].eq_ignore_ascii_case(&from) {
         return None;
     }
-    let lower = rest.to_ascii_lowercase();
-    let program = [".exe", ".dll", ".asi", ".sys", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".vbs"].iter().any(|e| lower.ends_with(e));
-    if program && !(kernel_set.is_some() && lower == "nr_engine.dll") {
+    if is_program(rest) && !(kernel_set.is_some() && rest.eq_ignore_ascii_case("nr_engine.dll")) {
         return None;
     }
     Some(format!("{}{}", to, rest))

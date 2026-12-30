@@ -30,8 +30,14 @@ With Latest or Nightly, step 2 also lists that release's **Extras**: more kernel
 model weights, each with its download and unpacked size. A set your card cannot run is greyed out with the reason.
 Kernel sets go to `OptiScaler\nr_kernels`, weights to `OptiScaler\nr_weights`; Remove takes them out again. The
 downloads stay in the folder below, one per channel and pack; a pack is about 90 to 370 MB to download (up to 800 MB
-unpacked), so allow for that much on the drive with your user folder and again in the game. Sets that need wilsjo2's nvfp4 files cannot be ticked
-yet. A `set.txt` you added to by hand (its folder has a `modelB` folder we do not bring) is kept by default.
+unpacked), so allow for that much on the drive with your user folder and again in the game. A `set.txt` you added to by
+hand (its folder holds a file or folder we do not bring) is kept by default.
+
+Some sets also need **nvfp4 files made by wilsjo2**, also the release's own FP8 and NVFP4 (RTX 50) sets. Ticking one says
+how much goes into the game (about 300 to 600 MB for one set, up to 1.2 GB for several). They are downloaded once for all games (about 940 MB, from our copy
+in [dlssnr-runtimes](https://github.com/janblade/dlssnr-runtimes); a broken-off download goes on where it stopped). "I
+have the file..." takes that zip, or wilsjo2's own `OptiScaler-NR-v0.10.3.3.zip`, from your PC. Only the files the
+ticked sets need go into `OptiScaler\nvfp4`, with his licence. A file the game has already is left alone.
 
 "Kind of game" in step 2 picks a preset (DirectX 12, DirectX 11 and Vulkan, each with or without an upscaler in the
 game, and dxvk): the settings that game needs, the same ones the guides give. Neural Rendering needs NVIDIA's
@@ -90,6 +96,9 @@ after. Use a fixture folder, never a real game.
     packs suit the card, and unpacks a downloaded one among the release files. A kernels pack may only write into its
     own set's folder, a weights pack only into `OptiScaler/nr_weights`, and neither brings a program apart from a set's
     `nr_engine.dll`. A kernels pack wins over the release's file of the same path; any other double path is an error.
+  - `nvfp4` is wilsjo2's files (`rules/nvfp4.json`: our copy's address and the size and SHA-256 of it and of his own
+    zip). It says which files a game is missing (size and CRC32 from the list), keeps the zip, and unpacks only those.
+    The large downloads (these and the packs) keep a `.part` named by the expected hash and go on from it.
   - `space` asks for free space before a download and before files are written.
   - `runtime` is the Neural Rendering file: the built-in list `rules/runtimes.json` (a copy of the one in the
     dlssnr-runtimes repo; sizes and SHA-256 are fixed here), the card's generation, and switching it in a game.

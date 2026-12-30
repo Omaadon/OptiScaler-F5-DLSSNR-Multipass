@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = "janblade/OptiScaler-F5-DLSSNR-Multipass";
 /// A release is about 200 MB.
-const MAX_ZIP: u64 = 1 << 30;
+/// GitHub's own limit for one file.
+const MAX_ZIP: u64 = 2 << 30;
 const MAX_ANSWER: u64 = 4 << 20;
 const MAX_REDIRECTS: usize = 5;
 
@@ -133,15 +134,21 @@ pub fn read_packs(json: &[u8], list: &[u8], card: Option<u32>) -> Vec<PackOffer>
     }
     let (Ok(release), Ok(list)) = (serde_json::from_slice::<ApiRelease>(json), packs::parse(list)) else { return Vec::new() };
     list.into_iter()
-        .filter(|p| p.kind != packs::Kind::Builtin)
         .filter_map(|p| {
-            let zip = p.zip.clone()?;
-            let a = release.assets.iter().find(|a| a.name == zip)?;
-            let sha256 = checked(a, MAX_ZIP).ok()?;
-            let blocked = packs::blocked(&p, card);
+            // a set that is in the release already is only worth a tick if it needs files
+            let (zip, size, sha256, url) = match p.kind {
+                packs::Kind::Builtin if p.nvfp4.is_empty() => return None,
+                packs::Kind::Builtin => Default::default(),
+                _ => {
+                    let zip = p.zip.clone()?;
+                    let a = release.assets.iter().find(|a| a.name == zip)?;
+                    (zip, a.size, checked(a, MAX_ZIP).ok()?, a.browser_download_url.clone())
+                }
+            };
+            let blocked = packs::unsuited(&p.series, card);
             Some(PackOffer {
-                id: p.id, kind: p.kind, name: p.name, about: p.about, unpacked: p.unpacked, zip,
-                size: a.size, sha256, url: a.browser_download_url.clone(), blocked, downloaded: false,
+                id: p.id, kind: p.kind, name: p.name, about: p.about, unpacked: p.unpacked, zip, size, sha256, url,
+                nvfp4: p.nvfp4, blocked, downloaded: false,
             })
         })
         .collect()
@@ -218,18 +225,21 @@ pub fn pack_file(app: &AppDirs, channel: Channel, p: &PackOffer) -> Result<PathB
 
 /// Downloaded before? Only the size is looked at; the hash is checked when the pack is unpacked.
 pub fn have_pack(app: &AppDirs, channel: Channel, p: &PackOffer) -> bool {
-    pack_file(app, channel, p).is_ok_and(|f| fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == p.size))
+    p.kind == packs::Kind::Builtin || pack_file(app, channel, p).is_ok_and(|f| fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == p.size))
 }
 
-/// Fetch a pack's zip, checked like the release zip.
+/// Fetch a pack's zip, checked like the release zip. A built-in set has none.
 pub fn download_pack(app: &AppDirs, channel: Channel, p: &PackOffer, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
     download_pack_from(app, channel, p, github, progress)
 }
 
 #[doc(hidden)] // tests use a local server
 pub fn download_pack_from(app: &AppDirs, channel: Channel, p: &PackOffer, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
+    if p.kind == packs::Kind::Builtin {
+        return Ok(PathBuf::new());
+    }
     let to = pack_file(app, channel, p)?;
-    save(&to, p.size, &p.sha256, &p.url, true, allowed, progress)?;
+    save_resumable(&to, p.size, &p.sha256, &p.url, true, allowed, progress)?;
     Ok(to)
 }
 
@@ -272,17 +282,82 @@ fn save(to: &Path, size: u64, sha256: &str, url: &str, keep_one: bool, allowed: 
         let _ = fs::remove_file(&part);
     }
     res?;
-    if !keep_one {
-        return Ok(());
+    if keep_one {
+        drop_older_zips(dir, to);
     }
-    // One zip per channel (or per pack of a channel) is kept; the one before it goes.
+    Ok(())
+}
+
+// One zip per channel (or per pack of a channel) is kept; the one before it goes.
+fn drop_older_zips(dir: &Path, keep: &Path) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".zip") && e.path() != to;
+        let old = e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".zip") && e.path() != keep;
         if old && e.file_type().map_or(false, |t| t.is_file()) {
             let _ = fs::remove_file(e.path());
         }
     }
+}
+
+/// Like `save`, for the big ones: what came so far stays under the expected hash, and the next try goes on from there.
+pub(crate) fn save_resumable(to: &Path, size: u64, sha256: &str, url: &str, keep_one: bool, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
+    let dir = to.parent().ok_or_else(|| Error::Plan("the download has no folder".into()))?;
+    if whole(to, size, sha256)? {
+        return Ok(());
+    }
+    let part = dir.join(format!("{}.part", sha256));
+    space::need(dir, size.saturating_sub(length(&part)))?;
+    fs::create_dir_all(dir).map_err(|e| Error::io("create download folder", dir, e))?;
+    let busy = || Error::Plan("This file is being downloaded already, by another setup or one closed a moment ago. Wait a little and try again.".into());
+    // Held while the part is written, so that no second setup writes it too.
+    let lock_path = dir.join(format!("{}.lock", sha256));
+    let lock = alone(&lock_path).map_err(|_| busy())?;
+    if let Ok(m) = fs::symlink_metadata(&part) {
+        if !m.is_file() || paths::is_reparse(&m) {
+            return Err(Error::Plan(format!("{} is not a plain file. Move it away and try again.", part.display())));
+        }
+        alone(&part).map_err(|_| busy())?; // the download tool of a setup that was killed may still be at it
+    }
+    // parts of files GitHub no longer lists
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".part") && e.path() != part {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    if length(&part) > size {
+        let _ = fs::remove_file(&part);
+    }
+    let got = if length(&part) == size { Ok(()) } else { get_into(url, &part, size, allowed, true, progress) };
+    let res = got.and_then(|_| {
+        if !whole(&part, size, sha256)? {
+            let _ = fs::remove_file(&part);
+            return Err(Error::Plan("The download is damaged: it is not the file that was expected. It was deleted; try again.".into()));
+        }
+        let _ = fs::remove_file(to);
+        paths::retry(|| fs::rename(&part, to)).map_err(|e| Error::io("save the download", to, e))
+    });
+    drop(lock);
+    let _ = fs::remove_file(&lock_path);
+    res?;
+    if keep_one {
+        drop_older_zips(dir, to);
+    }
     Ok(())
+}
+
+fn length(p: &Path) -> u64 {
+    fs::metadata(p).map_or(0, |m| m.len())
+}
+
+/// Open a file (making it if need be) that nothing else has open.
+fn alone(p: &Path) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    o.open(p)
 }
 
 /// Is `p` the file with this size and hash? An error means it is there but cannot be read now (a scanner or another
@@ -310,14 +385,33 @@ pub fn github(url: &str) -> bool {
 }
 
 fn get(url: &str, to: &Path, max: u64, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
+    get_into(url, to, max, allowed, false, progress)
+}
+
+/// With `keep` what `to` holds is the start of the file: ask for the rest, and leave what came if it breaks off.
+fn get_into(url: &str, to: &Path, max: u64, allowed: fn(&str) -> bool, keep: bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         if !allowed(&url) {
             return Err(Error::Plan(format!("The download was sent to an address that is not GitHub's, so it was stopped: {}", url.chars().take(120).collect::<String>())));
         }
-        let (code, next) = one_request(&url, to, max, progress)?;
+        let from = if keep { length(to) } else { 0 };
+        let (code, next) = one_request(&url, to, max, keep.then_some(from), progress)?;
+        if keep && !matches!(code, 200 | 206) {
+            // what came with an answer like this is not part of the file
+            if from == 0 {
+                let _ = fs::remove_file(to);
+            } else if length(to) > from {
+                let _ = fs::OpenOptions::new().write(true).open(to).and_then(|f| f.set_len(from));
+            }
+        }
         match code {
-            200 => return Ok(()),
+            200 if from == 0 => return Ok(()),
+            206 if from > 0 => return Ok(()),
+            // the server does not give a part: take the whole file again
+            200 | 416 if from > 0 => {
+                let _ = fs::remove_file(to);
+            }
             301 | 302 | 303 | 307 | 308 if !next.is_empty() => url = next,
             403 | 429 => return Err(Error::Plan("GitHub answers too many requests from this network right now. Try again in an hour, or download the zip in a browser and choose it here.".into())),
             404 => return Err(Error::Plan("This release is not on GitHub any more. It may just have been replaced by a newer one; check again.".into())),
@@ -327,9 +421,18 @@ fn get(url: &str, to: &Path, max: u64, allowed: fn(&str) -> bool, progress: &mut
     Err(Error::Plan("The download address leads in circles.".into()))
 }
 
-/// One request without following redirects: the status and where it points to.
-fn one_request(url: &str, to: &Path, max: u64, progress: &mut dyn FnMut(u64) -> bool) -> Result<(u32, String)> {
-    let _ = fs::remove_file(to);
+/// One request without following redirects: the status and where it points to. `resume` = Some keeps `to` and asks
+/// for what comes after that many bytes.
+fn one_request(url: &str, to: &Path, max: u64, resume: Option<u64>, progress: &mut dyn FnMut(u64) -> bool) -> Result<(u32, String)> {
+    let discard = || {
+        if resume.is_none() {
+            let _ = fs::remove_file(to);
+        }
+    };
+    discard();
+    // curl 8 ends with an error and says no address when a range request is answered otherwise: read the headers then
+    let headers = to.with_extension("headers");
+    let from = resume.filter(|&n| n > 0);
     let windows = std::env::var_os("SystemRoot").ok_or_else(|| Error::Plan("The Windows folder was not found.".into()))?;
     let mut cmd = Command::new(PathBuf::from(windows).join("System32").join("curl.exe"));
     // -q first: no settings from a .curlrc; -g: the address is taken as it is
@@ -340,6 +443,9 @@ fn one_request(url: &str, to: &Path, max: u64, progress: &mut dyn FnMut(u64) -> 
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(n) = from {
+        cmd.args(["-C", &n.to_string(), "-D"]).arg(&headers);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -359,7 +465,11 @@ fn one_request(url: &str, to: &Path, max: u64, progress: &mut dyn FnMut(u64) -> 
         if too_large || !progress(len) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_file(to);
+            if too_large {
+                let _ = fs::remove_file(to);
+            }
+            discard();
+            let _ = fs::remove_file(&headers);
             return Err(if too_large { Error::Plan("The download is larger than GitHub lists, so it was stopped.".into()) } else { Error::Cancelled });
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -368,10 +478,16 @@ fn one_request(url: &str, to: &Path, max: u64, progress: &mut dyn FnMut(u64) -> 
     if let Some(mut s) = child.stdout.take() {
         let _ = s.read_to_string(&mut out);
     }
+    let answered = from.and_then(|_| fs::read_to_string(&headers).ok());
+    let _ = fs::remove_file(&headers);
+    if let (Some(33), Some(text)) = (status.code(), &answered) {
+        return Ok(status_and_location(text));
+    }
     if !status.success() {
-        let _ = fs::remove_file(to);
+        discard();
         return Err(Error::Plan(match status.code() {
             Some(5 | 6 | 7) => "GitHub could not be reached. Check the internet connection and try again.".into(),
+            Some(18) if resume.is_some() => "The connection broke off. Press the download button again: it goes on where it stopped.".into(),
             Some(23) => "The download could not be saved. Is there enough free space on the drive?".into(),
             Some(28) => "The download stopped moving and was ended. Try again.".into(),
             Some(35 | 51 | 58 | 60) => "The secure connection to GitHub failed. Check the date and time of this PC, and any program that inspects web traffic.".into(),
@@ -381,4 +497,18 @@ fn one_request(url: &str, to: &Path, max: u64, progress: &mut dyn FnMut(u64) -> 
     }
     let (code, next) = out.split_once(' ').unwrap_or((out.as_str(), ""));
     Ok((code.trim().parse().unwrap_or(0), next.trim().to_string()))
+}
+
+fn status_and_location(headers: &str) -> (u32, String) {
+    let mut out = (0, String::new());
+    for line in headers.lines() {
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            out = (rest.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), String::new());
+        } else if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("location") {
+                out.1 = value.trim().to_string();
+            }
+        }
+    }
+    out
 }

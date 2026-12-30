@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use f5setup_core::mapping::{self, Mapped};
+use f5setup_core::nvfp4;
 use f5setup_core::packs;
 use f5setup_core::registry::{self, InstallRecord};
 use f5setup_core::*;
@@ -218,12 +219,50 @@ async fn download_pack(handle: tauri::AppHandle, state: tauri::State<'_, State>,
     res.map(|_| ()).map_err(UiError::from)
 }
 
-/// What the release's packs are for this game: which can be ticked, which are on this PC.
+/// What the release's packs are for this game: which can be ticked, which are on this PC, and what the ticked ones
+/// need of wilsjo2's files.
 #[tauri::command]
-async fn extras_status(state: tauri::State<'_, State>, channel: fetch::Channel, exe_path: String) -> Res<Vec<packs::PackState>> {
+async fn extras_status(state: tauri::State<'_, State>, channel: fetch::Channel, exe_path: String, ticked: Vec<String>) -> Res<packs::Status> {
     let app = dirs()?;
     let offered: Vec<_> = state.offers.lock().unwrap().iter().filter(|o| o.channel == channel).flat_map(|o| o.packs.clone()).collect();
-    tauri::async_runtime::spawn_blocking(move || packs::states(&app, channel, &offered, Path::new(&exe_path).parent())).await.map_err(join_err)
+    tauri::async_runtime::spawn_blocking(move || packs::status(&app, nvfp4::source(), channel, &offered, Path::new(&exe_path).parent(), &ticked))
+        .await
+        .map_err(join_err)
+}
+
+/// Download wilsjo2's nvfp4 files (our copy of his release).
+#[tauri::command]
+async fn download_nvfp4(handle: tauri::AppHandle, state: tauri::State<'_, State>) -> Res<()> {
+    let _busy = Busy::take(&state)?;
+    let src = nvfp4::source();
+    let app = dirs()?;
+    state.stop_download.store(false, Ordering::SeqCst);
+    state.log.line("DOWNLOAD", &src.url, "");
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let state: tauri::State<'_, State> = handle.state();
+        nvfp4::download(&app, src, fetch::github, &mut |done| {
+            let _ = handle.emit("download", Bytes { done, total: src.ours.size });
+            !state.stop_download.load(Ordering::SeqCst)
+        })
+    })
+    .await
+    .map_err(join_err)?;
+    match &res {
+        Ok(()) => state.log.line("DOWNLOADED", &src.ours.zip, "size and SHA-256 match"),
+        Err(e) => state.log.line("DOWNLOAD_FAILED", &src.ours.zip, &e.to_string()),
+    }
+    res.map_err(UiError::from)
+}
+
+/// "I have the file": take wilsjo2's files from a zip on this PC.
+#[tauri::command]
+async fn import_nvfp4(state: tauri::State<'_, State>, path: String) -> Res<()> {
+    let _busy = Busy::take(&state)?;
+    let app = dirs()?;
+    let from = PathBuf::from(&path);
+    let res = tauri::async_runtime::spawn_blocking(move || nvfp4::import(&app, nvfp4::source(), &from)).await.map_err(join_err)?;
+    state.log.line(if res.is_ok() { "IMPORTED" } else { "IMPORT_REFUSED" }, &path, &res.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
+    res.map_err(UiError::from)
 }
 
 #[derive(Serialize)]
@@ -364,6 +403,11 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err(e);
             }
+        }
+        let chosen: Vec<packs::PackOffer> = picked.iter().map(|p| p.1.clone()).collect();
+        if let Err(e) = nvfp4::add_to_stage(&app, nvfp4::source(), &chosen, Path::new(&exe_path).parent(), &mut staged) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
         }
         match Pending::build(Path::new(&exe_path), &staged, &proxy_name, &release, &preset, &addons, &choices) {
             Ok(plan) => Ok(Pending { plan, staged, exe: PathBuf::from(&exe_path), proxy: proxy_name.clone(), release, preset, addons }),
@@ -557,7 +601,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             first_window, proxy_names, detect_release, prepare, replan, apply_prepared, cancel_prepared, list_installs, forget_install, remove_check, remove_install, open_log,
             preset_rules, configure_info, settings_preview, settings_commit, look_up_release, download_release, cancel_download,
-            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status
+            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status, download_nvfp4, import_nvfp4
         ])
         .build(tauri::generate_context!())
         .expect("OptiScaler-F5 Setup could not start")

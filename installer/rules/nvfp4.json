@@ -1,0 +1,11 @@
+{
+  "url": "https://github.com/janblade/dlssnr-runtimes/releases/download/nvfp4-v0.10.3.3/wilsjo2-nvfp4-v0.10.3.3.zip",
+  "zip": "wilsjo2-nvfp4-v0.10.3.3.zip",
+  "size": 988299059,
+  "sha256": "4973914b11eac62bcde1557e1b732a20b1bcd52605409377a2cfaffd0ca96b1c",
+  "original": {
+    "zip": "OptiScaler-NR-v0.10.3.3.zip",
+    "size": 1127787937,
+    "sha256": "20074ab0efe88ba5b4de1e87d2b70d032385a64ac60183a4dc9d2c1fe74dda99"
+  }
+}

@@ -28,7 +28,8 @@ type ConfigureInfo = { rules: { groups: { name: string; settings: ConfigSetting[
 type SettingsRequest = { kind: "preset"; preset: string; addons: string[]; keep: string[] } | { kind: "configure"; values: IniSetting[]; proxy: string };
 type SettingsPreview = { changes: { section: string; key: string; from: string | null; to: string | null }[]; proxy_from: string; proxy_to: string; proxy_replaces: boolean; proxy_restores: boolean; backs_up_ini: boolean; warnings: string[]; game_running: boolean; token: string };
 type Channel = "latest" | "nightly";
-type Pack = { id: string; name: string; about: string; size: number; unpacked: number; blocked: string | null; downloaded: boolean };
+type Nvfp4 = { game: number; zip: number; have: boolean; url: string };
+type Pack = { id: string; kind: "kernels" | "weights" | "builtin"; name: string; about: string; size: number; unpacked: number; blocked: string | null; downloaded: boolean };
 type Offer = { channel: Channel; name: string; date: string; size: number; sha256: string; url: string; file: string | null; packs: Pack[] };
 type Runtime = { id: string; name: string; about: string; kind: "original" | "modified" | "test"; gpus: string[]; zip: string; zip_size: number; url: string; downloaded: boolean };
 type RuntimeInfo = { items: Runtime[]; card: string | null; recommended: string | null };
@@ -360,6 +361,35 @@ async function downloadRelease(o: Offer) {
 
 // ---------- optional packs (Extras) ----------
 const extras = new Set<string>(); // ids of the ticked packs
+let nvfp4: Nvfp4 | null = null; // what the ticked ones need of wilsjo2's files, for the chosen game
+
+/** Whether wilsjo2's zip still has to be fetched. */
+function nvfp4Missing(): boolean {
+  return !!nvfp4 && nvfp4.game > 0 && !nvfp4.have;
+}
+
+async function importNvfp4() {
+  const path = await pickFile("wilsjo2's zip or our copy of it", ["zip"]);
+  if (!path) return;
+  show([bar("Checking the file"), h("p", { class: "path" }, path), readText("Checking and copying about 1 GB. Nothing in a game folder changes.")], [], "setup");
+  try {
+    await working(() => invoke("import_nvfp4", { path }));
+    await screenStart();
+  } catch (e) {
+    await screenStart(asErr(e).message);
+  }
+}
+
+/** The line about wilsjo2's files, once a ticked set needs them. */
+function nvfp4Lines(): Node[] {
+  if (!nvfp4) return [];
+  if (!nvfp4.game) return [statusOk("wilsjo2's nvfp4 files are in this game already.")];
+  const download = nvfp4.have ? "already downloaded" : `${mb(nvfp4.zip)} download, once for all games`;
+  return [
+    readText(`Also needs nvfp4 files made by wilsjo2: ${mb(nvfp4.game)} in the game (${download}).`),
+    ...(nvfp4.have ? [] : [readText(`From ${nvfp4.url}`, true), h("div", { class: "row" }, btn("I have the file...", "", () => void importNvfp4()))]),
+  ];
+}
 
 /** The ticked packs of the release that would be installed. */
 function tickedPacks(): Pack[] {
@@ -372,10 +402,12 @@ function extrasSection(): Node[] {
   const offer = source ? offers[source] : undefined;
   if (!offer?.packs.length) return [];
   const missing = tickedPacks().filter((p) => !p.downloaded);
+  const total = missing.reduce((a, p) => a + p.size, 0) + (nvfp4Missing() ? nvfp4!.zip : 0);
   return [
     bar("Extras"),
     ...offer.packs.flatMap((p) => {
-      const box = tick(`${p.name}. ${mb(p.size)} download, ${mb(p.unpacked)} unpacked. ${p.about}`, extras.has(p.id) && !p.blocked, (on) => {
+      const sizes = p.kind === "builtin" ? "Its files come with the release." : `${mb(p.size)} download, ${mb(p.unpacked)} unpacked.`;
+      const box = tick(`${p.name}. ${sizes} ${p.about}`, extras.has(p.id) && !p.blocked, (on) => {
         if (on) extras.add(p.id);
         else extras.delete(p.id);
         const top = view.scrollTop;
@@ -388,9 +420,10 @@ function extrasSection(): Node[] {
       box.querySelector("input")!.setAttribute("aria-describedby", why.id);
       return [box, why];
     }),
-    ...(missing.length
+    ...nvfp4Lines(),
+    ...(missing.length || nvfp4Missing()
       ? [
-          h("div", { class: "row" }, btn(`Download extras (${mb(missing.reduce((a, p) => a + p.size, 0))})`, "primary", () => void downloadExtras(offer, missing))),
+          h("div", { class: "row" }, btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer, missing))),
           readText("Download them to go on, or untick them."),
         ]
       : tickedPacks().length ? [statusOk("Extras downloaded and checked")] : []),
@@ -403,6 +436,10 @@ async function downloadExtras(o: Offer, missing: Pack[]) {
     const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), "setup");
     if (error) return screenStart(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
     p.downloaded = true;
+  }
+  if (nvfp4Missing()) {
+    const error = await downloading("wilsjo2's nvfp4 files", nvfp4!.zip, () => invoke<void>("download_nvfp4"), "setup");
+    if (error) return screenStart(error === "cancelled" ? "" : `${error} You can untick the sets that need these files and go on without them.`);
   }
   await screenStart();
 }
@@ -508,10 +545,12 @@ async function drawStart(error: string) {
   if (!source) return screenNoRelease(detected, error);
   const src = source;
   const offer = src === "latest" || src === "nightly" ? offers[src]! : null;
+  nvfp4 = null;
   if (offer?.packs.length && exePath) {
     // what can be ticked and what is on this PC depends on the chosen game
-    const states = await invoke<{ id: string; blocked: string | null; downloaded: boolean }[]>("extras_status", { channel: offer.channel, exePath });
-    for (const p of offer.packs) Object.assign(p, states.find((s) => s.id === p.id));
+    const status = await working(() => invoke<{ packs: { id: string; blocked: string | null; downloaded: boolean }[]; nvfp4: Nvfp4 | null }>("extras_status", { channel: offer.channel, exePath, ticked: [...extras] }));
+    for (const p of offer.packs) Object.assign(p, status.packs.find((s) => s.id === p.id));
+    nvfp4 = status.nvfp4;
   }
   const sources: [Source, string][] = [
     ...(here ? [["folder", "The release this setup came in"] as [Source, string]] : []),
@@ -539,7 +578,7 @@ async function drawStart(error: string) {
       }
     }
   }) as HTMLButtonElement;
-  next.disabled = !exePath || releaseZip() === "" || runtimeMissing() || tickedPacks().some((p) => !p.downloaded);
+  next.disabled = !exePath || releaseZip() === "" || runtimeMissing() || tickedPacks().some((p) => !p.downloaded) || nvfp4Missing();
   const sel = h("select", { id: "proxy", "aria-label": "File name in the game folder" }) as HTMLSelectElement;
   for (const p of proxies) {
     const o = h("option", { value: p }, p) as HTMLOptionElement;
@@ -648,7 +687,7 @@ function screenPlan(plan: Plan) {
   const adds = plan.entries.filter((e) => e.kind === "add") as Extract<Entry, { kind: "add" }>[];
   const backups = plan.entries.filter((e) => e.kind === "backup") as Extract<Entry, { kind: "backup" }>[];
   const inis = plan.entries.filter((e) => e.kind === "ini_set") as Extract<Entry, { kind: "ini_set" }>[];
-  const addLines = groupLines(adds.map((a) => a.path), "ADD", "ok", new Set(adds.filter((a) => a.source.startsWith("pack:")).map((a) => a.path)));
+  const addLines = groupLines(adds.map((a) => a.path), "ADD", "ok", new Set(adds.filter((a) => a.source.startsWith("pack:") || a.source.startsWith("nvfp4:")).map((a) => a.path)));
   // the proxy line says where the program file comes from
   const proxyLine = addLines.find((l) => l.text === plan.proxy_name);
   if (proxyLine) proxyLine.text = `${plan.proxy_name}   (the OptiScaler-F5 program, from OptiScaler.dll)`;
