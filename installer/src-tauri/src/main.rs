@@ -38,21 +38,33 @@ impl Pending {
     }
 }
 
-/// An update the player is looking at.
+/// A change list the player is looking at: an update, or Extras.
 struct PendingUpdate {
     manifest: PathBuf,
     staged: StagedPackage,
-    release: String,
-    sha256: String,
+    what: What,
     choices: HashMap<String, Choice>,
 }
 
+enum What {
+    Update { release: String, sha256: String },
+    Extras(change::Extras),
+}
+
 impl PendingUpdate {
-    fn target(&self) -> change::Target<'_> {
-        change::Target { release: &self.release, sha256: Some(&self.sha256) }
-    }
     fn preview(&self, choices: &HashMap<String, Choice>) -> Result<change::Preview> {
-        change::preview(&self.manifest, &self.staged, &self.target(), choices)
+        match &self.what {
+            What::Update { release, sha256 } => change::preview(&self.manifest, &self.staged, &change::Target { release, sha256: Some(sha256) }, choices),
+            What::Extras(ask) => change::extras_preview(&self.manifest, &self.staged, ask, choices),
+        }
+    }
+    fn apply(&self, app: &AppDirs, token: &str, log: &Logger, progress: &mut dyn FnMut(&Progress)) -> Result<Option<String>> {
+        match &self.what {
+            What::Update { release, sha256 } => {
+                change::apply(&self.manifest, app, &self.staged, &change::Target { release, sha256: Some(sha256) }, &self.choices, token, log, progress)
+            }
+            What::Extras(ask) => change::extras_apply(&self.manifest, app, &self.staged, ask, &self.choices, token, log, progress),
+        }
     }
 }
 
@@ -574,7 +586,8 @@ async fn prepare_update(state: tauri::State<'_, State>, manifest_path: String, c
         }
         let staging = staging_dir(&app);
         let staged = Package::open(&zip)?.stage(&staging, |n| matches!(mapping::map_entry(n, &proxy), Mapped::Install(_)))?;
-        let update = PendingUpdate { manifest, staged, release: offer.name.clone(), sha256: offer.sha256.clone(), choices: HashMap::new() };
+        let what = What::Update { release: offer.name.clone(), sha256: offer.sha256.clone() };
+        let update = PendingUpdate { manifest, staged, what, choices: HashMap::new() };
         match update.preview(&update.choices) {
             Ok(p) => Ok((update, p)),
             Err(e) => {
@@ -620,7 +633,7 @@ async fn apply_update(handle: tauri::AppHandle, state: tauri::State<'_, State>, 
     let log_path = state.log.path().map(|p| p.to_path_buf());
     let root = u.staged.root.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        change::apply(&u.manifest, &app, &u.staged, &u.target(), &u.choices, &token, &Logger::at(log_path), &mut |p| {
+        u.apply(&app, &token, &Logger::at(log_path), &mut |p| {
             let _ = handle.emit("progress", p);
         })
     })
@@ -628,6 +641,93 @@ async fn apply_update(handle: tauri::AppHandle, state: tauri::State<'_, State>, 
     .map_err(join_err)?;
     let _ = std::fs::remove_dir_all(&root);
     res.map_err(UiError::from)
+}
+
+#[derive(Serialize)]
+struct InGame {
+    id: String,
+    name: String,
+    kind: packs::Kind,
+    /// The page offers another version of it.
+    other: bool,
+}
+
+#[derive(Serialize)]
+struct ExtrasInfo {
+    release: String,
+    packs: Vec<InGame>,
+    /// The game has an older release than the one these extras are made for.
+    older_game: bool,
+}
+
+/// Which extras the game has. Without a channel (or without the network) only the game's record is read.
+#[tauri::command]
+async fn extras_info(state: tauri::State<'_, State>, manifest_path: String, channel: Option<fetch::Channel>) -> Res<ExtrasInfo> {
+    let offer = channel.and_then(|c| state.offers.lock().unwrap().iter().find(|o| o.channel == c).cloned());
+    let path = PathBuf::from(&manifest_path);
+    tauri::async_runtime::spawn_blocking(move || -> Result<ExtrasInfo> {
+        let m = Manifest::load(&path)?;
+        let offered = offer.as_ref().map(|o| o.packs.as_slice()).unwrap_or_default();
+        let packs = packs::in_game(&m, &Manifest::game_dir_of(&path)?, offered)
+            .into_iter()
+            .map(|p| {
+                let other = offered.iter().any(|o| o.id == p.id && o.kind != packs::Kind::Builtin && !o.sha256.eq_ignore_ascii_case(&p.sha256));
+                InGame { id: p.id, name: p.name, kind: p.kind, other }
+            })
+            .collect();
+        let older_game = offer.as_ref().is_some_and(|o| change::older(&o.name, &m.release) == Some(true));
+        Ok(ExtrasInfo { release: m.release, packs, older_game })
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(UiError::from)
+}
+
+/// Unpack the extras to add and say what the game would change. `add` also names a newer version of one that is in.
+#[tauri::command]
+async fn prepare_extras(state: tauri::State<'_, State>, manifest_path: String, channel: Option<fetch::Channel>, add: Vec<String>, remove: Vec<String>) -> Res<change::Preview> {
+    let _busy = Busy::take(&state)?;
+    clear_pending(&state);
+    let offered: Vec<packs::PackOffer> = state.offers.lock().unwrap().iter().filter(|o| Some(o.channel) == channel).flat_map(|o| o.packs.clone()).collect();
+    let mut picked = Vec::new();
+    for id in &add {
+        let channel = channel.ok_or_else(|| ui_error("error", "Look for the release first."))?;
+        picked.push((channel, offered_pack(&state, channel, id)?));
+    }
+    let app = dirs()?;
+    let log_path = state.log.path().map(|p| p.to_path_buf());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(PendingUpdate, change::Preview)> {
+        let manifest = PathBuf::from(&manifest_path);
+        change::recover(&manifest, &app, &Logger::at(log_path))?;
+        let root = staging_dir(&app);
+        std::fs::create_dir_all(&root).map_err(|e| Error::Plan(format!("Cannot make a folder to unpack into: {}", e)))?;
+        let mut staged = StagedPackage { root: root.clone(), files: Vec::new(), skipped: Vec::new(), packs: Vec::new() };
+        let listed = || -> Result<(change::Extras, change::Preview)> {
+            for (channel, pack) in &picked {
+                packs::add_to_stage(&app, *channel, pack, &mut staged)?;
+            }
+            let chosen: Vec<packs::PackOffer> = picked.iter().map(|p| p.1.clone()).collect();
+            nvfp4::add_to_stage(&app, nvfp4::source(), &chosen, Some(&Manifest::game_dir_of(&manifest)?), &mut staged)?;
+            let ask = change::Extras { offered, add, remove };
+            let preview = change::extras_preview(&manifest, &staged, &ask, &HashMap::new())?;
+            Ok((ask, preview))
+        }();
+        match listed {
+            Ok((ask, preview)) => Ok((PendingUpdate { manifest, staged, what: What::Extras(ask), choices: HashMap::new() }, preview)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&root);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(join_err)?;
+    let (update, preview) = result.map_err(|e| {
+        state.log.line("REFUSED", "extras", &e.to_string());
+        UiError::from(e)
+    })?;
+    *state.update.lock().unwrap() = Some(update);
+    Ok(preview)
 }
 
 #[tauri::command]
@@ -681,15 +781,21 @@ fn preset_rules() -> &'static rules::Presets {
 
 #[derive(Serialize)]
 struct ConfigureInfo {
-    rules: &'static rules::Configure,
+    rules: rules::Configure,
     proxy: String,
     values: Vec<IniSetting>,
 }
 
 #[tauri::command]
-fn configure_info(manifest_path: String) -> Res<ConfigureInfo> {
-    let (proxy, values) = settings::current_values(Path::new(&manifest_path))?;
-    Ok(ConfigureInfo { rules: rules::configure(), proxy, values })
+async fn configure_info(manifest_path: String) -> Res<ConfigureInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&manifest_path);
+        let (proxy, values) = settings::current_values(path)?;
+        let rules = settings::configure_for(&Manifest::game_dir_of(path)?, runtime::gpu_series());
+        Ok(ConfigureInfo { rules, proxy, values })
+    })
+    .await
+    .map_err(join_err)?
 }
 
 /// What a preset reset or a Configure save would change. Nothing on disk changes.
@@ -745,7 +851,7 @@ fn main() {
             first_window, proxy_names, detect_release, prepare, replan, apply_prepared, cancel_prepared, list_installs, forget_install, remove_check, remove_install, open_log,
             preset_rules, configure_info, settings_preview, settings_commit, look_up_release, download_release, cancel_download,
             runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status, download_nvfp4, import_nvfp4,
-            update_check, recover_update, prepare_update, replan_update, apply_update
+            update_check, recover_update, prepare_update, replan_update, apply_update, extras_info, prepare_extras
         ])
         .build(tauri::generate_context!())
         .expect("OptiScaler-F5 Setup could not start")

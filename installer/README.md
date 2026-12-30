@@ -45,7 +45,7 @@ game, and dxvk): the settings that game needs, the same ones the guides give. Ne
 card and downloads it from [dlssnr-runtimes](https://github.com/janblade/dlssnr-runtimes) when you press Download.
 Configure has the same list to switch versions later.
 
-Installed games has three more buttons per game, each with a change list first and only while the game is closed:
+Installed games has four more buttons per game, each with a change list first and only while the game is closed:
 
 - **Update...**: moves the game to the latest release or the nightly build. The setup downloads it first if needed and
   lists what it would update, add, delete and move to the backup folder. Your OptiScaler.ini, the Neural Rendering
@@ -54,17 +54,27 @@ Installed games has three more buttons per game, each with a change list first a
   and is where the release brings one is kept or replaced as you choose. Remove still gives back the folder as it was
   before the first install. A release that brings no `OptiScaler\streamline` files at all leaves the game's ones where
   they are. With the release the game already has, "Download and check the files" puts missing files back. If an update
-  is cut off half-way, the game shows "Update stopped half-way": press Update or Remove; Update first undoes it (or
-  finishes it), without needing the network. An older version of the setup cannot act on such a game until that is done.
-- **Configure...**: settings worth choosing before the game starts (frame generation, plugins, HDR, menu key, log) and
-  the file name OptiScaler-F5 runs under.
+  is cut off half-way, the game shows "Change stopped half-way": press Update, Extras or Remove; each first undoes it
+  (or finishes it), without needing the network. An older version of the setup cannot act on such a game until that is
+  done.
+- **Extras...**: adds optional packs to a game that is set up already, takes them out, or replaces one with a newer
+  version. A tick means the pack is in the game. The release in the game, your OptiScaler.ini and the Neural Rendering
+  file stay. A new kernel set gets a copy of the `nr_engine.dll` the release put into the game's other sets, never the
+  pack's own; if there is none, the setup asks for an Update first. Taking out a kernel set takes its whole folder's
+  files the setup put there (a version of it that comes with the release returns with the next Update); a file you
+  added stays, one you changed goes to the backup folder, and a file the game had before comes back. wilsjo2's files go
+  only when nothing left needs them, and all stay when the setup cannot tell (a kernel set of your own, or an older
+  install while there is no network). Taking packs out works without the network.
+- **Configure...**: settings worth choosing before the game starts (frame generation, Neural Rendering kernel set and
+  Preset B weights, plugins, HDR, menu key, log) and the file name OptiScaler-F5 runs under. The two Neural Rendering
+  lists offer what is in the game's folder and suits the card; the page after Extras leads there.
 - **Reset to preset...**: the release's own OptiScaler.ini plus a preset. Your menu key, LUTs and weights, language and
   theme are kept unless you untick them. An ini you changed goes to the backup folder first.
 
 A game whose folder was deleted or moved shows "Folder is gone"; Forget this game takes it off the list.
 
-Not here yet: scanning the game to choose these for you, and newer versions of the optional packs (Update leaves packs
-as they are).
+Not here yet: scanning the game to choose these for you. Update leaves optional packs as they are; Extras replaces
+them.
 
 ## Build (one command)
 
@@ -125,7 +135,8 @@ after. Use a fixture folder, never a real game.
     OptiScaler.ini is always kept as `OptiScaler.ini.f5kept` and the earlier ini comes back), puts backups back,
     removes folders it created if empty, never follows or deletes junctions and links, refuses while the game runs.
     Manifests are not trusted: only paths the install mapping can produce are accepted.
-  - `change` is Update: compares the new release's staged files with the record and the disk. New files are written
+  - `sets` reads a kernel set's `set.txt` (not trusted): the files it lists and the cards it runs on.
+  - `change` is Update and Extras: compares the new release's (or the packs') staged files with the record and the disk. New files are written
     as `<name>.f5new` and checked, then swapped in; the old ones wait as `<name>.f5old` or go to the backup folder. The
     record holds a journal of this (and has version 2 meanwhile, which an older setup refuses to read), so `recover`
     rolls a failed or interrupted update back, or tidies up one that was already in. The tests stop it at every step.
