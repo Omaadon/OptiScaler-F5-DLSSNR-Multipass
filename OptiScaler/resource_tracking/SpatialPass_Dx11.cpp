@@ -415,7 +415,8 @@ struct Bridge
         return nullptr;
     }
 
-    const char* Run(ID3D11DeviceContext4* context, const Pass& pass, Scene& scene, bool reset, bool& copied)
+    // A null pass seeds flow from the saved scene at Present, with no upscaler or game output.
+    const char* Run(ID3D11DeviceContext4* context, const Pass* pass, Scene& scene, bool reset, bool& copied)
     {
         if (ThreadHasNoTls())
             return "No thread state for FSR 4";
@@ -428,7 +429,7 @@ struct Bridge
         for (UINT i = 0; i < std::size(banks); ++i)
             if (banks[i].done && done >= banks[i].done)
             {
-                producer.FinishCut(i, true);
+                producer.FinishCut(i, pass != nullptr);
                 banks[i].done = 0;
             }
 
@@ -438,8 +439,8 @@ struct Bridge
             return "Cannot reset command list";
         native::FrameInput frame;
         frame.api = native::Api::D3D11;
-        frame.width = pass.input.w;
-        frame.height = pass.input.h;
+        frame.width = scene.input.w;
+        frame.height = scene.input.h;
         frame.picture = color.Res12();
         frame.pictureFormat = fp16;
         frame.cutHint = reset;
@@ -456,18 +457,32 @@ struct Bridge
         const OpticalFlowDx12::Region region {
             0, 0, frame.width, frame.height, slot, scene.moved ? scene.x : 0.f, scene.moved ? scene.y : 0.f
         };
-        OutputBarrier(list, true);
-        const auto result = producer.RecordInList(list, frame, region, [&](List* cmd, const native::NativeFrame& guides)
-                                                  { return scaler.Record(cmd, guides, region, {}); });
-        if (!result.nativeRan)
-            return result.stoppedAt ? result.stoppedAt : "FSR 4 dispatch failed";
-        OutputBarrier(list, false);
+        if (pass)
+        {
+            OutputBarrier(list, true);
+            const auto result =
+                producer.RecordInList(list, frame, region, [&](List* cmd, const native::NativeFrame& guides)
+                                      { return scaler.Record(cmd, guides, region, {}); });
+            if (!result.nativeRan)
+                return result.stoppedAt ? result.stoppedAt : "FSR 4 dispatch failed";
+            OutputBarrier(list, false);
+        }
+        else
+        {
+            producer.Reset();
+            // A successful first dispatch advances the luma pyramid, but has no flow or consumer yet.
+            const auto* previous = producer.Flow()->LumaOfLastFrame();
+            const auto result = producer.RecordInList(list, frame, region, {});
+            if (result.flowValid || previous == producer.Flow()->LumaOfLastFrame())
+                return "Cannot seed flow after scene loss";
+        }
         if (FAILED(list->Close()))
             return "Cannot close FSR 4 list";
 
         // Record everything first. Each GPU wait follows a submitted signal. The previous DX11 wait also orders
         // the next input copies, and the next DX12 wait protects the single output until its DX11 copy is done.
-        context->CopyResource(color.Tex11(), pass.color.Get());
+        if (pass)
+            context->CopyResource(color.Tex11(), pass->color.Get());
         if (frame.depthCount)
             context->CopyResource(depth.Tex11(), scene.copy.Copy());
         const auto inputReady = fence.Next();
@@ -481,8 +496,11 @@ struct Bridge
         const auto outputReady = fence.Next();
         if (FAILED(queue->Signal(fence.Fence12(), outputReady)) || FAILED(context->Wait(fence.Fence11(), outputReady)))
             return "Cannot return FSR 4 output to D3D11";
-        context->CopyResource(pass.target.Get(), output.Tex11());
-        copied = true;
+        if (pass)
+        {
+            context->CopyResource(pass->target.Get(), output.Tex11());
+            copied = true;
+        }
         bank.done = fence.Next();
         if (FAILED(context->Signal(fence.Fence11(), bank.done)))
             return "Cannot signal the D3D11 output copy";
@@ -501,7 +519,8 @@ struct Session
     Constants constants;
     Bridge bridge;
     UINT consecutive = 0, phase = 0, replaced = 0, originals = 0, noPass = 0, noDepth = 0, noJitter = 0, busy = 0;
-    bool seen = false, reset = true, stopped = false;
+    UINT seen = 0, recoveryPasses = 0, ambiguous = 0;
+    bool recovering = false, reset = true, stopped = false;
 
     void Stop(const char* reason)
     {
@@ -526,13 +545,26 @@ struct Session
                 status = "Waiting for a full-screen FP16 EASU draw";
             return false;
         }
-        if (seen || (verified && (scene.input != pass.input || verified.Get() != shader)))
+        const bool duplicate = seen && !recovering;
+        if (duplicate || (verified && (scene.input != pass.input || verified.Get() != shader)))
         {
             originals += bridge.ready;
-            Stop(seen ? "More than one EASU per frame" : "EASU shader or input size changed");
+            Stop(duplicate ? "More than one EASU per frame" : "EASU shader or input size changed");
             return false;
         }
-        seen = true;
+        ++seen;
+        if (recovering)
+        {
+            // Keep the seed paired with its own constant range until the non-blocking read completes.
+            if (seen == 1 && scene.copy.Taken() && !constants.staging)
+            {
+                if (!constants.Copy(game.Get(), context.Get(), pass))
+                    Stop("Cannot read the EASU constant range");
+                else
+                    context->CopyResource(bridge.color.Tex11(), pass.color.Get());
+            }
+            return false;
+        }
         if (!scene.input.w)
         {
             verified = shader;
@@ -546,7 +578,7 @@ struct Session
             return false;
 
         bool copied = false;
-        const char* failure = bridge.Run(context.Get(), pass, scene, reset, copied);
+        const char* failure = bridge.Run(context.Get(), &pass, scene, reset, copied);
         if (copied)
         {
             ++replaced;
@@ -565,6 +597,14 @@ struct Session
 
     void EndFrame()
     {
+        const bool depth = scene.copy.Taken();
+        const auto previousPick = scene.pick.id;
+        const auto depthCandidates = scene.buffers.size();
+        scene.Next();
+
+        const bool single = seen == 1 && depth && scene.pick.valid && scene.pick.id == previousPick;
+        if (recovering && !single)
+            constants.staging.Reset();
         if (constants.staging)
         {
             const auto hr = constants.Check(context.Get(), scene.input, display);
@@ -573,7 +613,7 @@ struct Session
         }
         if (!bridge.ready)
         {
-            consecutive = seen && scene.copy.Taken() ? consecutive + 1 : 0;
+            consecutive = seen && depth ? consecutive + 1 : 0;
             if (seen && !constants.staging && !bridge.prepared)
             {
                 status = "Waiting for scene depth";
@@ -600,17 +640,45 @@ struct Session
                 }
             }
         }
+        else if (recovering)
+        {
+            recoveryPasses += seen;
+            ambiguous += seen > 1;
+            // Retire cuts from the old scene only after their banks finish. Never wait on the CPU.
+            if (single && !constants.staging && bridge.Finished())
+            {
+                bool copied = false;
+                if (const auto* failure = bridge.Run(context.Get(), nullptr, scene, true, copied))
+                    return Stop(failure);
+                LOG_INFO("FSR1 (D3D11): scene resumed, pick {:X}, {} original passes during recovery, "
+                         "{} ambiguous presents, flow seeded, reusing FSR 4",
+                         scene.pick.id, recoveryPasses, ambiguous);
+                recovering = false;
+                reset = true;
+                phase = replaced = originals = noPass = noDepth = noJitter = busy = 0;
+                status = "FSR 4 (D3D11)";
+            }
+        }
         else
         {
             noPass += !seen;
             const UINT frames = replaced + noPass;
-            if (frames == 1 || frames % 600 == 0)
+            // The selector already holds its pick over short gaps. Missing one depth copy is not scene loss.
+            if (!seen && !scene.pick.valid)
+            {
+                recovering = true;
+                recoveryPasses = ambiguous = 0;
+                status = "Waiting for a single scene after loading";
+                LOG_INFO("FSR1 (D3D11): scene lost, previous pick {:X}, {} depth candidates, {} presents, "
+                         "replaced {}, original {}, no pass {}, pipeline busy {}, no current depth {}, no jitter {}",
+                         previousPick, depthCandidates, frames, replaced, originals, noPass, busy, noDepth, noJitter);
+            }
+            else if (frames == 1 || frames % 600 == 0)
                 LOG_INFO("FSR1 (D3D11): {} presents, replaced {}, original {}, no pass {}, pipeline busy {}, "
-                         "no current depth {}, no jitter {}",
-                         frames, replaced, originals, noPass, busy, noDepth, noJitter);
+                         "no current depth {}, no jitter {}, pick {:X}, {} depth candidates",
+                         frames, replaced, originals, noPass, busy, noDepth, noJitter, scene.pick.id, depthCandidates);
         }
-        scene.Next();
-        if (bridge.ready && seen)
+        if (bridge.ready && !recovering && seen)
         {
             const double ratio = double(display.w) / scene.input.w;
             const auto step = phase++ % UINT(8 * ratio * ratio) + 1;
@@ -628,7 +696,7 @@ struct Session
             scene.y = halton(3);
         }
         reset |= !seen;
-        seen = false;
+        seen = 0;
     }
 };
 
