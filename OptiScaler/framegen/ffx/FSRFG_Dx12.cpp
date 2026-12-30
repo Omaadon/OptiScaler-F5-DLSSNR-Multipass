@@ -151,21 +151,15 @@ static inline void ResourceBarrier(ID3D12GraphicsCommandList* InCommandList, ID3
 bool FSRFG_Dx12::HudlessFormatTransfer(int index, ID3D12Device* device, DXGI_FORMAT targetFormat,
                                        Dx12Resource* resource)
 {
-    if (_hudlessTransfer[index].get() == nullptr || !_hudlessTransfer[index].get()->IsFormatCompatible(targetFormat))
+    auto& transfer = _hudlessTransfer[index];
+    if (!transfer || !transfer->IsFormatCompatible(targetFormat))
     {
         LOG_DEBUG("Format change, recreate the FormatTransfer");
-
-        if (_hudlessTransfer[index].get() != nullptr)
-            _hudlessTransfer[index].reset();
-
-        _hudlessTransfer[index] = std::make_unique<FT_Dx12>("FormatTransfer", device, targetFormat);
-
-        return false;
+        transfer = std::make_unique<FT_Dx12>("FormatTransfer", device, targetFormat);
     }
 
-    if (_hudlessTransfer[index].get() != nullptr &&
-        _hudlessTransfer[index].get()->CreateBufferResource(device, resource->GetResource(),
-                                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+    if (transfer->IsInit() &&
+        transfer->CreateBufferResource(device, resource->GetResource(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
         (resource->cmdList == nullptr ||
          CreateBufferResource(device, resource->GetResource(), D3D12_RESOURCE_STATE_COPY_DEST,
                               &_hudlessCopyResource[index])))
@@ -178,6 +172,7 @@ bool FSRFG_Dx12::HudlessFormatTransfer(int index, ID3D12Device* device, DXGI_FOR
             return false;
         }
 
+        bool converted;
         if (resource->cmdList != nullptr && _hudlessCopyResource[index] != nullptr)
         {
             ResourceBarrier(resource->cmdList, resource->GetResource(), resource->state,
@@ -191,8 +186,7 @@ bool FSRFG_Dx12::HudlessFormatTransfer(int index, ID3D12Device* device, DXGI_FOR
             ResourceBarrier(resource->cmdList, _hudlessCopyResource[index], D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-            _hudlessTransfer[index].get()->Dispatch(cmdList, _hudlessCopyResource[index],
-                                                    _hudlessTransfer[index].get()->Buffer());
+            converted = transfer->Dispatch(cmdList, _hudlessCopyResource[index], transfer->Buffer());
 
             ResourceBarrier(cmdList, _hudlessCopyResource[index], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST);
@@ -202,14 +196,16 @@ bool FSRFG_Dx12::HudlessFormatTransfer(int index, ID3D12Device* device, DXGI_FOR
             ResourceBarrier(cmdList, resource->GetResource(), resource->state,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-            _hudlessTransfer[index].get()->Dispatch(cmdList, resource->GetResource(),
-                                                    _hudlessTransfer[index].get()->Buffer());
+            converted = transfer->Dispatch(cmdList, resource->GetResource(), transfer->Buffer());
 
             ResourceBarrier(cmdList, resource->GetResource(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             resource->state);
         }
 
-        resource->copy = _hudlessTransfer[index].get()->Buffer();
+        if (!converted)
+            return false;
+
+        resource->copy = transfer->Buffer();
         resource->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
         return true;
@@ -1606,6 +1602,8 @@ bool FSRFG_Dx12::SetResource(Dx12Resource* inputResource)
 
                 _lastHudlessFormat = FFX_API_SURFACE_FORMAT_UNKNOWN;
                 _frameResources[fIndex][type] = {};
+                _resourceReady[fIndex].erase(type);
+                _noHudless[fIndex] = true;
                 return false;
             }
             else
