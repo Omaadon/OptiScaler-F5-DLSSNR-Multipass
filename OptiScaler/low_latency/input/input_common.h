@@ -217,6 +217,7 @@ class InputCommon
     static InputResult get_frame_reports(const InputContext& inputContext, IUnknown* pDev, FrameReport* reports);
     static bool get_timing_data(TimingData& timingDataOut);
     static uint64_t get_last_present_start_frame_id() { return last_present_start_frame_id; };
+    static LowLatencyInput active_input() { return activeInput; }
     static LowLatencyMode active_output() { return activeOutput; }
 
     // The active input's API, the swapchain's without one

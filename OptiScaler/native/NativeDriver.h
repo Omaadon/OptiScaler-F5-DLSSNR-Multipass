@@ -36,7 +36,8 @@ class Tracker;
 // in the line: what runs now. `xefgShownCounted`: State::xefgShown counts this API's shown frames (D3D12's frame
 // generation present hook); otherwise the shown rate is "?" while frame generation runs. `modelPercentKnown`: NR ran
 // on the D3D12 pass, whose applied model resolution CurrentModelResolutionPercent gives.
-void LogFpsAfterChange(fpslog::Tracker& tracker, bool xefgShownCounted, bool modelPercentKnown);
+void LogFpsAfterChange(fpslog::Tracker& tracker, bool xefgShownCounted, bool modelPercentKnown,
+                       bool replaceGameFsr1 = false);
 
 class VirtualUpscalerDriver;
 

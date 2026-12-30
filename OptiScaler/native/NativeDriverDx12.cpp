@@ -160,7 +160,7 @@ bool SpatialHdr(IDXGISwapChain* swapChain)
 
 void PresentFrame(IDXGISwapChain* swapChain, ID3D12CommandQueue* queue, ID3D12Device* device, bool hdr)
 {
-    native::LogFpsAfterChange(g_fps, true, true);
+    native::LogFpsAfterChange(g_fps, true, true, Config::Instance()->ReplaceGameFsr1.value_or_default());
     GenericDepthDx12::OnPresent(swapChain);
     if (!SpatialPassDx12::OnPresent(queue, hdr))
         RunFrame(swapChain, queue, device);
