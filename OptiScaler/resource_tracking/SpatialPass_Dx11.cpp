@@ -785,10 +785,13 @@ struct Session
 // Never release a live GPU submission during DLL teardown. A stopped session drains on ordinary presents.
 Session* session = nullptr;
 bool blocked = false;
+// Present and Present1 share the wrapper, not necessarily the real COM interface pointer. Never retain it.
+std::atomic<IDXGISwapChain*> presenter { nullptr };
+std::atomic_bool detached { false };
 } // namespace
 
-const char* Status() { return status.load(); }
-bool OwnsContext() { return session && !session->stopped; }
+const char* Status() { return detached ? "Waiting for native D3D11" : status.load(); }
+bool OwnsContext() { return !detached && session && !session->stopped; }
 
 bool Attach(void* create, void* set)
 {
@@ -803,11 +806,37 @@ void Installed()
     status = "Waiting for native D3D11";
 }
 
-void Present(IDXGISwapChain* chain)
+void ForgetPresenter(IDXGISwapChain* wrapper)
+{
+    // Final Release can run off the render thread. Leave the session and its fence to the next presenter.
+    if (presenter == wrapper)
+    {
+        detached = true;
+        presenter = nullptr;
+    }
+}
+
+void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked)
 {
     if (!installed)
         return;
     const auto& state = State::Instance();
+    auto* owner = presenter.load();
+    if (owner != wrapper)
+    {
+        // Creation alone can divert the DXGI globals. Only consult them to admit a new presenter.
+        if (owner || !tracked || state.swapchainInteropApi != SwapchainInteropApi::None || state.currentFGSwapchain ||
+            !presenter.compare_exchange_strong(owner, wrapper))
+            return;
+        LOG_INFO("FSR1 (D3D11): presenting swap chain {:X}", (size_t) chain);
+    }
+    if (detached)
+    {
+        if (session && !session->bridge.Finished())
+            return;
+        delete std::exchange(session, nullptr);
+        detached = false;
+    }
     const auto& cfg = *Config::Instance();
     const bool enabled = cfg.ReplaceGameFsr1.value_or_default();
     if (!enabled)
@@ -869,7 +898,7 @@ void Present(IDXGISwapChain* chain)
 
 void Bind(Context* context, ID3D11DepthStencilView* depth)
 {
-    if (!session || session->stopped || session->seen)
+    if (!OwnsContext() || session->seen)
         return;
     auto& scene = session->scene;
     const int next = scene.Index(depth);
@@ -882,7 +911,7 @@ void Bind(Context* context, ID3D11DepthStencilView* depth)
 
 void Clear(Context* context, ID3D11DepthStencilView* depth, float value)
 {
-    if (!session || session->stopped || session->seen)
+    if (!OwnsContext() || session->seen)
         return;
     auto& scene = session->scene;
     const int index = scene.Index(depth);
@@ -897,13 +926,13 @@ void Clear(Context* context, ID3D11DepthStencilView* depth, float value)
 
 void Viewport(UINT count, const D3D11_VIEWPORT* views)
 {
-    if (session && !session->stopped)
+    if (OwnsContext())
         session->scene.view = count == 1 && views ? views[0] : D3D11_VIEWPORT {};
 }
 
 bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIEWPORT& moved)
 {
-    if (!session || session->stopped || session->seen || (vertices && vertices <= 6 && instances <= 1))
+    if (!OwnsContext() || session->seen || (vertices && vertices <= 6 && instances <= 1))
         return false;
     auto& scene = session->scene;
     if (scene.bound < 0 || scene.view.TopLeftX || scene.view.TopLeftY ||
@@ -925,7 +954,7 @@ bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIE
 
 bool Replace(Context* context)
 {
-    if (!possible || !session || session->stopped || session->resizing)
+    if (!possible || !OwnsContext() || session->resizing)
         return false;
     ComPtr<Shader> shader;
     context->PSGetShader(&shader, nullptr, nullptr);
