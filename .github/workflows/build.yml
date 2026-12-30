@@ -200,13 +200,17 @@ jobs:
       # build directory.
       shell: powershell
       run: |
+        # Like a release, the nightly carries NVIDIA's files for OptiScaler's own DLSS Frame Generation output. They come
+        # from NVIDIA's Streamline release; get_streamline.ps1 checks the pinned hashes and the signatures.
+        $ProgressPreference = 'SilentlyContinue' # the progress bar makes the 276 MB download many times slower
+        $fg = @{ IncludeDlssFrameGeneration = $true; AcceptNvidiaLicenses = $true }
         # With the pinned f5low kit (F5LOW_KIT_URL, checked again by package_release.ps1) the nightly carries F5Low
         # like a release; without one it is packaged without F5Low.
         if ($env:F5LOW_KIT_ZIP) {
-            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -F5LowKit $env:F5LOW_KIT_ZIP -F5LowKitSha256 $env:F5LOW_KIT_SHA256
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild @fg -F5LowKit $env:F5LOW_KIT_ZIP -F5LowKitSha256 $env:F5LOW_KIT_SHA256
         }
         else {
-            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild -NoF5Low
+            & .\package_release.ps1 -Version "${{ steps.get_version.outputs.version }}" -SkipBuild @fg -NoF5Low
         }
         if ($LASTEXITCODE -ne 0 -and $null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
       continue-on-error: false
