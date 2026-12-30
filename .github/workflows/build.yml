@@ -246,6 +246,19 @@ jobs:
 
         gh release view nightly *> $null
         if ($LASTEXITCODE -eq 0) {
+            # The optional zips (Optional-*.zip: kernel sets, Model weights) are uploaded by hand and are not built
+            # here. Take them over from the old nightly release, or every night would drop them. A failed download
+            # stops the run before anything is deleted.
+            $keep = "${{ runner.temp }}/optional"
+            New-Item -ItemType Directory -Force $keep | Out-Null
+            $old = @(gh release view nightly --json assets --jq '.assets[].name') | Where-Object { $_ -like 'Optional-*.zip' }
+            if ($old.Count -gt 0) {
+                gh release download nightly --pattern 'Optional-*.zip' --dir $keep --clobber
+                if ($LASTEXITCODE -ne 0) { throw 'Could not download the optional zips of the old nightly release' }
+                foreach ($name in $old) { $files += (Get-Item "$keep/$name" -ErrorAction Stop).FullName }
+                Write-Host "Optional zips kept: $($old -join ', ')"
+            }
+
             gh release delete nightly --cleanup-tag --yes
             if ($LASTEXITCODE -ne 0) { throw 'Could not delete the old nightly release' }
         }
