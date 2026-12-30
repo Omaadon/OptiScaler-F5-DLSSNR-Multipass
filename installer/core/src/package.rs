@@ -3,7 +3,7 @@ use crate::error::{Error, Result};
 use crate::hashing::hex;
 use crate::mapping::{PACK_SOURCE, PACK_STAGE};
 use crate::packs::Kind;
-use crate::paths;
+use crate::{paths, space};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
@@ -203,6 +203,7 @@ impl Package {
 
     fn stage_inner(&self, staging_dir: &Path, want: impl Fn(&str) -> bool) -> Result<StagedPackage> {
         fs::create_dir_all(staging_dir).map_err(|e| Error::io("create staging folder", staging_dir, e))?;
+        space::need(staging_dir, self.entries.iter().filter(|e| !e.is_dir && want(&e.name)).map(|e| e.size).sum())?;
         let mut zip = match self.folder {
             Some(_) => None,
             None => {

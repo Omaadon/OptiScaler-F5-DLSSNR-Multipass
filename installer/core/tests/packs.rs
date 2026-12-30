@@ -144,6 +144,15 @@ fn serve(bodies: Vec<(&'static str, Vec<u8>)>) -> String {
             let n = s.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let path = req.split(' ').nth(1).unwrap_or("").to_string();
+            if path == "/stall" {
+                // promises 100 bytes and sends none
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    drop(s);
+                });
+                continue;
+            }
             let body = bodies.iter().find(|(p, _)| *p == path).map(|b| b.1.clone()).unwrap_or_default();
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
@@ -348,7 +357,8 @@ fn a_pack_that_brings_anything_it_may_not_is_refused_whole() {
     // a name that climbs out is stopped by the zip checks
     let climbs = format!("OptiScaler/nr_kernels/{SET}/../../../evil.txt");
     let p = downloaded(&fx, "k", Kind::Kernels, SET, &[(&climbs, b"x")]);
-    assert!(matches!(add(&fx, &p, &mut staged(&fx, &[])).unwrap_err(), Error::UnsafeEntry { .. }));
+    let e = add(&fx, &p, &mut staged(&fx, &[])).unwrap_err().to_string();
+    assert!(e.contains("not safe to unpack") && e.ends_with("Untick INT8 (RTX 30+) to go on without it."), "{}", e);
     // not the file that was listed, or not there at all
     let p = kernels(&fx);
     let at = fetch::pack_file(&fx.app, Channel::Latest, &p).unwrap();
@@ -385,14 +395,154 @@ fn a_set_the_player_added_to_by_hand_keeps_its_list() {
     // the player can still choose ours
     let replace = HashMap::from([(list.clone(), Choice::Replace)]);
     assert_eq!(choice(&Plan::build_with(&fx.exe, &st, "dxgi.dll", &[], "v", &replace).unwrap()), Choice::Replace);
-    // a pack that brings the set, or a release that brings modelB itself: ours as usual
+    // a pack that brings the set, or a release that brings what is there: ours as usual
     let mut with_pack = staged(&fx, &[]);
     add(&fx, &kernels(&fx), &mut with_pack).unwrap();
     assert_eq!(choice(&plan_of(&fx, &with_pack).unwrap()), Choice::Replace);
-    let model = set_path("modelB/from-release.bin");
+    let model = set_path("modelB/int8_set3.bin");
     assert_eq!(choice(&plan_of(&fx, &staged(&fx, &[(&model, b"r")])).unwrap()), Choice::Replace);
     let fx = hand(false);
     assert_eq!(choice(&plan_of(&fx, &staged(&fx, &[])).unwrap()), Choice::Replace);
+    // any folder or file of the player's own counts, not only modelB; our own leftovers and the release's files do not
+    let dir = fx.game.join("OptiScaler/nr_kernels").join(SET);
+    for own in ["release-only.txt", "set.txt.f5kept", "nr_engine.dll.f5part"] {
+        fs::write(dir.join(own), b"x").unwrap();
+    }
+    assert_eq!(choice(&plan_of(&fx, &staged(&fx, &[])).unwrap()), Choice::Replace);
+    fs::create_dir_all(dir.join("fixes")).unwrap();
+    assert_eq!(choice(&plan_of(&fx, &staged(&fx, &[])).unwrap()), Choice::Keep);
+    fs::remove_dir(dir.join("fixes")).unwrap();
+    fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    assert_eq!(choice(&plan_of(&fx, &staged(&fx, &[])).unwrap()), Choice::Keep);
+}
+
+#[test]
+fn a_kernel_sets_engine_is_the_releases_own() {
+    let engine = |set: &str| format!("OptiScaler/nr_kernels/{set}/nr_engine.dll");
+    let (same, other, third) = (engine(SET), engine("FP8 (RTX 30+)"), engine("NVFP4 (RTX 50)"));
+    let rtx20 = engine("INT8 (RTX 20)");
+    // what the plan installs at `at`, and where it comes from
+    let check = |release: &[(&str, &[u8])], pack_set: &str, want: &[u8], from: &str| {
+        let fx = fixture();
+        let mut st = staged(&fx, release);
+        let at = engine(pack_set);
+        let p = downloaded(&fx, "k", Kind::Kernels, pack_set, &[(&at, b"the pack's older engine")]);
+        add(&fx, &p, &mut st).unwrap();
+        let plan = plan_of(&fx, &st).unwrap();
+        let (sha, size, source) = plan
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Add { path, sha256, size, source } if *path == at => Some((sha256.clone(), *size, source.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!((sha, size, source.as_str()), (sha256_bytes(want), want.len() as u64, from), "{}", pack_set);
+        apply(&plan, &st, &fx.app, &Logger::null()).unwrap();
+        assert_eq!(fs::read(fx.game.join(&at)).unwrap(), want);
+        remove(&fx.game.join(MANIFEST_NAME), &fx.app, &Logger::null(), &HashMap::new()).unwrap();
+        assert!(!fx.game.join(&at).exists());
+    };
+    let older: &[u8] = b"the pack's older engine";
+    let own = format!("pack:k/{rtx20}");
+    check(&[(&same, b"new"), (&other, b"new")], SET, b"new", &same);
+    check(&[(&same, b"new"), (&other, b"new")], "INT8 (RTX 20)", b"new", &same); // a set the release does not have
+    check(&[], "INT8 (RTX 20)", older, &own);
+    // the release's copies differ: the set's own, else the pack's
+    check(&[(&same, b"one"), (&other, b"two")], SET, b"one", &same);
+    check(&[(&same, b"one"), (&other, b"two"), (&third, b"one")], "INT8 (RTX 20)", older, &own);
+}
+
+#[test]
+fn two_paths_that_differ_only_in_case_are_found_wherever_they_sort() {
+    let fx = fixture();
+    let mut st = staged(&fx, &[("OptiScaler/nr_weights/One/a.diff", b"release"), ("OptiScaler/nr_weights/Two/x.diff", b"x")]);
+    let p = downloaded(&fx, "w", Kind::Weights, "Model weights", &[("nr_weights/one/A.diff", b"pack")]);
+    add(&fx, &p, &mut st).unwrap();
+    assert!(plan_of(&fx, &st).unwrap_err().to_string().contains("two files at"));
+}
+
+#[test]
+fn the_list_of_extras_never_holds_back_or_fails_the_release() {
+    let l = real_list();
+    let json = release_json(&[asset("v1-Optiscaler-F5.zip", b"release"), asset(packs::LIST, &l), asset("Optional-Model-Weights.zip", b"w")]);
+    let offer = || fetch::read_offer(Channel::Latest, &json).unwrap();
+    let mut o = offer();
+    fetch::add_packs(&mut o, &json, Ok(l.clone()), Some(50)).unwrap();
+    assert!(o.packs.iter().any(|p| p.id == "weights"));
+    for failed in [Error::Plan("GitHub answered with error 500.".into()), Error::AccessDenied { path: "x".into() }] {
+        let mut o = offer();
+        fetch::add_packs(&mut o, &json, Err(failed), Some(50)).unwrap();
+        assert!(o.packs.is_empty());
+    }
+    assert!(matches!(fetch::add_packs(&mut offer(), &json, Err(Error::Cancelled), Some(50)), Err(Error::Cancelled)));
+    // a server that stops half-way is left after the time limit, which is not the player's Cancel
+    let tmp = tempfile::tempdir().unwrap();
+    let base = serve(vec![("/list", l.clone())]);
+    let part = tmp.path().join("list.part");
+    let limit = std::time::Duration::from_millis(600);
+    let started = std::time::Instant::now();
+    let e = fetch::fetch_list(&part, &format!("{base}/stall"), 100, here, limit, &mut |_| true).unwrap_err();
+    assert!(e.to_string().contains("too long") && started.elapsed() < std::time::Duration::from_secs(5), "{:?}", e);
+    let e = fetch::fetch_list(&part, &format!("{base}/stall"), 100, here, limit, &mut |_| false).unwrap_err();
+    assert!(matches!(e, Error::Cancelled), "{:?}", e);
+    assert_eq!(fetch::fetch_list(&part, &format!("{base}/list"), l.len() as u64, here, limit, &mut |_| true).unwrap(), l);
+    assert!(!part.exists());
+}
+
+#[test]
+fn a_locked_download_is_called_in_use_and_kept() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = fixture();
+    let p = kernels(&fx);
+    let at = fetch::pack_file(&fx.app, Channel::Latest, &p).unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&at).unwrap();
+    let e = add(&fx, &p, &mut staged(&fx, &[])).unwrap_err().to_string();
+    assert!(e.contains("is in use") && !e.contains("damaged") && e.contains("Untick INT8 (RTX 30+)"), "{}", e);
+    let e = fetch::download_pack_from(&fx.app, Channel::Latest, &p, here, &mut |_| true).unwrap_err().to_string();
+    assert!(e.contains("is in use"), "{}", e);
+    drop(lock);
+    add(&fx, &p, &mut staged(&fx, &[])).unwrap();
+}
+
+#[test]
+fn a_linked_folder_greys_the_pack_for_that_game() {
+    let fx = fixture();
+    let (k, w) = (kernels(&fx), weights(&fx));
+    let all = [k, w];
+    let states = |fx: &Fx| packs::states(&fx.app, Channel::Latest, &all, Some(&fx.game));
+    assert!(states(&fx).iter().all(|s| s.blocked.is_none() && s.downloaded));
+    junction(&fx.game.join("OptiScaler/nr_weights"), &fx.root.join("shared"));
+    let s = states(&fx);
+    assert_eq!(s[0].blocked, None);
+    assert_eq!(s[1].blocked.as_deref(), Some("\"OptiScaler/nr_weights\" in this game's folder is a link, and files are never written through it."));
+    fs::remove_file(fetch::pack_file(&fx.app, Channel::Latest, &all[0]).unwrap()).unwrap();
+    assert!(!states(&fx)[0].downloaded);
+}
+
+#[test]
+fn a_full_drive_stops_the_release_zip_and_its_unpacking_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = AppDirs::new(tmp.path().join("app"));
+    let data = zip_of(&[("OptiScaler.dll", b"MZ")]);
+    let zip = tmp.path().join("r.zip");
+    fs::write(&zip, &data).unwrap();
+    let offer = fetch::Offer {
+        channel: Channel::Latest,
+        name: "r.zip".into(),
+        date: String::new(),
+        size: data.len() as u64,
+        sha256: sha256_bytes(&data),
+        url: "http://127.0.0.1:1/r.zip".into(),
+        file: None,
+        packs: Vec::new(),
+    };
+    space::stub::set(Some(0));
+    let down = fetch::download_from(&app, &offer, here, &mut |_| true).unwrap_err().to_string();
+    let unpack = Package::open(&zip).unwrap().stage(&tmp.path().join("st"), |_| true).unwrap_err().to_string();
+    space::stub::set(None);
+    assert!(down.contains("Not enough free space") && unpack.contains("Not enough free space"), "{} / {}", down, unpack);
+    assert!(!tmp.path().join("st").exists());
 }
 
 fn junction(link: &Path, target: &Path) {
@@ -415,7 +565,7 @@ fn nothing_is_written_through_a_linked_weights_folder_and_the_player_is_told() {
     let mut st = staged(&fx, &[]);
     add(&fx, &weights(&fx), &mut st).unwrap();
     let plan = plan_of(&fx, &st).unwrap();
-    assert_eq!(plan.warnings, ["Model weights is not installed: \"OptiScaler/nr_weights\" in the game folder is a junction or link, and files are never written through it."]);
+    assert_eq!(plan.warnings, ["Not installed: Model weights. \"OptiScaler/nr_weights\" in the game folder is a junction or link, and files are never written through it."]);
     assert_eq!(plan.left_out.len(), 3);
     apply(&plan, &st, &fx.app, &Logger::null()).unwrap();
     assert_eq!(snapshot(&shared).unwrap(), BTreeMap::new());

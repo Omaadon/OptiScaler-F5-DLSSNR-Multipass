@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REPO: &str = "janblade/OptiScaler-F5-DLSSNR-Multipass";
 /// A release is about 200 MB.
@@ -162,21 +162,46 @@ pub fn look_up(app: &AppDirs, channel: Channel, progress: &mut dyn FnMut(u64) ->
     if is_whole(&have, offer.size, &offer.sha256) {
         offer.file = Some(have.display().to_string());
     }
-    // The extras are extra: whatever goes wrong with them, the release is still offered. Only Cancel stops.
     if let Some((url, size, _)) = list_asset(&json) {
-        let part = dir.join("packs.json.part");
-        let list = get(&url, &part, size, github, progress).and_then(|_| fs::read(&part).map_err(|e| Error::io("read", &part, e)));
-        let _ = fs::remove_file(&part);
-        match list {
-            Ok(list) => offer.packs = read_packs(&json, &list, runtime::gpu_series()),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => {}
-        }
+        let list = fetch_list(&dir.join("packs.json.part"), &url, size, github, LIST_LIMIT, progress);
+        add_packs(&mut offer, &json, list, runtime::gpu_series())?;
     }
     for p in &mut offer.packs {
-        p.downloaded = pack_file(app, channel, p).is_ok_and(|f| is_whole(&f, p.size, &p.sha256));
+        // by size only: the hash is checked before the pack is used
+        p.downloaded = have_pack(app, channel, p);
     }
     Ok(offer)
+}
+
+/// How long the list of extras may hold the release back.
+const LIST_LIMIT: Duration = Duration::from_secs(10);
+
+/// Get the (small) list of packs, giving up after `limit`.
+#[doc(hidden)]
+pub fn fetch_list(part: &Path, url: &str, size: u64, allowed: fn(&str) -> bool, limit: Duration, progress: &mut dyn FnMut(u64) -> bool) -> Result<Vec<u8>> {
+    let until = Instant::now() + limit;
+    let mut late = false;
+    let res = get(url, part, size, allowed, &mut |n| {
+        late = Instant::now() >= until;
+        !late && progress(n)
+    })
+    .and_then(|_| fs::read(part).map_err(|e| Error::io("read", part, e)));
+    let _ = fs::remove_file(part);
+    if late {
+        return Err(Error::Plan("the list of extras took too long".into()));
+    }
+    res
+}
+
+/// The extras are extra: whatever goes wrong with their list, the release is still offered. Only Cancel stops.
+#[doc(hidden)]
+pub fn add_packs(offer: &mut Offer, json: &[u8], list: Result<Vec<u8>>, card: Option<u32>) -> Result<()> {
+    match list {
+        Ok(list) => offer.packs = read_packs(json, &list, card),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 /// Where the offered release zip is (to be) kept.
@@ -204,9 +229,6 @@ pub fn download_pack(app: &AppDirs, channel: Channel, p: &PackOffer, progress: &
 #[doc(hidden)] // tests use a local server
 pub fn download_pack_from(app: &AppDirs, channel: Channel, p: &PackOffer, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
     let to = pack_file(app, channel, p)?;
-    if !is_whole(&to, p.size, &p.sha256) {
-        space::need(&app.downloads(), p.size)?;
-    }
     save(&to, p.size, &p.sha256, &p.url, true, allowed, progress)?;
     Ok(to)
 }
@@ -227,10 +249,11 @@ pub fn download_from(app: &AppDirs, offer: &Offer, allowed: fn(&str) -> bool, pr
 /// Download `url` to `to` unless the right file is there. With `keep_one` other zips in that folder go.
 fn save(to: &Path, size: u64, sha256: &str, url: &str, keep_one: bool, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
     let dir = to.parent().ok_or_else(|| Error::Plan("the download has no folder".into()))?;
-    fs::create_dir_all(dir).map_err(|e| Error::io("create download folder", dir, e))?;
-    if is_whole(to, size, sha256) {
+    if whole(to, size, sha256)? {
         return Ok(());
     }
+    space::need(dir, size)?;
+    fs::create_dir_all(dir).map_err(|e| Error::io("create download folder", dir, e))?;
     // A download of a setup that was killed may still be writing: never share a name with it. Finished leftovers go.
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.file_name().to_string_lossy().ends_with(".part") {
@@ -262,8 +285,20 @@ fn save(to: &Path, size: u64, sha256: &str, url: &str, keep_one: bool, allowed: 
     Ok(())
 }
 
-pub(crate) fn is_whole(p: &Path, size: u64, sha256: &str) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == size) && hash_file(p).is_ok_and(|h| h.0 == sha256)
+/// Is `p` the file with this size and hash? An error means it is there but cannot be read now (a scanner or another
+/// program holds it): that is not a damaged download, and it must not be deleted.
+pub(crate) fn whole(p: &Path, size: u64, sha256: &str) -> Result<bool> {
+    let in_use = || Error::Plan(format!("{} is in use or cannot be read right now. Close whatever uses it and try again.", p.display()));
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() && m.len() == size => hash_file(p).map(|h| h.0 == sha256).map_err(|_| in_use()),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(in_use()),
+    }
+}
+
+fn is_whole(p: &Path, size: u64, sha256: &str) -> bool {
+    whole(p, size, sha256).unwrap_or(false)
 }
 
 /// https, and a host GitHub serves releases from.

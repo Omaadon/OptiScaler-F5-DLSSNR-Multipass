@@ -382,7 +382,11 @@ function extrasSection(): Node[] {
         void screenStart().then(() => { view.scrollTop = top; document.getElementById(`pack-${p.id}`)?.focus({ preventScroll: true }); });
       }, !!p.blocked);
       box.querySelector("input")!.id = `pack-${p.id}`;
-      return p.blocked ? [box, readText(p.blocked, true)] : [box];
+      if (!p.blocked) return [box];
+      const why = readText(p.blocked, true);
+      why.id = `why-${p.id}`;
+      box.querySelector("input")!.setAttribute("aria-describedby", why.id);
+      return [box, why];
     }),
     ...(missing.length
       ? [
@@ -397,7 +401,7 @@ function extrasSection(): Node[] {
 async function downloadExtras(o: Offer, missing: Pack[]) {
   for (const [i, p] of missing.entries()) {
     const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), "setup");
-    if (error) return screenStart(error === "cancelled" ? "" : error);
+    if (error) return screenStart(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
     p.downloaded = true;
   }
   await screenStart();
@@ -504,6 +508,11 @@ async function drawStart(error: string) {
   if (!source) return screenNoRelease(detected, error);
   const src = source;
   const offer = src === "latest" || src === "nightly" ? offers[src]! : null;
+  if (offer?.packs.length && exePath) {
+    // what can be ticked and what is on this PC depends on the chosen game
+    const states = await invoke<{ id: string; blocked: string | null; downloaded: boolean }[]>("extras_status", { channel: offer.channel, exePath });
+    for (const p of offer.packs) Object.assign(p, states.find((s) => s.id === p.id));
+  }
   const sources: [Source, string][] = [
     ...(here ? [["folder", "The release this setup came in"] as [Source, string]] : []),
     ["latest", "Latest release (download)"],
@@ -526,10 +535,6 @@ async function drawStart(error: string) {
       if (err.code === "already_installed" && err.manifest_path) screenAlreadyInstalled(err.manifest_path);
       else {
         runtimes = null; // a damaged download is gone from the list
-        if (offer?.packs.length) {
-          const have = await invoke<string[]>("packs_downloaded", { channel: offer.channel }).catch(() => [] as string[]);
-          for (const p of offer.packs) p.downloaded = have.includes(p.id);
-        }
         await screenStart(err.message);
       }
     }

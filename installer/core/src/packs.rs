@@ -6,9 +6,10 @@ use crate::fetch::{self, Channel};
 use crate::log::AppDirs;
 use crate::mapping::{self, map_pack};
 use crate::package::{Package, StagedPack, StagedPackage};
-use crate::{paths, space};
+use crate::paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 
 pub const LIST: &str = "Optional-Packs.json";
 pub const MAX_LIST: u64 = 1 << 20;
@@ -118,9 +119,38 @@ pub struct PackOffer {
     pub downloaded: bool,
 }
 
+/// Why a pack cannot be ticked for this game: the card, or the folder it would go to is a link.
+pub fn why_not(p: &PackOffer, game_dir: Option<&Path>) -> Option<String> {
+    p.blocked.clone().or_else(|| {
+        let below = match p.kind {
+            Kind::Kernels => format!("OptiScaler/nr_kernels/{}/x", p.name),
+            Kind::Weights => "OptiScaler/nr_weights/x".to_string(),
+            Kind::Builtin => return None,
+        };
+        let link = paths::reparse_ancestor(game_dir?, &below)?;
+        Some(format!("\"{}\" in this game's folder is a link, and files are never written through it.", link))
+    })
+}
+
+/// What the page shows for a pack with this game chosen.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PackState {
+    pub id: String,
+    pub blocked: Option<String>,
+    pub downloaded: bool,
+}
+
+pub fn states(app: &AppDirs, channel: Channel, packs: &[PackOffer], game_dir: Option<&Path>) -> Vec<PackState> {
+    packs.iter().map(|p| PackState { id: p.id.clone(), blocked: why_not(p, game_dir), downloaded: fetch::have_pack(app, channel, p) }).collect()
+}
+
 /// Put a downloaded pack among the unpacked release files, so the install treats it like any other: listed, recorded,
 /// undone. A pack that holds anything it may not bring is refused as a whole.
 pub fn add_to_stage(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut StagedPackage) -> Result<()> {
+    stage_pack(app, channel, p, staged).map_err(|e| Error::Plan(format!("{} Untick {} to go on without it.", e, p.name)))
+}
+
+fn stage_pack(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut StagedPackage) -> Result<()> {
     if let Some(why) = &p.blocked {
         return Err(Error::Plan(format!("{} cannot be installed. {}", p.name, why)));
     }
@@ -130,7 +160,7 @@ pub fn add_to_stage(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut
         Kind::Builtin => return Err(Error::Plan(format!("{} is part of the release already.", p.name))),
     };
     let zip = fetch::pack_file(app, channel, p)?;
-    if !fetch::is_whole(&zip, p.size, &p.sha256) {
+    if !fetch::whole(&zip, p.size, &p.sha256)? {
         let _ = std::fs::remove_file(&zip);
         return Err(Error::Plan(format!("{} is not downloaded, or the download is damaged. Download it again.", p.name)));
     }
@@ -142,7 +172,6 @@ pub fn add_to_stage(app: &AppDirs, channel: Channel, p: &PackOffer, staged: &mut
     if files().next().is_none() {
         return Err(Error::Plan(format!("The pack {} is empty.", p.name)));
     }
-    space::need(&staged.root, files().map(|e| e.size).sum())?;
     let unpacked = pkg.stage(&staged.root.join(mapping::PACK_STAGE).join(&p.id), |_| true)?;
     staged.files.extend(unpacked.files.into_iter().map(|mut f| {
         f.zip_path = format!("{}{}/{}", mapping::PACK_SOURCE, p.id, f.zip_path);

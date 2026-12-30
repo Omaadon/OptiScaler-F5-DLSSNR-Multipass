@@ -64,7 +64,7 @@ pub fn series_of(name: &str) -> Option<u32> {
     let rest = name.to_ascii_uppercase();
     let digits: String = rest.split("GEFORCE RTX ").nth(1)?.chars().take_while(|c| c.is_ascii_digit()).collect();
     let n: u32 = digits.parse().ok()?;
-    let s = n / 100;
+    let s = if n == 2050 { 30 } else { n / 100 }; // the 2050 is an Ampere card, like the 30 series
     (digits.len() == 4 && [20, 30, 40, 50].contains(&s)).then_some(s)
 }
 

@@ -4,7 +4,7 @@ use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::{local_now, stamp_name};
 use crate::manifest::{Entry, BACKUP_DIR, MANIFEST_NAME};
 use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, PACK_SOURCE};
-use crate::package::StagedPackage;
+use crate::package::{StagedFile, StagedPackage};
 use crate::packs::Kind;
 use crate::{ini, paths};
 use serde::{Deserialize, Serialize};
@@ -214,11 +214,21 @@ impl Plan {
         for p in &staged.packs {
             if let Some(link) = pack_links.get(p.id.as_str()) {
                 let prefix = format!("{}{}/", PACK_SOURCE, p.id);
-                let what = if dests.iter().any(|d| d.1.starts_with(&prefix)) { format!("Part of {}", p.name) } else { p.name.clone() };
-                warnings.push(format!("{} is not installed: \"{}\" in the game folder is a junction or link, and files are never written through it.", what, link));
+                let what = if dests.iter().any(|d| d.1.starts_with(&prefix)) { "Only partly installed" } else { "Not installed" };
+                warnings.push(format!("{}: {}. \"{}\" in the game folder is a junction or link, and files are never written through it.", what, p.name, link));
             }
         }
-        dests.sort_by(|a, b| a.0.cmp(&b.0));
+        dests.sort_by_key(|d| d.0.to_ascii_lowercase());
+        // A kernel set's engine dll is the release's own where it has one: a pack's may be older.
+        let engines: Vec<(&str, &StagedFile)> = staged.files.iter().filter(|f| !f.zip_path.starts_with(PACK_SOURCE)).filter_map(|f| Some((engine_set(&f.zip_path)?, f))).collect();
+        let all_alike = engines.windows(2).all(|w| w[0].1.sha256 == w[1].1.sha256);
+        for d in dests.iter_mut().filter(|d| d.1.starts_with(PACK_SOURCE)) {
+            let Some(set) = engine_set(&d.0) else { continue };
+            let same_set = engines.iter().find(|e| e.0.eq_ignore_ascii_case(set));
+            if let Some((_, f)) = same_set.or_else(|| engines.first().filter(|_| all_alike)) {
+                (d.1, d.2, d.3) = (f.zip_path.clone(), f.sha256.clone(), f.size);
+            }
+        }
         for w in dests.windows(2) {
             if w[0].0.eq_ignore_ascii_case(&w[1].0) {
                 return Err(Error::Plan(format!("the release would put two files at {}", w[0].0)));
@@ -310,21 +320,43 @@ impl Plan {
     }
 }
 
-/// Is `dest` the set list of a kernel set the player added to by hand? Then ours would take their additions off the
-/// list: the set's folder has a `modelB` folder that nothing in this plan brings, and no pack brings the set.
+/// Is `dest` the set list of a kernel set the player added to by hand? Then ours could take their additions off the
+/// list: the set's folder holds something nothing in this plan brings, and no pack brings the set.
 fn hand_added_set(game_dir: &Path, dest: &str, dests: &[(String, String, String, u64)]) -> bool {
     let parts: Vec<&str> = dest.split('/').collect();
     let [a, b, set, file] = parts[..] else { return false };
     if !(a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt")) {
         return false;
     }
-    let dir = format!("OptiScaler/nr_kernels/{}/", set).to_ascii_lowercase();
-    let model_b = format!("{}modelb/", dir);
-    let brought = dests.iter().any(|d| {
-        let l = d.0.to_ascii_lowercase();
-        l.starts_with(&model_b) || (d.1.starts_with(PACK_SOURCE) && l.starts_with(&dir))
-    });
-    !brought && paths::join(game_dir, &format!("OptiScaler/nr_kernels/{}/modelB", set)).is_dir()
+    let dir = format!("OptiScaler/nr_kernels/{}", set);
+    let prefix = format!("{}/", dir).to_ascii_lowercase();
+    !dests.iter().any(|d| d.1.starts_with(PACK_SOURCE) && d.0.to_ascii_lowercase().starts_with(&prefix)) && holds_more(game_dir, &dir, dests)
+}
+
+/// Is there a file or folder below `rel` that nothing in the plan brings? Our own leftovers do not count.
+fn holds_more(game_dir: &Path, rel: &str, dests: &[(String, String, String, u64)]) -> bool {
+    fs::read_dir(paths::join(game_dir, rel)).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".f5part") || name.contains(".f5kept") || name.contains(".f5bak_") {
+            return false;
+        }
+        let child = format!("{}/{}", rel, name);
+        let lower = child.to_ascii_lowercase();
+        if fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir() && !paths::is_reparse(&m)) {
+            let below = format!("{}/", lower);
+            !dests.iter().any(|d| d.0.to_ascii_lowercase().starts_with(&below)) || holds_more(game_dir, &child, dests)
+        } else {
+            !dests.iter().any(|d| d.0.to_ascii_lowercase() == lower)
+        }
+    })
+}
+
+/// `<set>` of `OptiScaler/nr_kernels/<set>/nr_engine.dll`.
+fn engine_set(path: &str) -> Option<&str> {
+    let mut p = path.split('/');
+    let (a, b, set, file) = (p.next()?, p.next()?, p.next()?, p.next()?);
+    let is = a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("nr_engine.dll");
+    (is && p.next().is_none()).then_some(set)
 }
 
 /// `canonicalize` on Windows returns `\\?\C:\...`; keep paths in the form the player knows.

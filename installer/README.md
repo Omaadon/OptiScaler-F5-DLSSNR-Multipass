@@ -24,12 +24,13 @@ Step 1 of the setup shows which release it found ("Release: v0.1.42, the folder 
 comes from" can be changed to the latest release or the nightly build, which the setup downloads from our GitHub page,
 or to a release zip you already have. The setup goes online only when you pick a download, and checks the
 size and SHA-256 GitHub lists before it uses the file. Downloads stay in `%LOCALAPPDATA%\OptiScaler-F5\downloads`
-(about 200 MB per release or Neural Rendering file); you can delete that folder any time. The setup itself is never copied into a game.
+(about 200 MB per release or Neural Rendering file, and more for Extras); you can delete that folder any time. The setup itself is never copied into a game.
 
 With Latest or Nightly, step 2 also lists that release's **Extras**: more kernel sets for Neural Rendering and our
 model weights, each with its download and unpacked size. A set your card cannot run is greyed out with the reason.
 Kernel sets go to `OptiScaler\nr_kernels`, weights to `OptiScaler\nr_weights`; Remove takes them out again. The
-downloads stay in the folder below, one per channel and pack. Sets that need wilsjo2's nvfp4 files cannot be ticked
+downloads stay in the folder below, one per channel and pack; a pack is about 90 to 370 MB to download (up to 800 MB
+unpacked), so allow for that much on the drive with your user folder and again in the game. Sets that need wilsjo2's nvfp4 files cannot be ticked
 yet. A `set.txt` you added to by hand (its folder has a `modelB` folder we do not bring) is kept by default.
 
 "Kind of game" in step 2 picks a preset (DirectX 12, DirectX 11 and Vulkan, each with or without an upscaler in the
