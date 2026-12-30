@@ -45,9 +45,10 @@ TrustMaskDx12::~TrustMaskDx12()
         _heap->Release();
 }
 
-bool TrustMaskDx12::Init(ID3D12Device* device, bool inList)
+bool TrustMaskDx12::Init(ID3D12Device* device, bool inList, bool compact)
 {
     _inList = inList;
+    _compact = inList && compact;
     if (device == nullptr)
     {
         _error = "no device";
@@ -118,13 +119,16 @@ bool TrustMaskDx12::Init(ID3D12Device* device, bool inList)
     {
         const char* name;
         ID3D12PipelineState** target;
+        bool maskOnly = false;
     };
 
-    for (const Entry& entry : { Entry { "DepthProxy", &_depthProxy }, Entry { "ClearCounter", &_clearCounter },
-                                Entry { "Trust", &_trust }, Entry { "CopyFlow", &_copyFlow },
+    for (const Entry& entry : { Entry { "DepthProxy", &_depthProxy }, Entry { "ClearCounter", &_clearCounter, true },
+                                Entry { "Trust", &_trust, true }, Entry { "CopyFlow", &_copyFlow, true },
                                 Entry { "GuideDepth", &_guideDepthPso }, Entry { "GuideMotion", &_guideMotionPso },
                                 Entry { "Uncover", &_uncoverPso } })
     {
+        if (_compact && entry.maskOnly)
+            continue;
         const auto* code = Compile(entry.name, &_error);
 
         if (code == nullptr)
@@ -178,6 +182,9 @@ bool TrustMaskDx12::Init(ID3D12Device* device, bool inList)
         return false;
     }
 
+    // The shared descriptor table still binds u1, but only the mask writes it.
+    if (_compact)
+        return true;
     buffer.Flags = D3D12_RESOURCE_FLAG_NONE;
 
     for (auto& readback : _readback)
@@ -243,7 +250,7 @@ void TrustMaskDx12::ReleaseTextures()
 
 bool TrustMaskDx12::EnsureSize(ID3D12Device*, uint32_t width, uint32_t height)
 {
-    if (width == _width && height == _height && _mask[0].resource != nullptr)
+    if (width == _width && height == _height && _guideFlow.resource != nullptr)
         return true;
 
     // The textures are replaced; the owner has waited for the GPU as it does for any size change.
@@ -262,9 +269,9 @@ bool TrustMaskDx12::EnsureSize(ID3D12Device*, uint32_t width, uint32_t height)
 
     return CreateTexture(_depth[0], width, height, kDepthFormat, L"TrustMask_Depth0") &&
            CreateTexture(_depth[1], width, height, kDepthFormat, L"TrustMask_Depth1") &&
-           CreateTexture(_mask[0], width, height, kMaskFormat, L"TrustMask_Mask0") &&
-           CreateTexture(_mask[1], width, height, kMaskFormat, L"TrustMask_Mask1") &&
-           CreateTexture(_flowBefore, width, height, kFlowFormat, L"TrustMask_FlowBefore") &&
+           (_compact || (CreateTexture(_mask[0], width, height, kMaskFormat, L"TrustMask_Mask0") &&
+                         CreateTexture(_mask[1], width, height, kMaskFormat, L"TrustMask_Mask1") &&
+                         CreateTexture(_flowBefore, width, height, kFlowFormat, L"TrustMask_FlowBefore"))) &&
            CreateTexture(_guideFlow, width, height, kFlowFormat, L"TrustMask_GuideFlow");
 }
 
@@ -336,6 +343,8 @@ void TrustMaskDx12::Pass(ID3D12GraphicsCommandList* list, ID3D12PipelineState* p
     Transition(list, dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     // A pass that reads the counter's result next, or writes it again, sees the previous pass's writes.
+    if (_compact)
+        return;
     D3D12_RESOURCE_BARRIER uavBarrier {};
     uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     uavBarrier.UAV.pResource = _counter;
@@ -352,8 +361,8 @@ bool TrustMaskDx12::Prepare(UINT flowWidth, UINT flowHeight, UINT width, UINT he
 bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, UINT bank)
 {
     // in.depthCount == 0 is a frame without depth: the mask then rests on flow and luma alone.
-    if (_device == nullptr || _trust == nullptr || list == nullptr || in.flow == nullptr || in.lumaNow == nullptr ||
-        in.lumaBefore == nullptr || in.flowWidth == 0 || in.flowHeight == 0 ||
+    if (_device == nullptr || !_depthProxy || (!_compact && !_trust) || list == nullptr || in.flow == nullptr ||
+        in.lumaNow == nullptr || in.lumaBefore == nullptr || in.flowWidth == 0 || in.flowHeight == 0 ||
         (in.depthCount > 0 && in.depths[0] == nullptr))
         return false;
 
@@ -432,6 +441,7 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, 
     }
 
     // 2. the counter back to zero
+    if (!_compact)
     {
         ID3D12Resource* const srv[8] = { _flowBefore.resource, _flowBefore.resource, _flowBefore.resource,
                                          _flowBefore.resource, _flowBefore.resource, _flowBefore.resource,
@@ -442,6 +452,7 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, 
     }
 
     // 3. the mask
+    if (!_compact)
     {
         ID3D12Resource* const srv[8] = {
             in.flow,    _flowBefore.resource, _depth[write].resource,     _depth[_depthIndex].resource,
@@ -474,6 +485,7 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, 
     }
 
     // 4. this frame's flow, for the next frame's consistency check
+    if (!_compact)
     {
         ID3D12Resource* const srv[8] = { in.flow,
                                          _depth[write].resource,
@@ -485,14 +497,14 @@ bool TrustMaskDx12::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, 
         const DXGI_FORMAT formats[8] = { kFlowFormat, kDepthFormat, kDepthFormat, kDepthFormat,
                                          kDepthFormat, kDepthFormat, kDepthFormat };
         Pass(list, _copyFlow, srv, formats, _flowBefore, kFlowFormat, groupsX, groupsY, constants);
+        _maskIndex = maskWrite;
+        // The newest mask can be read by a pixel shader too (a menu preview).
+        Transition(list, _mask[_maskIndex],
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
     (void) depthIn;
     _depthIndex = write;
-    _maskIndex = maskWrite;
-
-    // The newest mask can be read by a pixel shader too (a menu preview).
-    Transition(list, _mask[_maskIndex], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     _haveHistory = true;
     _hadDepth = in.depthCount > 0;
     // After a Reset the other proxy is another scene's: not a frame before this one.

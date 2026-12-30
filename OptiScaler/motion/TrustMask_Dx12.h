@@ -34,7 +34,7 @@ class TrustMaskDx12
     TrustMaskDx12(const TrustMaskDx12&) = delete;
     TrustMaskDx12& operator=(const TrustMaskDx12&) = delete;
 
-    bool Init(ID3D12Device* device, bool inList = false);
+    bool Init(ID3D12Device* device, bool inList = false, bool compact = false);
 
     struct Inputs
     {
@@ -80,7 +80,7 @@ class TrustMaskDx12
             frame = 0;
     }
 
-    // R8_UNORM at the flow's size, NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE between Dispatches (a menu can show it).
+    // R8_UNORM at the flow's size, readable between dispatches. Null in compact mode.
     ID3D12Resource* Mask() const { return _mask[_maskIndex].resource; }
 
     // The share of pixels distrusted almost fully in a recent frame (a few frames old; -1 until there is one), and whether
@@ -158,6 +158,7 @@ class TrustMaskDx12
     ID3D12DescriptorHeap* _heap = nullptr;
     UINT _descriptorSize = 0;
     bool _inList = false;
+    bool _compact = false;
     UINT _heapCursor = 0;
 
     Tex _depth[2];  // a depth proxy at the flow's size: larger is farther

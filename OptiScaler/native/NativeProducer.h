@@ -132,7 +132,7 @@ class NativeProducer
     enum class InListMode
     {
         Full,
-        Compact
+        Compact // Only the matched levels and guides; the consumer does not read historyDistrust.
     };
     bool PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius,
                        InListMode mode = InListMode::Full);
@@ -162,7 +162,7 @@ class NativeProducer
     gputiming::Stats& GpuStats() { return _gpuStats; }
 
   private:
-    bool InitSteps(ID3D12Device* device, bool inList);
+    bool InitSteps(ID3D12Device* device, bool inList, bool compact = false);
     bool RecordSteps(ID3D12GraphicsCommandList* list, const FrameInput& sourceInput, const Options& options,
                      const ApplyFn& apply, UINT slot, Result& result, const OpticalFlowDx12::Region* region);
     ID3D12Resource* _listCuts = nullptr;

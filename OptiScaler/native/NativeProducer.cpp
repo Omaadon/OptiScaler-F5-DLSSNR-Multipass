@@ -58,7 +58,7 @@ bool NativeProducer::WaitFor(UINT64 value)
     return after != UINT64_MAX && after >= value;
 }
 
-bool NativeProducer::InitSteps(ID3D12Device* device, bool inList)
+bool NativeProducer::InitSteps(ID3D12Device* device, bool inList, bool compact)
 {
     _flow = std::make_unique<OpticalFlowDx12>();
     _trust = std::make_unique<TrustMaskDx12>();
@@ -71,7 +71,7 @@ bool NativeProducer::InitSteps(ID3D12Device* device, bool inList)
         return false;
     }
 
-    if (!_trust->Init(device, inList))
+    if (!_trust->Init(device, inList, compact))
     {
         _error = _trust->Error();
         _flow.reset();
@@ -181,9 +181,10 @@ bool NativeProducer::Init(ID3D12Device* device) { return InitSteps(device, false
 bool NativeProducer::PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius,
                                    InListMode mode)
 {
-    if (!device || Ready() || !InitSteps(device, true))
+    const bool compact = mode == InListMode::Compact;
+    if (!device || Ready() || !InitSteps(device, true, compact))
         return false;
-    if (!_flow->Prepare(width, height, finestLevel, smoothRadius, mode == InListMode::Compact) ||
+    if (!_flow->Prepare(width, height, finestLevel, smoothRadius, compact) ||
         !_trust->Prepare(_flow->FlowWidth(), _flow->FlowHeight(), width, height))
     {
         _error = "preparing the flow pyramid and guides";
@@ -236,8 +237,8 @@ NativeProducer::Result NativeProducer::RecordInList(ID3D12GraphicsCommandList* l
     options.apply = true;
     if (RecordSteps(list, input, options, apply, region.slot, result, &region))
         _pending[region.slot] = true;
-    if (!result.nativeRan)
-        result.stoppedAt = !result.flowValid ? "flow history" : !result.trustRan ? "trust" : "consumer";
+    if (!result.nativeRan && !result.stoppedAt)
+        result.stoppedAt = !result.flowValid ? "flow history" : "consumer";
     ++_frame;
     return result;
 }
@@ -601,9 +602,11 @@ bool NativeProducer::RecordSteps(ID3D12GraphicsCommandList* list, const FrameInp
         }
 
         GpuMarkers::Mark(list, L"F5Low: trust mask");
-        result.trustRan = _trust->Dispatch(list, in, slot);
+        nativeReady = _trust->Dispatch(list, in, slot);
+        result.trustRan = nativeReady && _trust->Mask();
+        if (region && !nativeReady)
+            result.stoppedAt = _trust->Mask() ? "trust" : "depth proxy";
         nativeInputs = in;
-        nativeReady = result.trustRan;
 
         // A hard cut seen by the trust mask's count, a few frames after it: the consumer's history is reset, unless the
         // flow's own flag already asked for that for this cut. With the flow's detector on, the flow and the mask carry
