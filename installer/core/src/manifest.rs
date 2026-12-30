@@ -225,11 +225,60 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        paths::retry(|| std::fs::rename(&tmp, path))
+        let old = path.with_extension(format!("tmp-f5setup-{}-{}-old", std::process::id(), n));
+        paths::retry(|| std::fs::rename(&tmp, path)).or_else(|e| replace_held(&tmp, path, &old, e))
     })();
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::io("write", path, e));
     }
     Ok(())
+}
+
+/// Windows can refuse to overwrite a file while something in the system still holds it, for far longer than a retry
+/// waits (seen with OptiScaler.ini: a handle of the System process, as a virus scanner's driver would have). Such a
+/// file can still be renamed, so the old one steps aside first and comes back if the new one cannot take its place.
+/// A read-only file, or a folder, is refused as before.
+fn replace_held(tmp: &Path, path: &Path, old: &Path, why: std::io::Error) -> std::io::Result<()> {
+    let plain = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !paths::is_reparse(&m) && !m.permissions().readonly());
+    if why.kind() != std::io::ErrorKind::PermissionDenied || !plain || std::fs::rename(path, old).is_err() {
+        return Err(why);
+    }
+    if let Err(e) = paths::retry(|| std::fs::rename(tmp, path)) {
+        let _ = paths::retry(|| std::fs::rename(old, path));
+        return Err(e);
+    }
+    let _ = paths::retry(|| std::fs::remove_file(old));
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod held_tests {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+
+    /// A file loaded as an image cannot be overwritten, only renamed: the same refusal as the one in the field.
+    #[test]
+    fn a_file_that_cannot_be_overwritten_is_still_replaced() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *const u8, flags: u32) -> *mut u8;
+            fn FreeLibrary(module: *mut u8) -> i32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("OptiScaler.ini");
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&windows).join("System32").join("version.dll"), &target).unwrap();
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a valid, terminated path; the module is freed below and never called into.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null(), 0x20) }; // as an image, not run
+        assert!(!module.is_null());
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"x").unwrap();
+        assert!(std::fs::rename(&other, &target).is_err(), "the fixture no longer refuses a plain overwrite");
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        // SAFETY: the handle from above, freed once.
+        unsafe { FreeLibrary(module) };
+    }
 }
