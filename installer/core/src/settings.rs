@@ -14,7 +14,7 @@ use crate::log::{AppDirs, Logger};
 use crate::manifest::{write_atomic, Entry, Manifest, BACKUP_DIR};
 use crate::plan::{free_stamp, IniSetting};
 use crate::rules::{self, Preset, Setting};
-use crate::{ini, mapping, paths, registry, release};
+use crate::{ini, mapping, paths, registry, release, runtime, sets};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -295,11 +295,13 @@ fn work(manifest_path: &Path, app: &AppDirs, beside: Option<&Path>, req: &Reques
                     b
                 }
             };
+            let mut offered = None;
             for v in values {
                 if ini::get_value(&t, &v.section, &v.key).as_deref() == Some(v.value.as_str()) {
                     continue;
                 }
-                let rule = rules::configure().groups.iter().flat_map(|g| g.settings.iter()).find(|s| s.section == v.section && s.key == v.key);
+                let offered: &rules::Configure = offered.get_or_insert_with(|| configure_for(&game_dir, runtime::gpu_series()));
+                let rule = offered.groups.iter().flat_map(|g| g.settings.iter()).find(|s| s.section == v.section && s.key == v.key);
                 if !rule.map_or(false, |r| r.choices.iter().any(|c| c.0 == v.value)) {
                     return Err(Error::Plan(format!("[{}] {} = {} is not one of the choices", v.section, v.key, v.value)));
                 }
@@ -372,6 +374,67 @@ fn work(manifest_path: &Path, app: &AppDirs, beside: Option<&Path>, req: &Reques
 /// What `req` would change. Nothing on disk is touched. `beside` is the release folder the setup is in, if any.
 pub fn preview(manifest_path: &Path, app: &AppDirs, beside: Option<&Path>, req: &Request) -> Result<Preview> {
     Ok(work(manifest_path, app, beside, req)?.preview)
+}
+
+/// configure.json for this game and card: the two Neural Rendering settings also offer what is in the game folder.
+pub fn configure_for(game_dir: &Path, card: Option<u32>) -> rules::Configure {
+    let mut c = rules::configure().clone();
+    for s in c.groups.iter_mut().flat_map(|g| g.settings.iter_mut()) {
+        let names = match (s.section.as_str(), s.key.as_str()) {
+            ("DlssNr", "KernelSet") => usable_sets(game_dir, card),
+            ("DlssNr", "WeightsSetB") => weights_b(game_dir),
+            _ => continue,
+        };
+        s.choices.extend(names.into_iter().map(|n| (n.clone(), n)));
+    }
+    c
+}
+
+/// The folders in `dir` whose name can stand in the ini as a set's name, sorted.
+fn set_folders(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.len() <= 64 && paths::check_file_name(n).is_ok() && !n.eq_ignore_ascii_case("auto") && !n.eq_ignore_ascii_case("base"))
+        .collect();
+    names.sort_by_key(|n| n.to_ascii_lowercase());
+    names
+}
+
+/// Kernel sets this card can run and whose files are all there (size only; the game checks the rest).
+fn usable_sets(game_dir: &Path, card: Option<u32>) -> Vec<String> {
+    let kernels = game_dir.join("OptiScaler").join("nr_kernels");
+    set_folders(&kernels)
+        .into_iter()
+        .filter(|name| {
+            let Some(list) = sets::read(game_dir, name) else { return false };
+            let set_dir = kernels.join(name);
+            let files_dir = if list.from_nvfp4() { game_dir.join("OptiScaler").join("nvfp4") } else { set_dir.clone() };
+            let there = |dir: &Path, f: &(String, u64)| fs::metadata(paths::join(dir, &f.0)).is_ok_and(|m| m.is_file() && m.len() == f.1);
+            list.runs_on(card)
+                && set_dir.join(&list.dll).is_file()
+                && list.files.iter().all(|f| there(&files_dir, f))
+                && list.own.iter().all(|f| there(&set_dir, f))
+        })
+        .collect()
+}
+
+/// Weights folders that have weights for Preset B.
+fn weights_b(game_dir: &Path) -> Vec<String> {
+    let weights = game_dir.join("OptiScaler").join("nr_weights");
+    set_folders(&weights)
+        .into_iter()
+        .filter(|name| {
+            fs::read_dir(weights.join(name))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().to_ascii_uppercase().starts_with("WEIGHTS_CC_SMALL_"))
+        })
+        .collect()
 }
 
 /// The file name and the values of the Configure settings in this game's ini now ("" = not in the file), in the

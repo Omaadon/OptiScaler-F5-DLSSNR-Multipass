@@ -68,8 +68,21 @@ pub fn series_of(name: &str) -> Option<u32> {
     (digits.len() == 4 && [20, 30, 40, 50].contains(&s)).then_some(s)
 }
 
+/// Tests say which card there is.
+#[doc(hidden)]
+pub mod stub {
+    use std::cell::Cell;
+    thread_local! { pub(super) static CARD: Cell<Option<Option<u32>>> = const { Cell::new(None) }; }
+    pub fn set(card: Option<Option<u32>>) {
+        CARD.with(|c| c.set(card));
+    }
+}
+
 /// The newest GeForce RTX generation in this PC.
 pub fn gpu_series() -> Option<u32> {
+    if let Some(card) = stub::CARD.with(|c| c.get()) {
+        return card;
+    }
     // The driver list also has cards that were taken out, so it is only asked when no RTX card drives a screen
     // (many laptops).
     adapters().iter().filter_map(|n| series_of(n)).max().or_else(installed_series)

@@ -5,12 +5,18 @@
         "choices": [["auto", "Default"], ["true", "On"], ["false", "Off"]] },
       { "section": "FrameGen", "key": "FGInput", "name": "Input", "help": "Where frame generation gets its data. Upscaler is the usual choice. The others need the game to have that frame generation itself: FSR only in DirectX 12 games, DLSS not in DirectX 11 games.",
         "choices": [["auto", "Default (none)"], ["nofg", "None"], ["upscaler", "Upscaler"], ["dlssg", "Game's DLSS frame generation"], ["nvngxfg", "Game's DLSS frame generation, through Nvngx"], ["fsrfg", "Game's FSR frame generation"], ["fsrfg30", "Game's FSR 3.0 frame generation"]] },
-      { "section": "FrameGen", "key": "FGOutput", "name": "Output", "help": "What makes the extra frames. F5Low needs an NVIDIA card. DLSS needs NVIDIA's Streamline files in OptiScaler\\streamline, which are not in the release. Not used with the Nvngx input.",
+      { "section": "FrameGen", "key": "FGOutput", "name": "Output", "help": "What makes the extra frames. F5Low needs an NVIDIA card. DLSS uses NVIDIA's Streamline files in OptiScaler\\streamline, which come with the release. Not used with the Nvngx input.",
         "choices": [["auto", "Default (none)"], ["nofg", "None"], ["fsrfg", "FSR"], ["xefg", "XeFG"], ["dlssg", "DLSS"], ["f5low", "F5Low"]] },
       { "section": "F5Low", "key": "FrameGenerator", "name": "F5Low generator", "help": "Used only when the output is F5Low. DLSS needs the same Streamline files as above.",
         "choices": [["auto", "Default (XeFG on tensor cores)"], ["xefg_tensor", "XeFG on tensor cores"], ["dlssg", "DLSS"], ["intel", "XeFG, Intel library"]] },
       { "section": "FrameGen", "key": "External", "name": "Leave frame generation to the game or another mod", "help": "On switches OptiScaler-F5's own frame generation off.",
         "choices": [["false", "Off"], ["true", "On"]] }
+    ] },
+    { "name": "Neural Rendering kernels and weights", "settings": [
+      { "section": "DlssNr", "key": "KernelSet", "name": "Kernel set", "help": "Kernel sets in the game that suit this PC's graphics card. Add them with Extras.",
+        "choices": [["auto", "Default (the DLL's own)"]] },
+      { "section": "DlssNr", "key": "WeightsSetB", "name": "Weights for Preset B", "help": "Model weights in the game. Used by passes on Preset B or Default.",
+        "choices": [["auto", "Default (the DLL's own)"]] }
     ] },
     { "name": "Plugins", "settings": [
       { "section": "Plugins", "key": "LoadAsiPlugins", "name": "Load .asi plugins", "help": "Loads the .asi files in OptiScaler\\plugins.",
