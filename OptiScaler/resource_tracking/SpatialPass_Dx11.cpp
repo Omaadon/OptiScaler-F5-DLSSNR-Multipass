@@ -7,6 +7,7 @@
 #include <d3dx/d3dx12.h>
 #include <detours/detours.h>
 #include <dlssnr/DlssNrFeature_Dx12.h>
+#include <format>
 #include <hooks/ListHooks.h>
 #include <misc/IdentifyGpu.h>
 #include <native/DepthCopyDx11.h>
@@ -14,6 +15,8 @@
 #include <native/Fsr1Signature.h>
 #include <native/ScaledUpscaler.h>
 #include <native/SharedFrame.h>
+#include <string>
+#include <string_view>
 #include <upscalers/IFeature_Dx12.h>
 #include <with_dx12/with_dx12.h>
 #include <utility>
@@ -82,16 +85,30 @@ bool Full(const D3D11_VIEWPORT& view, Size size)
     return !view.TopLeftX && !view.TopLeftY && view.Width == size.w && view.Height == size.h;
 }
 
-bool Surface(ID3D11View* view, ComPtr<Texture>& texture, Size& size)
+struct Refusal
+{
+    const char* reason = nullptr; // The menu keeps the literal, not the log details.
+    std::string details;
+};
+
+Refusal Surface(const char* role, ID3D11View* view, ComPtr<Texture>& texture, Size& size)
 {
     ComPtr<ID3D11Resource> resource;
     view->GetResource(&resource);
     if (!resource || FAILED(resource.As(&texture)))
-        return false;
+        return { "EASU resource is not a 2D texture", std::format(" ({})", role) };
     D3D11_TEXTURE2D_DESC desc {};
     texture->GetDesc(&desc);
     size = { desc.Width, desc.Height };
-    return desc.MipLevels == 1 && desc.ArraySize == 1 && desc.SampleDesc.Count == 1 && desc.Format == fp16;
+    if (desc.MipLevels != 1)
+        return { "EASU texture has multiple mips", std::format(" ({} mips={})", role, desc.MipLevels) };
+    if (desc.ArraySize != 1)
+        return { "EASU texture is an array", std::format(" ({} slices={})", role, desc.ArraySize) };
+    if (desc.SampleDesc.Count != 1)
+        return { "EASU texture is multisampled", std::format(" ({} samples={})", role, desc.SampleDesc.Count) };
+    if (desc.Format != fp16)
+        return { "EASU texture is not FP16", std::format(" ({} format={})", role, UINT(desc.Format)) };
+    return {};
 }
 
 struct Pass
@@ -101,7 +118,7 @@ struct Pass
     ComPtr<ID3D11Buffer> constants;
     UINT first = 0, count = 0, bytes = 0;
 
-    bool Resolve(ID3D11DeviceContext4* context, Binding binding, Size display)
+    Refusal Resolve(ID3D11DeviceContext4* context, Binding binding, Size display)
     {
         ComPtr<ID3D11ShaderResourceView> source;
         context->PSGetShaderResources(binding.srv, 1, &source);
@@ -111,28 +128,55 @@ struct Pass
         context->OMGetRenderTargets(UINT(std::size(bound)), bound, &depth);
         for (size_t i = 0; i < std::size(bound); ++i)
             views[i].Attach(bound[i]);
-        if (!source || !views[0] || depth ||
-            std::any_of(views + 1, std::end(views), [](auto& v) { return v != nullptr; }))
-            return false;
+        if (!source)
+            return { "EASU input SRV missing", std::format(" (t{})", binding.srv) };
+        if (!views[0])
+            return { "EASU RTV 0 missing" };
+        if (depth)
+            return { "EASU depth view bound" };
+        if (std::any_of(views + 1, std::end(views), [](auto& v) { return v != nullptr; }))
+            return { "EASU has additional render targets" };
         D3D11_SHADER_RESOURCE_VIEW_DESC srv {};
         D3D11_RENDER_TARGET_VIEW_DESC rtv {};
         source->GetDesc(&srv);
         views[0]->GetDesc(&rtv);
-        if (srv.Format != fp16 || srv.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || srv.Texture2D.MostDetailedMip ||
-            rtv.Format != fp16 || rtv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || rtv.Texture2D.MipSlice ||
-            !Surface(source.Get(), color, input) || !Surface(views[0].Get(), target, output) || output != display ||
-            input.w >= output.w || input.h >= output.h || output.w > 3 * input.w || output.h > 3 * input.h ||
-            std::abs(double(output.w) * input.h / input.w - output.h) > 1.0)
-            return false;
+        if (srv.Format != fp16)
+            return { "EASU SRV is not FP16", std::format(" (format={})", UINT(srv.Format)) };
+        if (srv.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+            return { "EASU SRV is not 2D", std::format(" (dimension={})", UINT(srv.ViewDimension)) };
+        if (srv.Texture2D.MostDetailedMip)
+            return { "EASU SRV does not start at mip 0", std::format(" (mip={})", srv.Texture2D.MostDetailedMip) };
+        if (rtv.Format != fp16)
+            return { "EASU RTV is not FP16", std::format(" (format={})", UINT(rtv.Format)) };
+        if (rtv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D)
+            return { "EASU RTV is not 2D", std::format(" (dimension={})", UINT(rtv.ViewDimension)) };
+        if (rtv.Texture2D.MipSlice)
+            return { "EASU RTV does not use mip 0", std::format(" (mip={})", rtv.Texture2D.MipSlice) };
+        if (auto failure = Surface("input", source.Get(), color, input); failure.reason)
+            return failure;
+        if (auto failure = Surface("output", views[0].Get(), target, output); failure.reason)
+            return failure;
+        if (output != display)
+            return { "EASU output does not match the display",
+                     std::format(" ({}x{} vs {}x{})", output.w, output.h, display.w, display.h) };
+        // Constants::Check verifies full coverage at admission; the game can round the two axes independently.
+        if (input.w >= output.w || input.h >= output.h || output.w > 3 * input.w || output.h > 3 * input.h)
+            return { "EASU scale outside (1x, 3x]",
+                     std::format(" ({}x{} -> {}x{})", input.w, input.h, output.w, output.h) };
 
         UINT n = 1;
         D3D11_VIEWPORT viewport {};
         context->RSGetViewports(&n, &viewport);
         D3D11_PRIMITIVE_TOPOLOGY topology {};
         context->IAGetPrimitiveTopology(&topology);
-        if (n != 1 || !Full(viewport, output) ||
-            (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))
-            return false;
+        if (n != 1)
+            return { "EASU requires one viewport", std::format(" (count={})", n) };
+        if (!Full(viewport, output))
+            return { "EASU viewport does not cover the full output",
+                     std::format(" ({}x{} at {},{} for {}x{})", viewport.Width, viewport.Height, viewport.TopLeftX,
+                                 viewport.TopLeftY, output.w, output.h) };
+        if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)
+            return { "EASU requires a triangle list or strip", std::format(" (topology={})", UINT(topology)) };
         ComPtr<ID3D11RasterizerState> raster;
         context->RSGetState(&raster);
         if (raster)
@@ -143,37 +187,45 @@ struct Pass
             {
                 D3D11_RECT rect {};
                 context->RSGetScissorRects(&n, &rect);
-                if (n != 1 || rect.left > 0 || rect.top > 0 || rect.right < LONG(output.w) ||
-                    rect.bottom < LONG(output.h))
-                    return false;
+                if (n != 1)
+                    return { "EASU requires one scissor rectangle", std::format(" (count={})", n) };
+                if (rect.left > 0 || rect.top > 0 || rect.right < LONG(output.w) || rect.bottom < LONG(output.h))
+                    return { "EASU scissor clips the output",
+                             std::format(" ({},{},{},{} for {}x{})", rect.left, rect.top, rect.right, rect.bottom,
+                                         output.w, output.h) };
             }
         }
         ComPtr<ID3D11BlendState> blend;
         UINT mask = 0;
         context->OMGetBlendState(&blend, nullptr, &mask);
         if (!(mask & 1))
-            return false;
+            return { "EASU sample 0 masked out", std::format(" (mask=0x{:X})", mask) };
         if (blend)
         {
             D3D11_BLEND_DESC desc {};
             blend->GetDesc(&desc);
-            if (desc.RenderTarget[0].BlendEnable ||
-                desc.RenderTarget[0].RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL)
-                return false;
+            if (desc.RenderTarget[0].BlendEnable)
+                return { "EASU blending enabled" };
+            if (desc.RenderTarget[0].RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL)
+                return { "EASU color writes masked",
+                         std::format(" (mask=0x{:X})", desc.RenderTarget[0].RenderTargetWriteMask) };
         }
         ComPtr<ID3D11Predicate> predicate;
         BOOL condition = FALSE;
         context->GetPredication(&predicate, &condition);
         if (predicate)
-            return false;
+            return { "EASU draw is predicated" };
 
         context->PSGetConstantBuffers1(binding.cb, 1, &constants, &first, &count);
         if (!constants)
-            return false;
+            return { "EASU constant buffer missing", std::format(" (b{})", binding.cb) };
         D3D11_BUFFER_DESC desc {};
         constants->GetDesc(&desc);
         bytes = desc.ByteWidth;
-        return count >= 4 && first < bytes / 16 && bytes / 16 - first >= 4;
+        if (count < 4 || first >= bytes / 16 || bytes / 16 - first < 4)
+            return { "EASU constant range lacks four vectors",
+                     std::format(" (b{} range={}:{} bytes={})", binding.cb, first, count, bytes) };
+        return {};
     }
 };
 
@@ -522,11 +574,11 @@ struct Session
     UINT seen = 0, recoveryPasses = 0, ambiguous = 0;
     bool recovering = false, resizing = false, reset = true, stopped = false;
 
-    void Stop(const char* reason)
+    void Stop(const char* reason, std::string_view details = {})
     {
         if (!stopped)
-            LOG_WARN("FSR1 (D3D11): stopped: {}. Replaced {}, original in steady state {}, pipeline busy {}", reason,
-                     replaced, originals, busy);
+            LOG_WARN("FSR1 (D3D11): stopped: {}{}. Replaced {}, original in steady state {}, pipeline busy {}", reason,
+                     details, replaced, originals, busy);
         status = reason;
         stopped = true;
     }
@@ -534,15 +586,15 @@ struct Session
     bool Draw(Shader* shader, Binding binding)
     {
         Pass pass;
-        if (!pass.Resolve(context.Get(), binding, display))
+        if (auto failure = pass.Resolve(context.Get(), binding, display); failure.reason)
         {
             if (bridge.ready)
             {
                 ++originals;
-                Stop("EASU draw no longer matches the full FP16 pass");
+                Stop(failure.reason, failure.details);
             }
             else
-                status = "Waiting for a full-screen FP16 EASU draw";
+                status = failure.reason;
             return false;
         }
         const bool duplicate = seen && !recovering;
