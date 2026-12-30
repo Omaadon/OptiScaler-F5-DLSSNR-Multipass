@@ -13,7 +13,7 @@ type Entry =
 type Skipped = { path: string; reason: string };
 type Existing = { path: string; choice: "replace" | "keep"; sha256: string; is_proxy: boolean };
 type Plan = { existing: Existing[]; warnings: string[]; game_dir: string; exe: string; proxy_name: string; release: string; entries: Entry[]; not_installed: Skipped[]; left_out: Skipped[] };
-type Install = { exe_path: string; game_dir: string; manifest_path: string; release: string; proxy_name: string; installed_at: string; preset?: string; state?: "complete" | "unfinished" | "unreadable" | "gone" };
+type Install = { exe_path: string; game_dir: string; manifest_path: string; release: string; proxy_name: string; installed_at: string; preset?: string; state?: "complete" | "unfinished" | "half_updated" | "unreadable" | "gone" };
 type FileCheck = { path: string; state: "unchanged" | "modified" | "missing" | "blocked" };
 type Preview = { unfinished: boolean; game_running: boolean; foreign: string[]; manifest_path: string; release: string; files: FileCheck[]; backups: { path: string; backup_path: string; present: boolean }[]; needs_decision: string[] };
 type Report = { deleted: string[]; restored: string[]; kept: string[]; already_gone: string[]; dirs_removed: string[]; notes: string[]; failed: string[] };
@@ -35,6 +35,9 @@ type Runtime = { id: string; name: string; about: string; kind: "original" | "mo
 type RuntimeInfo = { items: Runtime[]; card: string | null; recommended: string | null };
 type RuntimeNow = { present: boolean; ours: boolean; id: string | null; elsewhere: boolean };
 type Progress = { done: number; total: number; tag: string; path: string };
+type Line2 = { path: string; why: string };
+type UpdateCheck = { installed: string; same: boolean; older: boolean | null };
+type UpdatePreview = { from: string; to: string; older: boolean | null; update: string[]; add: string[]; delete: string[]; restore: string[]; backup: Line2[]; missing: string[]; stays: Line2[]; existing: Existing[]; left_out: Skipped[]; warnings: string[]; up_to_date: boolean; game_running: boolean; token: string };
 
 const view = document.getElementById("view")!;
 const bottom = document.getElementById("bottom")!;
@@ -228,7 +231,7 @@ function progressScreen(title: string, step: number | null, total: number): { fi
     [...(step !== null ? [stepStrip(step, step)] : []), bar(title), h("div", { class: "reactor" }, track, num), live],
     [],
   );
-  const tagColor: Record<string, string> = { ADD: "ok", BACKUP: "warn", INI: "accent", DELETE: "orange", RESTORE: "ok", KEEP: "accent", GONE: "dim", FAILED: "error" };
+  const tagColor: Record<string, string> = { COPY: "dim", UPDATE: "accent", ADD: "ok", BACKUP: "warn", INI: "accent", DELETE: "orange", RESTORE: "ok", KEEP: "accent", GONE: "dim", FAILED: "error" };
   onProgress = (p) => {
     const t = p.total || total;
     fill.style.width = `${Math.min(100, (p.done / t) * 100)}%`;
@@ -812,7 +815,7 @@ function screenDone(title: string, lines: Node[], key = "", err = "") {
 }
 
 // ---------- screen 4: installed games ----------
-const STATES = { complete: ["ok", "Complete"], unfinished: ["warn", "Unfinished"], unreadable: ["error", "Unreadable"], gone: ["dim", "Folder is gone"] };
+const STATES = { complete: ["ok", "Complete"], half_updated: ["warn", "Update stopped half-way"], unfinished: ["warn", "Unfinished"], unreadable: ["error", "Unreadable"], gone: ["dim", "Folder is gone"] };
 async function screenInstalled() {
   let list: Install[] = [];
   let error = "";
@@ -823,6 +826,7 @@ async function screenInstalled() {
       h("td", {}, h("span", { class: `tag t-${STATES[i.state ?? "complete"][0]}` }, STATES[i.state ?? "complete"][1])),
       h("td", { class: "path" }, `${i.release} as ${i.proxy_name}`),
       h("td", {}, h("div", { class: "acts" },
+        ...(i.state === "complete" || i.state === "half_updated" ? [btn("Update...", "small", () => void screenUpdate(i))] : []),
         ...(i.state !== "complete" ? [] : [
           btn("Configure...", "small", () => void screenConfigure(i)),
           btn("Reset to preset...", "small", () => void screenPreset(i)),
@@ -842,6 +846,7 @@ async function screenInstalled() {
         ? h("div", { class: "panel" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Game"), h("th", {}, "State"), h("th", {}, "Release"), h("th", {}))), h("tbody", {}, ...rows)))
         : readText("No game has been set up with this app yet."),
       ...(list.some((i) => i.state === "unfinished") ? [readText("Unfinished: a setup, change or removal was interrupted. Remove puts that game folder back as it was.", true)] : []),
+      ...(list.some((i) => i.state === "half_updated") ? [readText("Update stopped half-way: press Update to put the game right and try again, or Remove to take OptiScaler-F5 out. Do not start the game before that.", true)] : []),
       ...(list.some((i) => i.state === "unreadable") ? [readText("Unreadable: the install record in the game folder is damaged or cannot be opened. Remove shows the reason.", true)] : []),
       ...(list.some((i) => i.state === "gone") ? [readText("Folder is gone: the game was deleted or moved, or its drive is not connected. Forget only takes it off this list.", true)] : []),
     ],
@@ -965,7 +970,11 @@ async function screenSettingsPreview(i: Install, title: string, action: string, 
 
 async function screenRemove(i: Install) {
   let prev: Preview;
-  try { prev = await working(() => invoke<Preview>("remove_check", { manifestPath: i.manifest_path })); }
+  try {
+    // a half-done update is put right first, so the list below is about one version
+    await working(() => invoke<boolean>("recover_update", { manifestPath: i.manifest_path }));
+    prev = await working(() => invoke<Preview>("remove_check", { manifestPath: i.manifest_path }));
+  }
   catch (e) { show([bar("Remove"), errorPanel(asErr(e).message)], [btn("Back", "", () => void screenInstalled())], "installed"); return; }
   const decisions: Record<string, "keep" | "delete"> = {};
   const unchanged = prev.files.filter((f) => f.state === "unchanged").length;
@@ -1023,6 +1032,155 @@ function screenRemoved(r: Report) {
   if (r.kept.length) nodes.push(callout("Kept", "accent", n(r.kept.length, "changed file") + " kept."));
   for (const note of r.notes) nodes.push(callout(bad ? "Problem" : "Note", bad ? "error" : "warn", note));
   show(nodes, [btn("Open log", "", () => void invoke("open_log")), btn("Installed games", "primary", () => void screenInstalled())], "installed");
+}
+
+// ---------- screen 6: update an installed game ----------
+function updateError(i: Install, e: unknown, retry: () => void) {
+  show([bar("Update"), h("p", { class: "path" }, i.exe_path), errorPanel(asErr(e).message)], [btn("Back", "", () => void screenInstalled()), btn("Try again", "primary", retry)], "installed");
+}
+
+/** Choose where the new release comes from, look it up, download it. */
+async function screenUpdate(i: Install, channel: Channel = "latest", error = "") {
+  const sel = h("select", { id: "update-from" }, h("option", { value: "latest" }, "Latest release"), h("option", { value: "nightly" }, "Nightly build")) as HTMLSelectElement;
+  sel.value = channel;
+  sel.onchange = () => void screenUpdate(i, sel.value as Channel);
+  const head: Node[] = [
+    ...(error ? [errorPanel(error)] : []),
+    bar("Update"),
+    h("p", { class: "path" }, i.exe_path),
+    readText(`In the game now: ${i.release}, set up ${i.installed_at.slice(0, 10)}. Your OptiScaler.ini, the file name ${i.proxy_name}, the Neural Rendering file and your own files stay as they are.`),
+    h("label", { class: "field-label", for: "update-from" }, "Update to"),
+    h("div", { class: "row" }, sel),
+    ...(channel === "nightly" ? [readText("Built every night from the newest changes. It has had less testing than a release.", true)] : []),
+  ];
+  const back = btn("Back", "", () => void screenInstalled());
+  let offer = offers[channel];
+  let check: UpdateCheck;
+  try {
+    if (!offer) {
+      show([...head, readText("Asking GitHub for the newest release.")], [], "installed");
+      const stop = btn("Cancel", "", () => { stop.disabled = true; void invoke("cancel_download"); });
+      offer = await working(() => {
+        bottom.replaceChildren(stop);
+        return invoke<Offer>("look_up_release", { channel });
+      });
+      offers[channel] = offer;
+    }
+    check = await invoke<UpdateCheck>("update_check", { manifestPath: i.manifest_path, channel });
+  } catch (e) {
+    const err = asErr(e);
+    delete offers[channel];
+    show([...head, ...(err.code === "cancelled" ? [] : [errorPanel(err.message)])], [back, btn("Check again", "primary", () => void screenUpdate(i, channel))], "installed");
+    return;
+  }
+  const o = offer;
+  // the same release, and not on this PC: nothing to compare the game's files with, and nothing to fetch
+  const upToDate = check.same && !o.file;
+  const download = async () => {
+    const failed = await downloading(o.name, o.size, async () => { o.file = await invoke<string>("download_release", { channel }); }, "installed");
+    await screenUpdate(i, channel, failed === "cancelled" ? "" : failed);
+  };
+  const next = !o.file && !upToDate
+    ? btn(`Download (${mb(o.size)})`, "primary", () => void download())
+    : btn("Show what will change", "primary", () => void screenUpdatePlan(i, channel));
+  show(
+    [
+      ...head,
+      h("div", { class: "row" }, h("div", { class: "path" }, `${o.name}   ${o.date}   ${mb(o.size)}`), btn("Check again", "", () => { delete offers[channel]; void screenUpdate(i, channel); })),
+      ...(upToDate
+        ? [statusOk("Up to date: the game has this release already.")]
+        : [
+            ...(check.older ? [statusWarn(`This is older than the one in the game (${check.installed}).`)] : []),
+            ...(check.older === null && !check.same ? [readText(`The setup cannot tell from the names whether this is newer or older than ${check.installed}.`, true)] : []),
+            o.file ? statusOk("Downloaded and checked") : readText(`From ${o.url}`, true),
+          ]),
+    ],
+    upToDate ? [back] : [back, next],
+    "installed",
+  );
+}
+
+async function screenUpdatePlan(i: Install, channel: Channel) {
+  show([bar("Checking"), h("p", { class: "path" }, i.exe_path), readText("Opening the release and checking the game folder. This can take a few seconds.")], [], "installed");
+  try {
+    const p = await working(() => invoke<UpdatePreview>("prepare_update", { manifestPath: i.manifest_path, channel }));
+    drawUpdatePlan(i, channel, p);
+  } catch (e) {
+    updateError(i, e, () => void screenUpdatePlan(i, channel));
+  }
+}
+
+function drawUpdatePlan(i: Install, channel: Channel, p: UpdatePreview) {
+  const back = btn("Back", "", async () => { await invoke("cancel_prepared"); await screenUpdate(i, channel); });
+  const choose = async (next: Record<string, "replace" | "keep">) => {
+    const top = view.scrollTop;
+    const label = document.activeElement?.getAttribute("aria-label") ?? "";
+    try {
+      const q = await working(() => invoke<UpdatePreview>("replan_update", { choices: next }));
+      drawUpdatePlan(i, channel, q);
+      view.scrollTop = top;
+      Array.from(view.querySelectorAll<HTMLElement>("select")).find((e) => e.getAttribute("aria-label") === label)?.focus({ preventScroll: true });
+    } catch (e) {
+      updateError(i, e, () => void screenUpdatePlan(i, channel));
+    }
+  };
+  const nodes: Node[] = [bar("Update"), h("p", { class: "path" }, i.exe_path), readText(`${p.from} to ${p.to}`)];
+  if (p.game_running) nodes.push(errorPanel("The game is running. Close it, then press Check again.", "Game running"));
+  if (p.older) nodes.push(statusWarn("This goes back to an older release."));
+  nodes.push(...p.warnings.map(statusWarn));
+  nodes.push(statusOk(p.up_to_date ? "Up to date: nothing would change." : "Nothing changed yet"));
+  const added = p.add.filter((f) => !p.missing.includes(f));
+  const lines: Line[] = [
+    ...groupLines(p.update, "UPDATE", "accent"),
+    ...groupLines(added, "ADD", "ok"),
+    ...p.missing.map((f) => ({ tag: "ADD", color: "ok", text: `${f}   (was missing)` })),
+    ...p.delete.map((f) => ({ tag: "DELETE", color: "orange", text: f })),
+    ...p.restore.map((f) => ({ tag: "RESTORE", color: "ok", text: `${f}   (the game's own file comes back)` })),
+    ...p.backup.map((b) => ({ tag: "BACKUP", color: "warn", text: `${b.path}   (${b.why})` })),
+  ];
+  if (!p.up_to_date) nodes.push(bar("Changes"), panel(lines, "No file changes. Only the install record moves to the new release."));
+  if (p.stays.length) nodes.push(bar("Stays as it is", p.stays.length), panel(p.stays.map((s) => ({ tag: "STAYS", color: "warn", text: `${s.path}   (${s.why})` }))));
+  if (p.existing.length) {
+    const current = () => Object.fromEntries(p.existing.map((e) => [e.path, e.choice])) as Record<string, "replace" | "keep">;
+    nodes.push(bar("Files that are not ours", p.existing.length), readText("The new release brings a file where one is already. Replace moves yours to the backup folder. Keep leaves it, and ours is not installed."));
+    for (const e of p.existing) {
+      const sel = h("select", { "aria-label": `What to do with the existing ${e.path}` },
+        h("option", { value: "replace" }, "Replace (original kept in the backup folder)"),
+        h("option", { value: "keep" }, "Keep the existing file (ours is not installed)")) as HTMLSelectElement;
+      sel.value = e.choice;
+      sel.onchange = () => void choose({ ...current(), [e.path]: sel.value as "replace" | "keep" });
+      nodes.push(h("div", { class: "choice" }, h("div", { class: "path" }, e.path), sel));
+    }
+  }
+  if (p.left_out.length)
+    nodes.push(bar("Left out", p.left_out.length), panel(p.left_out.map((s) => ({ tag: "LEFT OUT", color: "dim", text: `${s.path}: ${s.reason}` }))));
+  const go = btn("Update this game", "primary", async () => {
+    go.disabled = true;
+    const total = p.update.length + p.add.length + p.delete.length;
+    const prog = progressScreen("Updating", null, total);
+    try {
+      const note = await working(() => invoke<string | null>("apply_update", { token: p.token }));
+      prog.finish();
+      runtimeFor = "";
+      show(
+        [h("div", { class: "big", role: "status" }, "Updated"), h("p", { class: "path" }, i.exe_path), readText(`The game has ${p.to} now.`), ...(note ? [statusWarn(note)] : [])],
+        [btn("Open log", "", () => void invoke("open_log")), btn("Installed games", "primary", () => void screenInstalled())],
+        "installed",
+      );
+    } catch (e) {
+      prog.finish();
+      const err = asErr(e);
+      const said = err.code === "rolled_back" ? `The old version is back; nothing was left changed. ${err.message}` : err.message;
+      updateError(i, { code: err.code, message: said }, () => void screenUpdatePlan(i, channel));
+    }
+  }) as HTMLButtonElement;
+  go.disabled = p.game_running || p.up_to_date;
+  const actions: Node[] = [back];
+  if (p.game_running) {
+    actions.push(btn("Check again", "", () => void screenUpdatePlan(i, channel)));
+    nodes.push(readText("Update this game is off while the game runs.", true));
+  }
+  show(nodes, [...actions, go], "installed");
 }
 
 document.getElementById("nav-setup")!.onclick = () => void screenStart();

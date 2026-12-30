@@ -45,8 +45,15 @@ game, and dxvk): the settings that game needs, the same ones the guides give. Ne
 card and downloads it from [dlssnr-runtimes](https://github.com/janblade/dlssnr-runtimes) when you press Download.
 Configure has the same list to switch versions later.
 
-Installed games has two more buttons per game, both with a change list first and only while the game is closed:
+Installed games has three more buttons per game, each with a change list first and only while the game is closed:
 
+- **Update...**: moves the game to the latest release or the nightly build. The setup downloads it first if needed and
+  lists what it would update, add, delete and move to the backup folder. Your OptiScaler.ini, the Neural Rendering
+  file, the files of optional packs (apart from a kernel set's `nr_engine.dll`) and your own themes, LUTs and weights
+  stay as they are. A file of ours that you changed goes to the backup folder and stays there. A file that is not ours
+  and is where the release brings one is kept or replaced as you choose. Remove still gives back the folder as it was
+  before the first install. If an update is cut off half-way, the game shows "Update stopped half-way": press Update or
+  Remove. An older version of the setup cannot act on such a game until that is done.
 - **Configure...**: settings worth choosing before the game starts (frame generation, plugins, HDR, menu key, log) and
   the file name OptiScaler-F5 runs under.
 - **Reset to preset...**: the release's own OptiScaler.ini plus a preset. Your menu key, LUTs and weights, language and
@@ -54,7 +61,8 @@ Installed games has two more buttons per game, both with a change list first and
 
 A game whose folder was deleted or moved shows "Folder is gone"; Forget this game takes it off the list.
 
-Not here yet: scanning the game to choose these for you, and updating older installs.
+Not here yet: scanning the game to choose these for you, and newer versions of the optional packs (Update leaves packs
+as they are).
 
 ## Build (one command)
 
@@ -115,6 +123,10 @@ after. Use a fixture folder, never a real game.
     OptiScaler.ini is always kept as `OptiScaler.ini.f5kept` and the earlier ini comes back), puts backups back,
     removes folders it created if empty, never follows or deletes junctions and links, refuses while the game runs.
     Manifests are not trusted: only paths the install mapping can produce are accepted.
+  - `change` is Update: compares the new release's staged files with the record and the disk. New files are written
+    as `<name>.f5new` and checked, then swapped in; the old ones wait as `<name>.f5old` or go to the backup folder. The
+    record holds a journal of this (and has version 2 meanwhile, which an older setup refuses to read), so `recover`
+    rolls a failed or interrupted update back, or tidies up one that was already in. The tests stop it at every step.
   - `rules` reads `rules/presets.json` and `rules/configure.json` (built into the exe). Tests check every key against
     the shipped OptiScaler.ini and every preset against its guide in `docs/`.
   - `settings` is Reset to preset and Configure: `preview` lists the differences, `commit` writes them if nothing

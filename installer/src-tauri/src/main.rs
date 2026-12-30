@@ -1,6 +1,7 @@
 // OptiScaler-F5 Setup: the Tauri shell. All logic is in f5setup-core; this file only wires commands to it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use f5setup_core::change;
 use f5setup_core::mapping::{self, Mapped};
 use f5setup_core::nvfp4;
 use f5setup_core::packs;
@@ -21,6 +22,7 @@ struct Pending {
     exe: PathBuf,
     proxy: String,
     release: String,
+    release_sha256: Option<String>,
     preset: String,
     addons: Vec<String>,
 }
@@ -36,8 +38,27 @@ impl Pending {
     }
 }
 
+/// An update the player is looking at.
+struct PendingUpdate {
+    manifest: PathBuf,
+    staged: StagedPackage,
+    release: String,
+    sha256: String,
+    choices: HashMap<String, Choice>,
+}
+
+impl PendingUpdate {
+    fn target(&self) -> change::Target<'_> {
+        change::Target { release: &self.release, sha256: Some(&self.sha256) }
+    }
+    fn preview(&self, choices: &HashMap<String, Choice>) -> Result<change::Preview> {
+        change::preview(&self.manifest, &self.staged, &self.target(), choices)
+    }
+}
+
 struct State {
     pending: Mutex<Option<Pending>>,
+    update: Mutex<Option<PendingUpdate>>,
     /// One log file per app session; "Open log" opens this one.
     log: Logger,
     busy: AtomicBool,
@@ -107,6 +128,15 @@ fn clear_pending(state: &State) {
     if let Some(p) = state.pending.lock().unwrap().take() {
         discard(p);
     }
+    if let Some(u) = state.update.lock().unwrap().take() {
+        let _ = std::fs::remove_dir_all(&u.staged.root);
+    }
+}
+
+/// A new folder to unpack a release into.
+fn staging_dir(app: &AppDirs) -> PathBuf {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    app.staging().join(format!("s{}", stamp))
 }
 
 #[derive(Serialize)]
@@ -354,6 +384,11 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
     clear_pending(&state);
     let app = dirs()?;
     let log = &state.log;
+    // Kept in the record, to tell later that the game has this release already.
+    let release_sha256 = channel.zip(zip_path.as_deref()).and_then(|(channel, zip)| {
+        let offers = state.offers.lock().unwrap();
+        offers.iter().find(|o| o.channel == channel && fetch::release_file(&app, o) == Path::new(zip)).map(|o| o.sha256.clone())
+    });
     // Extras only go in with the release they were offered with.
     let mut picked = Vec::new();
     if let (Some(channel), false) = (channel, extras.is_empty()) {
@@ -388,8 +423,7 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
             }
         };
         let proxy_name = mapping::check_proxy(&proxy)?.to_string();
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let staging = app.staging().join(format!("s{}", stamp));
+        let staging = staging_dir(&app);
         // stage() removes its folder itself when it fails
         let mut staged = pkg.stage(&staging, |n| matches!(mapping::map_entry(n, &proxy_name), Mapped::Install(_)))?;
         if let Some(id) = &runtime {
@@ -410,7 +444,7 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
             return Err(e);
         }
         match Pending::build(Path::new(&exe_path), &staged, &proxy_name, &release, &preset, &addons, &choices) {
-            Ok(plan) => Ok(Pending { plan, staged, exe: PathBuf::from(&exe_path), proxy: proxy_name.clone(), release, preset, addons }),
+            Ok(plan) => Ok(Pending { plan, staged, exe: PathBuf::from(&exe_path), proxy: proxy_name.clone(), release, release_sha256: None, preset, addons }),
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&staging);
                 Err(e)
@@ -420,7 +454,9 @@ async fn prepare(state: tauri::State<'_, State>, zip_path: Option<String>, exe_p
     .await
     .map_err(join_err)?;
     match result {
-        Ok(p) => {
+        Ok(mut p) => {
+            p.plan.release_sha256 = release_sha256.clone();
+            p.release_sha256 = release_sha256;
             log.line("PLAN", &p.plan.game_dir.display().to_string(), &format!("{} steps, release={}", p.plan.entries.len(), p.plan.release));
             let plan = p.plan.clone();
             // A second prepare may have finished meanwhile; its unpacked files must not leak.
@@ -443,9 +479,11 @@ async fn replan(state: tauri::State<'_, State>, choices: HashMap<String, Choice>
     let mut p = state.pending.lock().unwrap().take().ok_or_else(|| ui_error("error", "There is no change list. Start again."))?;
     let (p, res) = tauri::async_runtime::spawn_blocking(move || {
         let res = Pending::build(&p.exe, &p.staged, &p.proxy, &p.release, &p.preset, &p.addons, &choices);
-        if let Ok(plan) = &res {
+        let res = res.map(|mut plan| {
+            plan.release_sha256 = p.release_sha256.clone();
             p.plan = plan.clone();
-        }
+            plan
+        });
         (p, res)
     })
     .await
@@ -480,6 +518,111 @@ async fn apply_prepared(handle: tauri::AppHandle, state: tauri::State<'_, State>
             }
             Ok(m)
         }
+    })
+    .await
+    .map_err(join_err)?;
+    let _ = std::fs::remove_dir_all(&root);
+    res.map_err(UiError::from)
+}
+
+#[derive(Serialize)]
+struct UpdateCheck {
+    /// The release in the game.
+    installed: String,
+    /// It is the offered one.
+    same: bool,
+    /// Some(true): the offered one is older.
+    older: Option<bool>,
+}
+
+/// How the release `look_up_release` found compares with the one in the game.
+#[tauri::command]
+async fn update_check(state: tauri::State<'_, State>, manifest_path: String, channel: fetch::Channel) -> Res<UpdateCheck> {
+    let offer = state.offers.lock().unwrap().iter().find(|o| o.channel == channel).cloned().ok_or_else(|| ui_error("error", "Look for the release first."))?;
+    let path = PathBuf::from(&manifest_path);
+    let installed = Manifest::load(&path)?.release;
+    Ok(UpdateCheck { same: change::same_release(&path, &offer.name, &offer.sha256)?, older: change::older(&installed, &offer.name), installed })
+}
+
+/// Put a half-done update right: the old version comes back (or the finished one is tidied). False if there was none.
+#[tauri::command]
+async fn recover_update(state: tauri::State<'_, State>, manifest_path: String) -> Res<bool> {
+    let _busy = Busy::take(&state)?;
+    let app = dirs()?;
+    let log_path = state.log.path().map(|p| p.to_path_buf());
+    tauri::async_runtime::spawn_blocking(move || change::recover(Path::new(&manifest_path), &app, &Logger::at(log_path)))
+        .await
+        .map_err(join_err)?
+        .map_err(UiError::from)
+}
+
+/// Unpack the downloaded release of `channel` and say what updating this game to it would change.
+#[tauri::command]
+async fn prepare_update(state: tauri::State<'_, State>, manifest_path: String, channel: fetch::Channel) -> Res<change::Preview> {
+    let _busy = Busy::take(&state)?;
+    clear_pending(&state);
+    let offer = state.offers.lock().unwrap().iter().find(|o| o.channel == channel).cloned().ok_or_else(|| ui_error("error", "Look for the release first."))?;
+    let app = dirs()?;
+    let log_path = state.log.path().map(|p| p.to_path_buf());
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<(PendingUpdate, change::Preview)> {
+        let manifest = PathBuf::from(&manifest_path);
+        change::recover(&manifest, &app, &Logger::at(log_path))?;
+        let proxy = Manifest::load(&manifest)?.proxy_name;
+        let zip = fetch::release_file(&app, &offer);
+        if !zip.is_file() {
+            return Err(Error::Plan("The release is not downloaded yet.".into()));
+        }
+        let staging = staging_dir(&app);
+        let staged = Package::open(&zip)?.stage(&staging, |n| matches!(mapping::map_entry(n, &proxy), Mapped::Install(_)))?;
+        let update = PendingUpdate { manifest, staged, release: offer.name.clone(), sha256: offer.sha256.clone(), choices: HashMap::new() };
+        match update.preview(&update.choices) {
+            Ok(p) => Ok((update, p)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(join_err)?;
+    let (update, preview) = result.map_err(|e| {
+        state.log.line("REFUSED", "update", &e.to_string());
+        UiError::from(e)
+    })?;
+    *state.update.lock().unwrap() = Some(update);
+    Ok(preview)
+}
+
+/// The player changed what happens to a file that is not ours.
+#[tauri::command]
+async fn replan_update(state: tauri::State<'_, State>, choices: HashMap<String, Choice>) -> Res<change::Preview> {
+    let _busy = Busy::take(&state)?;
+    let mut u = state.update.lock().unwrap().take().ok_or_else(|| ui_error("error", "There is no change list. Start again."))?;
+    let (u, res) = tauri::async_runtime::spawn_blocking(move || {
+        let res = u.preview(&choices);
+        if res.is_ok() {
+            u.choices = choices;
+        }
+        (u, res)
+    })
+    .await
+    .map_err(join_err)?;
+    *state.update.lock().unwrap() = Some(u);
+    Ok(res?)
+}
+
+/// Do the update that was shown. Returns a note if it is in but something could not be tidied.
+#[tauri::command]
+async fn apply_update(handle: tauri::AppHandle, state: tauri::State<'_, State>, token: String) -> Res<Option<String>> {
+    let _busy = Busy::take(&state)?;
+    let u = state.update.lock().unwrap().take().ok_or_else(|| ui_error("error", "There is no change list to apply. Start again."))?;
+    let app = dirs()?;
+    let log_path = state.log.path().map(|p| p.to_path_buf());
+    let root = u.staged.root.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        change::apply(&u.manifest, &app, &u.staged, &u.target(), &u.choices, &token, &Logger::at(log_path), &mut |p| {
+            let _ = handle.emit("progress", p);
+        })
     })
     .await
     .map_err(join_err)?;
@@ -597,11 +740,12 @@ fn main() {
     log.line("APP_START", env!("CARGO_PKG_VERSION"), "");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(State { pending: Mutex::new(None), log, busy: AtomicBool::new(only.is_none()), offers: Mutex::new(Vec::new()), stop_download: AtomicBool::new(false), only })
+        .manage(State { pending: Mutex::new(None), update: Mutex::new(None), log, busy: AtomicBool::new(only.is_none()), offers: Mutex::new(Vec::new()), stop_download: AtomicBool::new(false), only })
         .invoke_handler(tauri::generate_handler![
             first_window, proxy_names, detect_release, prepare, replan, apply_prepared, cancel_prepared, list_installs, forget_install, remove_check, remove_install, open_log,
             preset_rules, configure_info, settings_preview, settings_commit, look_up_release, download_release, cancel_download,
-            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status, download_nvfp4, import_nvfp4
+            runtime_info, runtime_found, runtime_current, download_runtime, set_runtime, download_pack, extras_status, download_nvfp4, import_nvfp4,
+            update_check, recover_update, prepare_update, replan_update, apply_update
         ])
         .build(tauri::generate_context!())
         .expect("OptiScaler-F5 Setup could not start")
