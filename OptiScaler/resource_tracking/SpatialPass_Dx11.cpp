@@ -37,7 +37,7 @@ struct Binding
 
 HRESULT(STDMETHODCALLTYPE* createPS)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, Shader**);
 void(STDMETHODCALLTYPE* setPS)(Context*, Shader*, ID3D11ClassInstance* const*, UINT);
-Context* immediate = nullptr;
+bool installed = false;
 std::atomic<const char*> status { "Restart to install the D3D11 hooks" };
 
 // Creation can run on worker threads. A bit only invites a check; the shader itself owns its identity.
@@ -67,7 +67,7 @@ HRESULT STDMETHODCALLTYPE CreatePS(ID3D11Device* device, const void* code, SIZE_
 void STDMETHODCALLTYPE SetPS(Context* context, Shader* shader, ID3D11ClassInstance* const* classes, UINT count)
 {
     setPS(context, shader, classes, count);
-    if (context == immediate)
+    if (GenericDepthDx11::Watched(context))
         possible = shader && Bucket(shader).load(std::memory_order_relaxed);
 }
 
@@ -638,23 +638,24 @@ bool blocked = false;
 } // namespace
 
 const char* Status() { return status.load(); }
+bool OwnsContext() { return session && !session->stopped; }
 
-bool Attach(ID3D11Device* device, Context* context)
+bool Attach(void* create, void* set)
 {
-    createPS = reinterpret_cast<decltype(createPS)>((*reinterpret_cast<void***>(device))[15]);
-    setPS = reinterpret_cast<decltype(setPS)>((*reinterpret_cast<void***>(context))[9]);
+    createPS = reinterpret_cast<decltype(createPS)>(create);
+    setPS = reinterpret_cast<decltype(setPS)>(set);
     return DetourAttach(&(PVOID&) createPS, CreatePS) == NO_ERROR && DetourAttach(&(PVOID&) setPS, SetPS) == NO_ERROR;
 }
 
-void Installed(Context* context)
+void Installed()
 {
-    immediate = context;
+    installed = true;
     status = "Waiting for native D3D11";
 }
 
-void Present(IDXGISwapChain* chain, ID3D11Device* device)
+void Present(IDXGISwapChain* chain)
 {
-    if (!immediate)
+    if (!installed)
         return;
     const auto& state = State::Instance();
     const auto& cfg = *Config::Instance();
@@ -674,15 +675,21 @@ void Present(IDXGISwapChain* chain, ID3D11Device* device)
         return;
     if (!session)
     {
-        ComPtr<Context> context;
-        device->GetImmediateContext(&context);
-        if (!context || Util::RealObjectIdentity(context.Get()) != immediate)
+        if (state.swapchainInteropApi != SwapchainInteropApi::None)
             return;
+        Context* immediate = nullptr;
+        const char* error = GenericDepthDx11::WatchSpatialContext(chain, immediate);
         session = new Session;
+        if (error)
+            return session->Stop(error);
         immediate->GetDevice(&session->game);
         if (FAILED(immediate->QueryInterface(IID_PPV_ARGS(&session->context))) || !session->game ||
             IdentifyGpu::getPrimaryGpu().usesDxvk)
             return session->Stop("Requires native D3D11.4");
+        // The game can bind an already tagged shader before we know which device presents.
+        ComPtr<Shader> bound;
+        immediate->PSGetShader(&bound, nullptr, nullptr);
+        possible = bound && Bucket(bound.Get()).load(std::memory_order_relaxed);
         status = "Waiting for EASU";
     }
     if (state.hdrOutputActive || state.swapchainInteropApi != SwapchainInteropApi::None ||
@@ -703,7 +710,7 @@ void Present(IDXGISwapChain* chain, ID3D11Device* device)
 
 void Bind(Context* context, ID3D11DepthStencilView* depth)
 {
-    if (!session || session->stopped || session->seen || context != immediate)
+    if (!session || session->stopped || session->seen)
         return;
     auto& scene = session->scene;
     const int next = scene.Index(depth);
@@ -716,7 +723,7 @@ void Bind(Context* context, ID3D11DepthStencilView* depth)
 
 void Clear(Context* context, ID3D11DepthStencilView* depth, float value)
 {
-    if (!session || session->stopped || session->seen || context != immediate)
+    if (!session || session->stopped || session->seen)
         return;
     auto& scene = session->scene;
     const int index = scene.Index(depth);
@@ -759,7 +766,7 @@ bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIE
 
 bool Replace(Context* context)
 {
-    if (!possible || context != immediate || !session || session->stopped)
+    if (!possible || !session || session->stopped)
         return false;
     ComPtr<Shader> shader;
     context->PSGetShader(&shader, nullptr, nullptr);

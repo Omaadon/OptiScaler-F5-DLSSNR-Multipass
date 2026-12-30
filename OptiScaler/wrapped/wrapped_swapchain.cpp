@@ -392,7 +392,7 @@ static void CountCurrentChainPresent()
 static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
                             SdrToHdr::ProxyChainBase* proxy = nullptr, const SdrToHdr::DisplayInfo* display = nullptr,
-                            bool upgraded = false, bool isCurrent = true)
+                            bool upgraded = false, bool isCurrent = true, bool mainWindow = false)
 {
     if (State::Instance().isShuttingDown)
     {
@@ -751,8 +751,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
             }
         }
 
-        if (isD3D11 && isCurrent && !libraryChain)
-            SpatialPassDx11::Present(pSwapChain, device);
+        if (isD3D11 && mainWindow && !libraryChain)
+            SpatialPassDx11::Present(pSwapChain);
 
         // Draw overlay, not while the D3D11 bridge resizes (it tears the overlay down on the game's thread)
         if (Dx11wDx12Sync::ResizeInProgress().load() == 0)
@@ -1418,10 +1418,11 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
     {
         // Not the game's current chain (the current one is null before the first): leaves State alone. The Vulkan
         // bridge and the D3D11 bridge present on chains that are not registered the same way, they stay current
-        const bool isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr ||
+        const bool tracked = IsCurrentSwapchain(this);
+        const bool isCurrent = tracked || State::Instance().currentSwapchain == nullptr ||
                                State::Instance().swapchainInteropApi != SwapchainInteropApi::None;
         result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, Proxy(), &_display,
-                              _upgraded, isCurrent);
+                              _upgraded, isCurrent, tracked && !_otherWindow);
         // OptiScaler's frame limiter waits inside LocalPresent, between the present and the low latency Sleep
         RecoverFromExclusive(result);
     }
@@ -1861,10 +1862,11 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        const bool isCurrent = IsCurrentSwapchain(this) || State::Instance().currentSwapchain == nullptr ||
+        const bool tracked = IsCurrentSwapchain(this);
+        const bool isCurrent = tracked || State::Instance().currentSwapchain == nullptr ||
                                State::Instance().swapchainInteropApi != SwapchainInteropApi::None;
         result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, Proxy(),
-                              &_display, _upgraded, isCurrent);
+                              &_display, _upgraded, isCurrent, tracked && !_otherWindow);
         // OptiScaler's frame limiter waits inside LocalPresent, between the present and the low latency Sleep
         RecoverFromExclusive(result);
     }
