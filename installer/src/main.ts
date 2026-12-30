@@ -374,10 +374,16 @@ async function importNvfp4() {
   show([bar("Checking the file"), h("p", { class: "path" }, path), readText("Checking and copying about 1 GB. Nothing in a game folder changes.")], [], "setup");
   try {
     await working(() => invoke("import_nvfp4", { path }));
-    await screenStart();
+    await backToExtras();
   } catch (e) {
     await screenStart(asErr(e).message);
   }
+}
+
+/** The start screen again, at the Extras; what went wrong is said at its top. */
+async function backToExtras(error = "") {
+  await screenStart(error);
+  if (!error) document.getElementById("extras")?.scrollIntoView();
 }
 
 /** The line about wilsjo2's files, once a ticked set needs them. */
@@ -387,7 +393,7 @@ function nvfp4Lines(): Node[] {
   const download = nvfp4.have ? "already downloaded" : `${mb(nvfp4.zip)} download, once for all games`;
   return [
     readText(`Also needs nvfp4 files made by wilsjo2: ${mb(nvfp4.game)} in the game (${download}).`),
-    ...(nvfp4.have ? [] : [readText(`From ${nvfp4.url}`, true), h("div", { class: "row" }, btn("I have the file...", "", () => void importNvfp4()))]),
+    ...(nvfp4.have ? [] : [readText(`From ${nvfp4.url}`, true)]),
   ];
 }
 
@@ -403,8 +409,10 @@ function extrasSection(): Node[] {
   if (!offer?.packs.length) return [];
   const missing = tickedPacks().filter((p) => !p.downloaded);
   const total = missing.reduce((a, p) => a + p.size, 0) + (nvfp4Missing() ? nvfp4!.zip : 0);
+  const title = bar("Extras");
+  title.id = "extras";
   return [
-    bar("Extras"),
+    title,
     ...offer.packs.flatMap((p) => {
       const sizes = p.kind === "builtin" ? "Its files come with the release." : `${mb(p.size)} download, ${mb(p.unpacked)} unpacked.`;
       const box = tick(`${p.name}. ${sizes} ${p.about}`, extras.has(p.id) && !p.blocked, (on) => {
@@ -417,13 +425,16 @@ function extrasSection(): Node[] {
       if (!p.blocked) return [box];
       const why = readText(p.blocked, true);
       why.id = `why-${p.id}`;
+      why.classList.add("under-tick");
       box.querySelector("input")!.setAttribute("aria-describedby", why.id);
       return [box, why];
     }),
     ...nvfp4Lines(),
     ...(missing.length || nvfp4Missing()
       ? [
-          h("div", { class: "row" }, btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer, missing))),
+          h("div", { class: "row" },
+            btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer, missing)),
+            ...(nvfp4Missing() ? [btn("I have wilsjo2's zip...", "", () => void importNvfp4())] : [])),
           readText("Download them to go on, or untick them."),
         ]
       : tickedPacks().length ? [statusOk("Extras downloaded")] : []),
@@ -434,14 +445,14 @@ function extrasSection(): Node[] {
 async function downloadExtras(o: Offer, missing: Pack[]) {
   for (const [i, p] of missing.entries()) {
     const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), "setup");
-    if (error) return screenStart(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
+    if (error) return backToExtras(error === "cancelled" ? "" : `${error} You can untick ${p.name} and go on without it.`);
     p.downloaded = true;
   }
   if (nvfp4Missing()) {
     const error = await downloading("wilsjo2's nvfp4 files", nvfp4!.zip, () => invoke<void>("download_nvfp4"), "setup");
-    if (error) return screenStart(error === "cancelled" ? "" : `${error} You can untick the sets that need these files and go on without them.`);
+    if (error) return backToExtras(error === "cancelled" ? "" : `${error} You can untick the sets that need these files and go on without them.`);
   }
-  await screenStart();
+  await backToExtras();
 }
 
 // ---------- the Neural Rendering file (nvngx_dlssnr.dll) ----------

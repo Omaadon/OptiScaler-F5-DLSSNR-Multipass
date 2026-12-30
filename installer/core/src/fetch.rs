@@ -418,7 +418,7 @@ fn get_into(url: &str, to: &Path, max: u64, allowed: fn(&str) -> bool, keep: boo
             }
             301 | 302 | 303 | 307 | 308 if !next.is_empty() => url = next,
             403 | 429 => return Err(Error::Plan("GitHub answers too many requests from this network right now. Try again in an hour, or download the zip in a browser and choose it here.".into())),
-            404 => return Err(Error::Plan("This release is not on GitHub any more. It may just have been replaced by a newer one; check again.".into())),
+            404 => return Err(Error::Plan("This file is not on GitHub any more. A newer release may just have replaced it; check again.".into())),
             _ => return Err(Error::Plan(format!("GitHub answered with error {}. Try again later, or download the zip in a browser and choose it here.", code))),
         }
     }
