@@ -544,9 +544,9 @@ async fn update_check(state: tauri::State<'_, State>, manifest_path: String, cha
     Ok(UpdateCheck { same: change::same_release(&path, &offer.name, &offer.sha256)?, older: change::older(&installed, &offer.name), installed })
 }
 
-/// Put a half-done update right: the old version comes back (or the finished one is tidied). False if there was none.
+/// Put a half-done update right: the old version comes back (or the finished one is tidied). None if there was none.
 #[tauri::command]
-async fn recover_update(state: tauri::State<'_, State>, manifest_path: String) -> Res<bool> {
+async fn recover_update(state: tauri::State<'_, State>, manifest_path: String) -> Res<Option<change::Recovered>> {
     let _busy = Busy::take(&state)?;
     let app = dirs()?;
     let log_path = state.log.path().map(|p| p.to_path_buf());

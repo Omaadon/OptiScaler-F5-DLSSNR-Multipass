@@ -52,8 +52,10 @@ Installed games has three more buttons per game, each with a change list first a
   file, the files of optional packs (apart from a kernel set's `nr_engine.dll`) and your own themes, LUTs and weights
   stay as they are. A file of ours that you changed goes to the backup folder and stays there. A file that is not ours
   and is where the release brings one is kept or replaced as you choose. Remove still gives back the folder as it was
-  before the first install. If an update is cut off half-way, the game shows "Update stopped half-way": press Update or
-  Remove. An older version of the setup cannot act on such a game until that is done.
+  before the first install. A release that brings no `OptiScaler\streamline` files at all leaves the game's ones where
+  they are. With the release the game already has, "Download and check the files" puts missing files back. If an update
+  is cut off half-way, the game shows "Update stopped half-way": press Update or Remove; Update first undoes it (or
+  finishes it), without needing the network. An older version of the setup cannot act on such a game until that is done.
 - **Configure...**: settings worth choosing before the game starts (frame generation, plugins, HDR, menu key, log) and
   the file name OptiScaler-F5 runs under.
 - **Reset to preset...**: the release's own OptiScaler.ini plus a preset. Your menu key, LUTs and weights, language and

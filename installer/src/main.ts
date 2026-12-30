@@ -37,6 +37,7 @@ type RuntimeNow = { present: boolean; ours: boolean; id: string | null; elsewher
 type Progress = { done: number; total: number; tag: string; path: string };
 type Line2 = { path: string; why: string };
 type UpdateCheck = { installed: string; same: boolean; older: boolean | null };
+type Recovered = { finished: boolean; release: string };
 type UpdatePreview = { from: string; to: string; older: boolean | null; update: string[]; add: string[]; delete: string[]; restore: string[]; backup: Line2[]; missing: string[]; stays: Line2[]; existing: Existing[]; left_out: Skipped[]; warnings: string[]; up_to_date: boolean; game_running: boolean; token: string };
 
 const view = document.getElementById("view")!;
@@ -817,6 +818,7 @@ function screenDone(title: string, lines: Node[], key = "", err = "") {
 // ---------- screen 4: installed games ----------
 const STATES = { complete: ["ok", "Complete"], half_updated: ["warn", "Update stopped half-way"], unfinished: ["warn", "Unfinished"], unreadable: ["error", "Unreadable"], gone: ["dim", "Folder is gone"] };
 async function screenInstalled() {
+  for (const k of Object.keys(recovered)) delete recovered[k];
   let list: Install[] = [];
   let error = "";
   try { list = await invoke<Install[]>("list_installs"); } catch (e) { error = asErr(e).message; }
@@ -1039,8 +1041,25 @@ function updateError(i: Install, e: unknown, retry: () => void) {
   show([bar("Update"), h("p", { class: "path" }, i.exe_path), errorPanel(asErr(e).message)], [btn("Back", "", () => void screenInstalled()), btn("Try again", "primary", retry)], "installed");
 }
 
+/** What was done about a stopped update, by install record; said on the update screen. */
+const recovered: Record<string, string> = {};
+
 /** Choose where the new release comes from, look it up, download it. */
 async function screenUpdate(i: Install, channel: Channel = "latest", error = "") {
+  // first of all, and without the network: a stopped update is put right
+  try {
+    const r = await working(() => invoke<Recovered | null>("recover_update", { manifestPath: i.manifest_path }));
+    if (r) {
+      i.release = r.release;
+      i.state = "complete";
+      recovered[i.manifest_path] = r.finished
+        ? "The update that had stopped half-way is finished now: the game has the new release."
+        : "The update that had stopped half-way was undone: the game has the release from before it.";
+    }
+  } catch (e) {
+    updateError(i, e, () => void screenUpdate(i, channel, error));
+    return;
+  }
   const sel = h("select", { id: "update-from" }, h("option", { value: "latest" }, "Latest release"), h("option", { value: "nightly" }, "Nightly build")) as HTMLSelectElement;
   sel.value = channel;
   sel.onchange = () => void screenUpdate(i, sel.value as Channel);
@@ -1048,6 +1067,7 @@ async function screenUpdate(i: Install, channel: Channel = "latest", error = "")
     ...(error ? [errorPanel(error)] : []),
     bar("Update"),
     h("p", { class: "path" }, i.exe_path),
+    ...(recovered[i.manifest_path] ? [statusOk(recovered[i.manifest_path])] : []),
     readText(`In the game now: ${i.release}, set up ${i.installed_at.slice(0, 10)}. Your OptiScaler.ini, the file name ${i.proxy_name}, the Neural Rendering file and your own files stay as they are.`),
     h("label", { class: "field-label", for: "update-from" }, "Update to"),
     h("div", { class: "row" }, sel),
@@ -1080,7 +1100,10 @@ async function screenUpdate(i: Install, channel: Channel = "latest", error = "")
     const failed = await downloading(o.name, o.size, async () => { o.file = await invoke<string>("download_release", { channel }); }, "installed");
     await screenUpdate(i, channel, failed === "cancelled" ? "" : failed);
   };
-  const next = !o.file && !upToDate
+  // the same release can still be fetched, to put back files that are missing
+  const next = upToDate
+    ? btn(`Download and check the files (${mb(o.size)})`, "", () => void download())
+    : !o.file
     ? btn(`Download (${mb(o.size)})`, "primary", () => void download())
     : btn("Show what will change", "primary", () => void screenUpdatePlan(i, channel));
   show(
@@ -1095,7 +1118,7 @@ async function screenUpdate(i: Install, channel: Channel = "latest", error = "")
             o.file ? statusOk("Downloaded and checked") : readText(`From ${o.url}`, true),
           ]),
     ],
-    upToDate ? [back] : [back, next],
+    [back, next],
     "installed",
   );
 }
@@ -1124,7 +1147,8 @@ function drawUpdatePlan(i: Install, channel: Channel, p: UpdatePreview) {
       updateError(i, e, () => void screenUpdatePlan(i, channel));
     }
   };
-  const nodes: Node[] = [bar("Update"), h("p", { class: "path" }, i.exe_path), readText(`${p.from} to ${p.to}`)];
+  const same = p.from.toLowerCase() === p.to.toLowerCase();
+  const nodes: Node[] = [bar("Update"), h("p", { class: "path" }, i.exe_path), readText(same ? `The game's files, compared with ${p.to}.` : `${p.from} to ${p.to}`)];
   if (p.game_running) nodes.push(errorPanel("The game is running. Close it, then press Check again.", "Game running"));
   if (p.older) nodes.push(statusWarn("This goes back to an older release."));
   nodes.push(...p.warnings.map(statusWarn));

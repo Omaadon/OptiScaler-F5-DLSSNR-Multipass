@@ -19,6 +19,7 @@ use crate::mapping::{map_entry, Mapped, NVFP4_SOURCE, PACK_SOURCE, RUNTIME_SOURC
 use crate::package::{StagedFile, StagedPackage};
 use crate::plan::{engine_set, free_stamp, hand_added_set, Choice, Existing, Skipped};
 use crate::progress::Progress;
+use crate::remove::kept_name;
 use crate::settings::{faults, store_default_ini};
 use crate::{paths, registry, space};
 use serde::Serialize;
@@ -27,6 +28,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const INI: &str = "OptiScaler.ini";
+/// The DLSS frame generation files; not every release is built with them.
+const STREAMLINE: &str = "optiscaler/streamline/";
 
 const README: &str = "OptiScaler-F5 Setup moved these files here while it updated OptiScaler-F5.\r\n\r\nFiles the game had itself come back with OptiScaler-F5 Setup > Installed games > Remove. A file you had changed stays here; copy it back by hand if you want it.\r\n";
 
@@ -126,10 +129,24 @@ fn from_release(source: &str) -> bool {
 fn on_disk(game_dir: &Path, rel: &str) -> Result<Option<(String, String)>> {
     let p = paths::join(game_dir, rel);
     match fs::symlink_metadata(&p) {
-        Ok(m) if m.is_file() && !paths::is_reparse(&m) => hash_file(&p).map(|h| Some((h.0, h.1))),
+        Ok(m) if m.is_file() && !paths::is_reparse(&m) => hash_file(&p).map(|h| Some((h.0, h.1))).map_err(|e| locked(e, rel)),
         Ok(_) => Err(Error::Plan(format!("{} exists and is a folder or link, not a file; it is left alone, so the game cannot be updated", rel))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io("look at", &p, e)),
+    }
+}
+
+/// A file of the game that something holds: said in words the player can act on.
+fn locked(e: Error, rel: &str) -> Error {
+    let held = match &e {
+        Error::AccessDenied { .. } => true,
+        Error::Io { source, .. } => matches!(source.raw_os_error(), Some(32) | Some(33)),
+        _ => false,
+    };
+    if held {
+        Error::Plan(format!("{} is in use. Close the game, its launcher and any overlay, then try again.", rel))
+    } else {
+        e
     }
 }
 
@@ -185,7 +202,7 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
         if brought.contains(key) || paths::reparse_ancestor(&game_dir, path).is_some() {
             continue;
         }
-        // only a set that stays: one a pack or nvfp4 brought
+        // only a set that stays: one a pack brought (nvfp4 files go to OptiScaler/nvfp4, not into a set)
         let folder = format!("optiscaler/nr_kernels/{}/", set.to_ascii_lowercase());
         let stays = recorded.iter().any(|(k, (_, source))| k.starts_with(&folder) && !from_release(source));
         let engine = engines.iter().find(|e| e.0.eq_ignore_ascii_case(set)).or_else(|| engines.first().filter(|_| all_alike));
@@ -332,12 +349,14 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
     let in_release: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).chain(pre.left_out.iter().map(|s| s.path.to_ascii_lowercase())).collect();
     let mut gone: Vec<&(String, String)> = recorded.iter().filter(|(k, (_, s))| !in_release.contains(*k) && from_release(s)).map(|r| r.1).collect();
     gone.sort_by_key(|g| g.0.to_ascii_lowercase());
+    // A release built without them says nothing about them: the ones in the game stay, still ours to remove.
+    let no_streamline = !in_release.iter().any(|p| p.starts_with(STREAMLINE));
     for (path, _) in gone {
         let key = path.to_ascii_lowercase();
         if path.eq_ignore_ascii_case(INI) || path.eq_ignore_ascii_case(crate::runtime::FILE) || paths::reparse_ancestor(&game_dir, path).is_some() {
             continue;
         }
-        // part of a set that a pack or nvfp4 also brought: the set stays whole
+        // part of a set that a pack also brought: the set stays whole
         if let Some(set) = engine_set(path) {
             let folder = format!("optiscaler/nr_kernels/{}/", set.to_ascii_lowercase());
             if recorded.iter().any(|(k, (_, s))| k.starts_with(&folder) && !from_release(s)) {
@@ -345,6 +364,12 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
             }
         }
         let disk = on_disk(&game_dir, path)?;
+        if no_streamline && key.starts_with(STREAMLINE) {
+            if disk.is_some() {
+                pre.stays.push(Line { path: path.clone(), why: "this release does not bring it".into() });
+            }
+            continue;
+        }
         if disk.as_ref().is_some_and(|d| Some(&d.0) != hashes.get(&key)) {
             pre.stays.push(Line { path: path.clone(), why: "not in the new release, but you changed it".into() });
             continue;
@@ -353,6 +378,7 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
             Entry::Backup { path: p, backup_path, .. } if p.eq_ignore_ascii_case(path) => Some(backup_path.clone()),
             _ => None,
         });
+        let had_original = original.is_some();
         let original = match original {
             Some(b) if fs::symlink_metadata(paths::join(&game_dir, &b)).is_ok_and(|m| m.is_file()) && paths::reparse_ancestor(&game_dir, &b).is_none() => Some(b),
             _ => None,
@@ -364,6 +390,9 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
         }
         if disk.is_some() {
             pre.delete.push(path.clone());
+            if had_original && original.is_none() {
+                pre.warnings.push(format!("{} is taken out. The game's own file from before is no longer in the backup folder, so it cannot be put back.", path));
+            }
         }
         if disk.is_some() || original.is_some() {
             ops.push(Op { path: path.clone(), old: disk.map(|d| d.0), restore: original, ..Op::default() });
@@ -389,12 +418,12 @@ fn work(manifest_path: &Path, staged: &StagedPackage, to: &Target, choices: &Has
     if pre.existing.iter().any(|e| e.is_proxy && e.choice == Choice::Keep) {
         pre.warnings.push(format!("{} is your own file and stays, so the game does not load OptiScaler-F5.", proxy));
     }
-    pre.up_to_date = ops.is_empty() && next.entries == m.entries && next.default_ini == m.default_ini;
-    for e in &next.entries {
-        e.check(&next.proxy_name, &next.exe)?;
-    }
+    // The same files under another name or from another zip still move the record.
+    let same_release = next.release.eq_ignore_ascii_case(&m.release) && m.release_sha256.as_ref().zip(next.release_sha256.as_ref()).is_none_or(|(a, b)| a.eq_ignore_ascii_case(b));
+    pre.up_to_date = ops.is_empty() && next.entries == m.entries && next.default_ini == m.default_ini && same_release;
+    next.check()?;
     // What was shown, without the backup folder's name: that holds the time, which moves on between the two calls.
-    let shown = serde_json::to_string(&(&pre.update, &pre.add, &pre.delete, &pre.restore, &pre.backup, &pre.existing, &next.release, &next.default_ini))
+    let shown = serde_json::to_string(&(&game_dir, &pre.update, &pre.add, &pre.delete, &pre.restore, &pre.backup, &pre.existing, &next.release, &next.default_ini))
         .and_then(|a| Ok(a + &serde_json::to_string(&ops.iter().map(|o| (&o.path, &o.old, &o.new, o.aside.is_some(), o.restore.is_some())).collect::<Vec<_>>())?))
         .map_err(|e| Error::Apply(e.to_string()))?;
     pre.token = sha256_bytes(shown.as_bytes());
@@ -524,7 +553,8 @@ fn swap(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, staged: &Staged
     };
     for op in ops {
         faults::point()?;
-        for rel in op.new.as_ref().map(|_| &op.path).into_iter().chain(op.aside.as_ref()) {
+        // a file that returns from the backup folder needs its folder too
+        for rel in op.new.as_ref().or(op.restore.as_ref()).map(|_| &op.path).into_iter().chain(op.aside.as_ref()) {
             ensure_parents(game_dir, m, rel, &mut |m| m.save(manifest_path))?;
         }
         if let Some(rel) = &op.aside {
@@ -545,20 +575,20 @@ fn swap(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, staged: &Staged
         }
         if let Some(old) = &op.old {
             // the last look before it moves: somebody may have written it since the list was made
-            if &sha256_file(&target)? != old {
+            if &sha256_file(&target).map_err(|e| locked(e, &op.path))? != old {
                 return Err(Error::Apply(format!("{} changed while the update ran", op.path)));
             }
             let aside = aside_of(game_dir, op);
-            paths::rename_no_replace(&target, &aside).map_err(|e| Error::io("move aside", &target, e))?;
+            paths::rename_no_replace(&target, &aside).map_err(|e| locked(Error::io("move aside", &target, e), &op.path))?;
         }
         faults::point()?;
         let tag = if op.new.is_some() {
-            paths::rename_no_replace(&new_path(&target), &target).map_err(|e| Error::io("put in place", &target, e))?;
+            paths::rename_no_replace(&new_path(&target), &target).map_err(|e| locked(Error::io("put in place", &target, e), &op.path))?;
             if op.old.is_some() { "UPDATE" } else { "ADD" }
         } else {
             if let Some(b) = &op.restore {
                 let from = paths::join(game_dir, b);
-                paths::rename_no_replace(&from, &target).map_err(|e| Error::io("put back", &target, e))?;
+                paths::rename_no_replace(&from, &target).map_err(|e| locked(Error::io("put back", &target, e), &op.path))?;
             }
             if op.restore.is_some() { "RESTORE" } else { "DELETE" }
         };
@@ -579,7 +609,7 @@ fn roll_back(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, log: &Logg
         let target = paths::join(game_dir, &op.path);
         let part = new_path(&target);
         if fs::symlink_metadata(&part).is_ok() {
-            paths::retry(|| fs::remove_file(&part)).map_err(|e| Error::io("delete", &part, e))?;
+            paths::retry(|| fs::remove_file(&part)).map_err(|e| locked(Error::io("delete", &part, e), &op.path))?;
         }
         let here = || -> Result<Option<String>> { Ok(on_disk(game_dir, &op.path)?.map(|d| d.0)) };
         // the game's own file that went back under its name returns to the backup folder
@@ -589,11 +619,13 @@ fn roll_back(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, log: &Logg
                 _ => None,
             });
             let from = paths::join(game_dir, rel);
-            if sha.is_some() && here()? == sha {
+            // Ours can be byte for byte the same as the game's own: only after ours moved aside is this the game's.
+            let reached = op.old.is_none() || fs::symlink_metadata(aside_of(game_dir, op)).is_ok();
+            if reached && sha.is_some() && here()? == sha {
                 if fs::symlink_metadata(&from).is_ok() {
-                    paths::retry(|| fs::remove_file(&target)).map_err(|e| Error::io("delete", &target, e))?; // still there too
+                    paths::retry(|| fs::remove_file(&target)).map_err(|e| locked(Error::io("delete", &target, e), &op.path))?; // still there too
                 } else {
-                    paths::rename_no_replace(&target, &from).map_err(|e| Error::io("move back to the backup folder", &target, e))?;
+                    paths::rename_no_replace(&target, &from).map_err(|e| locked(Error::io("move back to the backup folder", &target, e), &op.path))?;
                 }
             }
         }
@@ -601,17 +633,18 @@ fn roll_back(game_dir: &Path, manifest_path: &Path, m: &mut Manifest, log: &Logg
         if op.old.is_some() && fs::symlink_metadata(&aside).is_ok_and(|md| md.is_file() && !paths::is_reparse(&md)) {
             if let Some(now) = here()? {
                 if Some(&now) == op.new.as_ref() || Some(&now) == op.old.as_ref() {
-                    paths::retry(|| fs::remove_file(&target)).map_err(|e| Error::io("delete", &target, e))?;
+                    paths::retry(|| fs::remove_file(&target)).map_err(|e| locked(Error::io("delete", &target, e), &op.path))?;
                 } else {
                     // somebody else's file is there now: it is kept beside
-                    let kept = suffixed(&target, ".f5kept");
-                    paths::rename_no_replace(&target, &kept).map_err(|e| Error::io("keep", &target, e))?;
-                    log.line("KEEP", &op.path, "written during the update, kept as .f5kept");
+                    let kept = kept_name(&target);
+                    paths::rename_no_replace(&target, &kept).map_err(|e| locked(Error::io("keep", &target, e), &op.path))?;
+                    let name = kept.file_name().unwrap_or_default().to_string_lossy();
+                    log.line("KEEP", &op.path, &format!("written during the update, kept as {}", name));
                 }
             }
-            paths::rename_no_replace(&aside, &target).map_err(|e| Error::io("put back", &target, e))?;
+            paths::rename_no_replace(&aside, &target).map_err(|e| locked(Error::io("put back", &target, e), &op.path))?;
         } else if op.old.is_none() && op.restore.is_none() && here()?.is_some() && here()? == op.new {
-            paths::retry(|| fs::remove_file(&target)).map_err(|e| Error::io("delete", &target, e))?;
+            paths::retry(|| fs::remove_file(&target)).map_err(|e| locked(Error::io("delete", &target, e), &op.path))?;
         }
         faults::point()?;
     }
@@ -698,11 +731,20 @@ fn delete_file(p: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Put a half-done update right: back to the old version, or, if all new files were in, just tidy up. True if there
-/// was one.
-pub fn recover(manifest_path: &Path, app: &AppDirs, log: &Logger) -> Result<bool> {
+/// What `recover` did.
+#[derive(Serialize, Clone, Debug)]
+pub struct Recovered {
+    /// All new files had been in, so the update was finished; otherwise it was undone.
+    pub finished: bool,
+    /// The release the game has now.
+    pub release: String,
+}
+
+/// Put a half-done update right: back to the old version, or, if all new files were in, just tidy up. None if there
+/// was none.
+pub fn recover(manifest_path: &Path, app: &AppDirs, log: &Logger) -> Result<Option<Recovered>> {
     let mut m = Manifest::load(manifest_path)?;
-    let Some(committed) = m.update.as_ref().map(|u| u.committed) else { return Ok(false) };
+    let Some(committed) = m.update.as_ref().map(|u| u.committed) else { return Ok(None) };
     let game_dir = Manifest::game_dir_of(manifest_path)?;
     if paths::exe_is_running(&game_dir.join(&m.exe)) {
         return Err(Error::GameRunning { exe: m.exe.clone() });
@@ -718,5 +760,5 @@ pub fn recover(manifest_path: &Path, app: &AppDirs, log: &Logger) -> Result<bool
     } else {
         roll_back(&game_dir, manifest_path, &mut m, log)?;
     }
-    Ok(true)
+    Ok(Some(Recovered { finished: committed, release: m.release.clone() }))
 }

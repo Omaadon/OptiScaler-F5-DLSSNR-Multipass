@@ -223,7 +223,7 @@ pub fn remove_progress(manifest_path: &Path, app: &AppDirs, log: &Logger, decisi
         return Err(Error::GameRunning { exe: m.exe.clone() });
     }
     // A half-done update is put right first, so there is one version to take out.
-    if change::recover(manifest_path, app, log)? {
+    if change::recover(manifest_path, app, log)?.is_some() {
         m = Manifest::load(manifest_path)?;
     }
     log.line("REMOVE_START", &game_dir.display().to_string(), "");
@@ -285,7 +285,7 @@ fn drop_backup_readme(full: &Path, rel: &str) {
 }
 
 /// `<name>.f5kept`, or `.f5kept2`, `.f5kept3` ... if that exists.
-fn kept_name(full: &Path) -> std::path::PathBuf {
+pub(crate) fn kept_name(full: &Path) -> std::path::PathBuf {
     let base = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for i in 1.. {
         let suffix = if i == 1 { ".f5kept".to_string() } else { format!(".f5kept{}", i) };
