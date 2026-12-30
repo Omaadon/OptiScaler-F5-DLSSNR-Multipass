@@ -73,7 +73,7 @@ class OpticalFlowDx12
         UINT x = 0, y = 0, width = 0, height = 0, slot = 0;
         float jitterX = 0, jitterY = 0;
     };
-    bool Prepare(UINT width, UINT height, int finestLevel, int smoothRadius);
+    bool Prepare(UINT width, UINT height, int finestLevel, int smoothRadius, bool compact = false);
     bool Dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* color, DXGI_FORMAT colorFormat,
                   ID3D12Resource* depth = nullptr, DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN,
                   bool depthReversed = true, Encoding encoding = Encoding::Srgb, const Region* region = nullptr);
@@ -329,7 +329,7 @@ class OpticalFlowDx12
                   offsetof(Constants, originX) == 40 * 4);
 
     bool CreateTexture(Tex& tex, uint32_t width, uint32_t height, DXGI_FORMAT format, const wchar_t* name);
-    bool EnsureSize(uint32_t width, uint32_t height);
+    bool EnsureSize(uint32_t width, uint32_t height, int firstMatch = 0);
     void ReleaseTextures();
     void Transition(ID3D12GraphicsCommandList* list, Tex& tex, D3D12_RESOURCE_STATES state);
     void StampBegin(ID3D12GraphicsCommandList* list);

@@ -433,7 +433,7 @@ struct Bridge
                 return "Cannot allocate command lists";
         }
 
-        if (!producer.PrepareInList(device.Get(), input.w, input.h, 1, 2))
+        if (!producer.PrepareInList(device.Get(), input.w, input.h, 1, 2, native::NativeProducer::InListMode::Compact))
             return "Cannot prepare optical flow";
         const native::ScaledUpscaler::Key key { device.Get(), Upscaler::FFX, input.w, input.h, display.w,
                                                 display.h,    fp16,          fp16,    false };

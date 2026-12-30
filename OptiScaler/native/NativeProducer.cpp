@@ -178,11 +178,12 @@ bool NativeProducer::InitSteps(ID3D12Device* device, bool inList)
 
 bool NativeProducer::Init(ID3D12Device* device) { return InitSteps(device, false); }
 
-bool NativeProducer::PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius)
+bool NativeProducer::PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius,
+                                   InListMode mode)
 {
     if (!device || Ready() || !InitSteps(device, true))
         return false;
-    if (!_flow->Prepare(width, height, finestLevel, smoothRadius) ||
+    if (!_flow->Prepare(width, height, finestLevel, smoothRadius, mode == InListMode::Compact) ||
         !_trust->Prepare(_flow->FlowWidth(), _flow->FlowHeight(), width, height))
     {
         _error = "preparing the flow pyramid and guides";

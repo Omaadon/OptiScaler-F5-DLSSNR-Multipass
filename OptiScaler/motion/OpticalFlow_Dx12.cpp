@@ -289,7 +289,7 @@ void OpticalFlowDx12::ReleaseTextures()
         release(age);
 }
 
-bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
+bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height, int firstMatch)
 {
     if (width == _width && height == _height && _flow.resource != nullptr)
         return true;
@@ -315,9 +315,11 @@ bool OpticalFlowDx12::EnsureSize(uint32_t width, uint32_t height)
             if (!CreateTexture(_pyramid[set][level], w, h, kLumaFormat, L"OpticalFlow_Luma"))
                 return false;
 
-        for (int set = 0; set < 2; ++set)
-            if (!CreateTexture(_levelFlow[set][level], w, h, kFlowFormat, L"OpticalFlow_LevelFlow"))
-                return false;
+        // Luma starts at zero, but matching stops at the finest level requested by the consumer.
+        if (level >= firstMatch)
+            for (int set = 0; set < 2; ++set)
+                if (!CreateTexture(_levelFlow[set][level], w, h, kFlowFormat, L"OpticalFlow_LevelFlow"))
+                    return false;
 
         w = (w + 1) / 2;
         h = (h + 1) / 2;
@@ -501,13 +503,13 @@ void OpticalFlowDx12::StampEnd(ID3D12GraphicsCommandList* list, ID3D12PipelineSt
                                                                                                         : "other";
 }
 
-bool OpticalFlowDx12::Prepare(UINT width, UINT height, int finestLevel, int smoothRadius)
+bool OpticalFlowDx12::Prepare(UINT width, UINT height, int finestLevel, int smoothRadius, bool compact)
 {
     if (!_inList || !width || !height || _flow.resource)
         return false;
     _finest = std::clamp(finestLevel, 0, kLevels - 1);
     _settings.smoothRadius = std::clamp(smoothRadius, 0, 4);
-    if (!EnsureSize(width, height))
+    if (!EnsureSize(width, height, compact ? _finest : 0))
         return false;
     if (_settings.validityFill && !EnsureValidityTextures(std::clamp(_settings.validityLevel, _finest, kLevels - 1)))
         return false;

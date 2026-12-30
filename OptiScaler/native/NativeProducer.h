@@ -129,7 +129,13 @@ class NativeProducer
 
     // A generation owns its producer, and hands it a bank guaranteed safe for this recording.
     static constexpr UINT kBanks = 32;
-    bool PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius);
+    enum class InListMode
+    {
+        Full,
+        Compact
+    };
+    bool PrepareInList(ID3D12Device* device, UINT width, UINT height, int finestLevel, int smoothRadius,
+                       InListMode mode = InListMode::Full);
     Result RecordInList(ID3D12GraphicsCommandList* list, const FrameInput& input, const OpticalFlowDx12::Region& region,
                         const ApplyFn& apply);
     // Only after the last submission of this bank completes. A still-pending read never blocks recording.
