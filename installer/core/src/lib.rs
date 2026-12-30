@@ -6,6 +6,7 @@
 //! path inside the game folder, `registry` and `log` are the app's own files in %LOCALAPPDATA%/OptiScaler-F5.
 
 pub mod apply;
+pub mod change;
 pub mod error;
 pub mod fetch;
 pub mod hashing;

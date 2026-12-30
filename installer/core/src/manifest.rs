@@ -110,6 +110,47 @@ pub struct Manifest {
     /// name could not be put back yet (see `settings`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_proxies: Vec<String>,
+    /// SHA-256 of the release zip it was installed or updated from, if it was downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_sha256: Option<String>,
+    /// Files the release brings where the player kept their own. None: set up before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Vec<String>>,
+    /// An update that is not finished (see `change`). While it is here the record has version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<Journal>,
+}
+
+/// What an update does to the files, written before the first one moves.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Journal {
+    /// All new files are in; only the old ones beside them are left to delete.
+    pub committed: bool,
+    /// How many `created_dirs` there were before the update made more.
+    pub dirs_before: usize,
+    pub ops: Vec<Op>,
+}
+
+/// One file of an update: the old one (if any) moves aside, then the new one, or the game's own file from the backup
+/// folder, takes its name.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Op {
+    pub path: String,
+    /// SHA-256 of the file that is there now; None if none is.
+    #[serde(default)]
+    pub old: Option<String>,
+    /// Where the old file goes and stays (in the backup folder). None: it waits as `<path>.f5old` and is deleted.
+    #[serde(default)]
+    pub aside: Option<String>,
+    /// SHA-256 of the new file; None if the file goes.
+    #[serde(default)]
+    pub new: Option<String>,
+    /// The new file's name in the release.
+    #[serde(default)]
+    pub source: String,
+    /// Backup of the game's own file, which returns in place of ours.
+    #[serde(default)]
+    pub restore: Option<String>,
 }
 
 impl Manifest {
@@ -121,7 +162,7 @@ impl Manifest {
         let data = std::fs::read(path).map_err(|e| Error::io("read manifest", path, e))?;
         let m: Manifest = serde_json::from_slice(&data)
             .map_err(|e| Error::Data { path: path.display().to_string(), reason: e.to_string() })?;
-        if m.version != 1 {
+        if m.version != 1 && !(m.version == 2 && m.update.is_some()) {
             return Err(Error::Data { path: path.display().to_string(), reason: format!("unknown version {}", m.version) });
         }
         m.check()?;
@@ -139,6 +180,14 @@ impl Manifest {
             let other = self.other_proxies.iter().find(|o| e.path().eq_ignore_ascii_case(o));
             e.check(other.unwrap_or(&self.proxy_name), &self.exe)?;
         }
+        for op in self.update.iter().flat_map(|u| u.ops.iter()) {
+            let backups = op.aside.iter().chain(op.restore.iter());
+            let as_add = Entry::Add { path: op.path.clone(), sha256: String::new(), size: 0, source: String::new() };
+            as_add.check(&self.proxy_name, &self.exe)?;
+            for b in backups {
+                Entry::Backup { path: op.path.clone(), backup_path: b.clone(), crc32: String::new(), sha256: String::new() }.check(&self.proxy_name, &self.exe)?;
+            }
+        }
         for d in &self.created_dirs {
             let d = paths::check_rel(d)?;
             if !d.to_ascii_lowercase().split('/').next().map_or(false, |f| f == "optiscaler" || f == "optiscaler-f5 backup") {
@@ -150,7 +199,15 @@ impl Manifest {
 
     /// Not finished: an install, a change or a Remove stopped half-way.
     pub fn unfinished(&self) -> bool {
-        self.status != "complete" || self.pending.is_some()
+        self.status != "complete" || self.pending.is_some() || self.update.is_some()
+    }
+
+    /// What to tell the player who wants to change an unfinished game.
+    pub fn not_ready(&self) -> String {
+        if self.update.is_some() {
+            return "An update of this game stopped half-way. In Installed games, press Update or Remove for it first.".into();
+        }
+        "An earlier setup, change or removal of this game did not finish. Remove it first, then set the game up again.".into()
     }
 
     /// Write the manifest for the first time. Fails if one exists (this is also the lock against a second

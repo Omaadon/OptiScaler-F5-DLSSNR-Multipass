@@ -14,7 +14,7 @@ use crate::hashing::sha256_file;
 use crate::log::{AppDirs, Logger};
 use crate::progress::Progress;
 use crate::manifest::{Entry, Manifest};
-use crate::{paths, registry};
+use crate::{change, paths, registry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -221,6 +221,10 @@ pub fn remove_progress(manifest_path: &Path, app: &AppDirs, log: &Logger, decisi
     if paths::exe_is_running(&game_dir.join(&m.exe)) {
         log.line("REMOVE_REFUSED", &game_dir.display().to_string(), "game is running");
         return Err(Error::GameRunning { exe: m.exe.clone() });
+    }
+    // A half-done update is put right first, so there is one version to take out.
+    if change::recover(manifest_path, app, log)? {
+        m = Manifest::load(manifest_path)?;
     }
     log.line("REMOVE_START", &game_dir.display().to_string(), "");
     let files = check_files(&game_dir, &m)?;

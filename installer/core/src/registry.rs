@@ -77,6 +77,7 @@ pub fn state(r: &InstallRecord) -> &'static str {
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => "gone",
         Err(_) => "unreadable",
         Ok(_) => match crate::Manifest::load(p) {
+            Ok(m) if m.update.is_some() => "half_updated",
             Ok(m) if m.unfinished() => "unfinished",
             Ok(_) => "complete",
             Err(_) => "unreadable",
