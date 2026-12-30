@@ -18,7 +18,7 @@ class AntiLag2 : public LowLatencyTech
 
     uint32_t minimum_interval_us = 0;
     FpsTimer timer;
-    HRESULT sdk_cap_clear = S_OK; // DX12 initialization requires an acknowledged zero cap.
+    HRESULT sdk_cap_clear = S_OK; // Both SDKs require an acknowledged zero cap at initialization.
     bool software_blocked = false;
 
     uint64_t last_sleep_framecount = 0;
@@ -39,6 +39,7 @@ class AntiLag2 : public LowLatencyTech
 
     LowLatencyMode get_mode() override { return LowLatencyMode::AntiLag2; };
     void* get_tech_context() override;
+    AMD::AntiLag2DX12::Context* fg_context() { return dx12_ctx.m_pAntiLagAPI ? &dx12_ctx : nullptr; }
     void set_fg_type(bool interpolated, uint64_t frame_id) override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {

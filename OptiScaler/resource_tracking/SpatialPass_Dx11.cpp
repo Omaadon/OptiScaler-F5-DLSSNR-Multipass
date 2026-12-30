@@ -1006,6 +1006,9 @@ bool BridgeRoute()
            state.activeFgOutput == FGOutput::FSRFG;
 }
 
+// Identity only. Feed publishes the input; PauseFG withdraws it even if the upscaler stays ready.
+IDXGISwapChain* FGPresenter() { return currentInput.load() && !detached && BridgeRoute() ? presenter.load() : nullptr; }
+
 void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow,
              ID3D12CommandQueue* copyQueue)
 {

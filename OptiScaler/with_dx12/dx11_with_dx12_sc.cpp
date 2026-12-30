@@ -494,6 +494,11 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 
     // Optical F5Low's low latency (native/NativeLowLatency.h): Reflex markers around the game's present, on the game's
     // own D3D11 device. This is the game's only present here; the bridge's D3D12 presents belong to frame generation.
+    auto* spatialOwner = SpatialPassDx11::FGPresenter();
+    auto* latencyDevice = State::Instance().currentD3D11Device;
+    if (spatialOwner)
+        latencyDevice = spatialOwner == this ? _dx11Device : nullptr;
+
     struct LowLatencyScope
     {
         explicit LowLatencyScope(IUnknown* device) : _device(device)
@@ -505,11 +510,12 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
         ~LowLatencyScope()
         {
             if (_device != nullptr)
-                native::lowlatency::OnPresentEnd(_device);
+                native::lowlatency::OnPresentEnd(_device, native::lowlatency::PresentSource::SwapChain, movesOn);
         }
 
         IUnknown* _device;
-    } lowLatencyScope(State::Instance().currentD3D11Device);
+        bool movesOn = true;
+    } lowLatencyScope(latencyDevice);
 
     // The device is fine when the interop copy fails, keep presenting the FG swapchain
     bool frameCopied = _InitInteropObjects();
@@ -570,6 +576,8 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     }
 
     auto result = _fgSwapChain->Present(SyncInterval, ValidPresentFlags(_fgSwapChain, SyncInterval, Flags));
+    if (spatialOwner == this)
+        lowLatencyScope.movesOn = native::lowlatency::DxgiPresentMovesOn(result);
 
     if (SUCCEEDED(result))
     {

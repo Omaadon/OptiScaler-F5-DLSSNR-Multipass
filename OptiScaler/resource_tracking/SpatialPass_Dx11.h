@@ -11,6 +11,7 @@ bool Attach(void* create, void* set);
 void Installed();
 bool OwnsContext();
 bool BridgeRoute();
+IDXGISwapChain* FGPresenter();
 bool Owns(const void* feature);
 void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow = nullptr,
              ID3D12CommandQueue* copyQueue = nullptr);
