@@ -31,27 +31,15 @@ static DXGI_FORMAT GetCreateFormat(DXGI_FORMAT fmt)
 
 bool FT_Dx12::CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState)
 {
-    DXGI_FORMAT createFormat;
-    if (InSource != nullptr)
-    {
-        auto inFormat = InSource->GetDesc().Format;
-        createFormat = format;
-        LOG_INFO("Input Format: {}, Create Format: {}", magic_enum::enum_name(inFormat),
-                 magic_enum::enum_name(createFormat));
-    }
-    else
-    {
-        return false;
-    }
-
     auto resourceFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
     auto oldBuffer = _buffer;
-    auto result =
-        Shader_Dx12::CreateBufferResource(InDevice, InSource, InState, &_buffer, resourceFlags, 0, 0, createFormat);
+    auto result = Shader_Dx12::CreateBufferResource(InDevice, InSource, InState, &_buffer, resourceFlags, 0, 0, format);
 
     if (result && _buffer != oldBuffer)
     {
+        LOG_INFO("Input Format: {}, Create Format: {}", magic_enum::enum_name(InSource->GetDesc().Format),
+                 magic_enum::enum_name(format));
         _buffer->SetName(L"FT_Buffer");
         _bufferState = InState;
     }
