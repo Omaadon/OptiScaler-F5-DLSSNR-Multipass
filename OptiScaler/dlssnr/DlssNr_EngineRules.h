@@ -744,8 +744,10 @@ inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::
         if ((family == 20 && !rtx20) || (family > 20 && rtx20Only) ||
             (kind == Kind::Nvfp4 && (family == 30 || family == 40)))
             return "RTX " + std::to_string(family);
+        return {};
     }
-    return {};
+    // "RTX A4000", "RTX PRO 6000 ...": all newer than RTX 20, whose names are all known
+    return rtx20Only ? "a newer RTX card" : std::string();
 }
 
 // The card reason of a set that can never run on this GPU, as the Kernels page says it (grey reason and status line)

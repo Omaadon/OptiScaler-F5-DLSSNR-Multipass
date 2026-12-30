@@ -420,6 +420,17 @@ int main()
         CHECK(both.greyed && both.gpuReason && both.filesLine == "INT8 needs an RTX 30 or newer GPU (this is RTX 20)");
         const auto other = Engine::Inspect(root, setName, "", "AMD Radeon RX 7900", 0x1002);
         CHECK(other.greyed && other.gpuReason);
+
+        // A set with RTX 20 kernels only: greyed on a newer card, in the list and as the chosen set
+        const std::string oldName = "INT8 (RTX 20)", line = "INT8 needs an RTX 20 GPU (this is RTX 50)";
+        writeSet(oldName, "int8", "weights.Original=1\r\n", "int8/c.sm75.cubin");
+        const auto newer = Engine::Inspect(root, oldName, "", "NVIDIA GeForce RTX 5070 Ti", 0x10DE);
+        CHECK(newer.greyed && newer.gpuReason && newer.filesLine == line);
+        const auto its = Engine::Inspect(root, oldName, "", "NVIDIA GeForce RTX 2070", 0x10DE);
+        CHECK(!its.gpuReason);
+        Engine::OnLatch(oldName, root, "");
+        CHECK(Engine::Input().gpuRefusal == "RTX 50" && !Engine::Checking());
+        CHECK(EngineRules::StatusFor(Engine::Input()).text == "Base is running: " + line);
     }
 
     Engine::Shutdown();

@@ -794,6 +794,7 @@ int main()
             CHECK(only("NVIDIA GeForce RTX 2060").empty() && only("NVIDIA TITAN RTX").empty() && only("Quadro RTX 4000").empty());
             CHECK(only("NVIDIA GeForce RTX 5070 Ti") == "RTX 50" && only("NVIDIA GeForce RTX 4090") == "RTX 40");
             CHECK(only("NVIDIA GeForce RTX 3060") == "RTX 30" && only("NVIDIA GeForce RTX 2050") == "RTX 30");
+            CHECK(only("NVIDIA RTX A4000") == "a newer RTX card" && only("NVIDIA RTX PRO 6000 Blackwell") == "a newer RTX card");
             CHECK(only("NVIDIA RTX 2000 Ada Generation") == "RTX 40" && only("NVIDIA GeForce GTX 1660") == "GTX");
             CHECK(GpuLine(Kind::Int8, "RTX 50", true) == "INT8 needs an RTX 20 GPU (this is RTX 50)");
             EngineInput in;
