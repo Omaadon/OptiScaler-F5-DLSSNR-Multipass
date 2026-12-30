@@ -248,7 +248,7 @@ fn work(manifest_path: &Path, app: &AppDirs, beside: Option<&Path>, req: &Reques
     let m = Manifest::load(manifest_path)?;
     let game_dir = Manifest::game_dir_of(manifest_path)?;
     if m.unfinished() {
-        return Err(Error::Plan("An earlier setup, change or removal of this game did not finish. Remove it first, then set the game up again.".into()));
+        return Err(Error::Plan(m.not_ready()));
     }
     let current = read_plain(&game_dir.join(INI))?;
     let cur = current.as_deref().unwrap_or_default();

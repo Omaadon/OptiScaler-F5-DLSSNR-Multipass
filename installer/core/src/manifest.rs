@@ -110,6 +110,47 @@ pub struct Manifest {
     /// name could not be put back yet (see `settings`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_proxies: Vec<String>,
+    /// SHA-256 of the release zip it was installed or updated from, if it was downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_sha256: Option<String>,
+    /// Files the release brings where the player kept their own. None: set up before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Vec<String>>,
+    /// An update that is not finished (see `change`). While it is here the record has version 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<Journal>,
+}
+
+/// What an update does to the files, written before the first one moves.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Journal {
+    /// All new files are in; only the old ones beside them are left to delete.
+    pub committed: bool,
+    /// How many `created_dirs` there were before the update made more.
+    pub dirs_before: usize,
+    pub ops: Vec<Op>,
+}
+
+/// One file of an update: the old one (if any) moves aside, then the new one, or the game's own file from the backup
+/// folder, takes its name.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Op {
+    pub path: String,
+    /// SHA-256 of the file that is there now; None if none is.
+    #[serde(default)]
+    pub old: Option<String>,
+    /// Where the old file goes and stays (in the backup folder). None: it waits as `<path>.f5old` and is deleted.
+    #[serde(default)]
+    pub aside: Option<String>,
+    /// SHA-256 of the new file; None if the file goes.
+    #[serde(default)]
+    pub new: Option<String>,
+    /// The new file's name in the release.
+    #[serde(default)]
+    pub source: String,
+    /// Backup of the game's own file, which returns in place of ours.
+    #[serde(default)]
+    pub restore: Option<String>,
 }
 
 impl Manifest {
@@ -118,10 +159,13 @@ impl Manifest {
         if !name_ok {
             return Err(Error::Plan("that is not an OptiScaler-F5 install file".into()));
         }
+        // every command that changes a game starts here, so a save cut off half-way is put right before anything reads
+        put_back(path)?;
+        put_back(&path.with_file_name("OptiScaler.ini"))?;
         let data = std::fs::read(path).map_err(|e| Error::io("read manifest", path, e))?;
         let m: Manifest = serde_json::from_slice(&data)
             .map_err(|e| Error::Data { path: path.display().to_string(), reason: e.to_string() })?;
-        if m.version != 1 {
+        if m.version != 1 && !(m.version == 2 && m.update.is_some()) {
             return Err(Error::Data { path: path.display().to_string(), reason: format!("unknown version {}", m.version) });
         }
         m.check()?;
@@ -129,7 +173,7 @@ impl Manifest {
     }
 
     /// Nothing is trusted on load, and nothing is saved that could not be loaded again.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         paths::check_file_name(&self.exe)?;
         mapping::check_proxy(&self.proxy_name)?;
         for o in &self.other_proxies {
@@ -138,6 +182,14 @@ impl Manifest {
         for e in self.entries.iter().chain(self.pending.iter()) {
             let other = self.other_proxies.iter().find(|o| e.path().eq_ignore_ascii_case(o));
             e.check(other.unwrap_or(&self.proxy_name), &self.exe)?;
+        }
+        for op in self.update.iter().flat_map(|u| u.ops.iter()) {
+            let backups = op.aside.iter().chain(op.restore.iter());
+            let as_add = Entry::Add { path: op.path.clone(), sha256: String::new(), size: 0, source: String::new() };
+            as_add.check(&self.proxy_name, &self.exe)?;
+            for b in backups {
+                Entry::Backup { path: op.path.clone(), backup_path: b.clone(), crc32: String::new(), sha256: String::new() }.check(&self.proxy_name, &self.exe)?;
+            }
         }
         for d in &self.created_dirs {
             let d = paths::check_rel(d)?;
@@ -150,13 +202,22 @@ impl Manifest {
 
     /// Not finished: an install, a change or a Remove stopped half-way.
     pub fn unfinished(&self) -> bool {
-        self.status != "complete" || self.pending.is_some()
+        self.status != "complete" || self.pending.is_some() || self.update.is_some()
+    }
+
+    /// What to tell the player who wants to change an unfinished game.
+    pub fn not_ready(&self) -> String {
+        if self.update.is_some() {
+            return "An update of this game stopped half-way. In Installed games, press Update or Remove for it first.".into();
+        }
+        "An earlier setup, change or removal of this game did not finish. Remove it first, then set the game up again.".into()
     }
 
     /// Write the manifest for the first time. Fails if one exists (this is also the lock against a second
     /// instance of the app installing into the same folder at the same time).
     pub fn create(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| Error::Apply(e.to_string()))?;
+        put_back(path)?; // a record that only stepped aside still counts as there
         let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -225,11 +286,90 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        paths::retry(|| std::fs::rename(&tmp, path))
+        paths::retry(|| std::fs::rename(&tmp, path)).or_else(|e| replace_held(&tmp, path, &held_path(path), e))
     })();
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::io("write", path, e));
     }
     Ok(())
+}
+
+/// Where `path` waits while its new version takes its name (`replace_held`): one name per file, so it can be found.
+pub(crate) fn held_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".f5held");
+    path.with_file_name(name)
+}
+
+/// A save that was cut off between moving the old file aside and putting the new one in: the old one gets its name
+/// back. If both are there, the file under its own name wins and the other is left over.
+pub(crate) fn put_back(path: &Path) -> Result<()> {
+    let held = held_path(path);
+    if !std::fs::symlink_metadata(&held).is_ok_and(|m| m.is_file() && !paths::is_reparse(&m)) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&held);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => paths::retry(|| std::fs::rename(&held, path)).map_err(|_| {
+            Error::Plan(format!(
+                "{} is missing: saving it was cut off, and the earlier copy could not be moved back. Close the game, its launcher and any overlay, then rename {} to {}.",
+                path.display(),
+                held.display(),
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Windows can refuse to overwrite a file while something in the system still holds it, for far longer than a retry
+/// waits (seen with OptiScaler.ini: a handle of the System process, as a virus scanner's driver would have). Such a
+/// file can still be renamed, so the old one steps aside first and comes back if the new one cannot take its place.
+/// A read-only file, or a folder, is refused as before.
+fn replace_held(tmp: &Path, path: &Path, old: &Path, why: std::io::Error) -> std::io::Result<()> {
+    let plain = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !paths::is_reparse(&m) && !m.permissions().readonly());
+    if why.kind() != std::io::ErrorKind::PermissionDenied || !plain || std::fs::rename(path, old).is_err() {
+        return Err(why);
+    }
+    if let Err(e) = paths::retry(|| std::fs::rename(tmp, path)) {
+        let _ = paths::retry(|| std::fs::rename(old, path));
+        return Err(e);
+    }
+    let _ = paths::retry(|| std::fs::remove_file(old));
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod held_tests {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+
+    /// A file loaded as an image cannot be overwritten, only renamed: the same refusal as the one in the field.
+    #[test]
+    fn a_file_that_cannot_be_overwritten_is_still_replaced() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *const u8, flags: u32) -> *mut u8;
+            fn FreeLibrary(module: *mut u8) -> i32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("OptiScaler.ini");
+        let windows = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&windows).join("System32").join("version.dll"), &target).unwrap();
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a valid, terminated path; the module is freed below and never called into.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null(), 0x20) }; // as an image, not run
+        assert!(!module.is_null());
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"x").unwrap();
+        assert!(std::fs::rename(&other, &target).is_err(), "the fixture no longer refuses a plain overwrite");
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        // SAFETY: the handle from above, freed once.
+        unsafe { FreeLibrary(module) };
+    }
 }

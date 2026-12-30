@@ -61,6 +61,9 @@ pub struct Plan {
     pub proxy_name: String,
     /// Release label for the manifest and the list, e.g. the zip's file name.
     pub release: String,
+    /// Of the release zip, when it was downloaded from GitHub; the record keeps it, to tell "up to date".
+    #[serde(default)]
+    pub release_sha256: Option<String>,
     /// Files that exist already and would be overwritten, with the choice the plan was built from.
     #[serde(default)]
     pub existing: Vec<Existing>,
@@ -326,6 +329,7 @@ impl Plan {
             exe: exe_name,
             proxy_name: proxy.to_string(),
             release: release.to_string(),
+            release_sha256: None,
             existing,
             entries,
             not_installed,
@@ -337,7 +341,7 @@ impl Plan {
 
 /// Is `dest` the set list of a kernel set the player added to by hand? Then ours could take their additions off the
 /// list: the set's folder holds something nothing in this plan brings, and no pack brings the set.
-fn hand_added_set(game_dir: &Path, dest: &str, dests: &[(String, String, String, u64)]) -> bool {
+pub(crate) fn hand_added_set(game_dir: &Path, dest: &str, dests: &[(String, String, String, u64)]) -> bool {
     let parts: Vec<&str> = dest.split('/').collect();
     let [a, b, set, file] = parts[..] else { return false };
     if !(a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt")) {
@@ -367,7 +371,7 @@ fn holds_more(game_dir: &Path, rel: &str, dests: &[(String, String, String, u64)
 }
 
 /// `<set>` of `OptiScaler/nr_kernels/<set>/nr_engine.dll`.
-fn engine_set(path: &str) -> Option<&str> {
+pub(crate) fn engine_set(path: &str) -> Option<&str> {
     let mut p = path.split('/');
     let (a, b, set, file) = (p.next()?, p.next()?, p.next()?, p.next()?);
     let is = a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("nr_engine.dll");

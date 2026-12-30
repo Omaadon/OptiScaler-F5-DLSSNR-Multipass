@@ -13,8 +13,8 @@ use crate::error::{Error, Result};
 use crate::hashing::sha256_file;
 use crate::log::{AppDirs, Logger};
 use crate::progress::Progress;
-use crate::manifest::{Entry, Manifest};
-use crate::{paths, registry};
+use crate::manifest::{put_back, Entry, Manifest, MANIFEST_NAME};
+use crate::{change, paths, registry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -222,6 +222,10 @@ pub fn remove_progress(manifest_path: &Path, app: &AppDirs, log: &Logger, decisi
         log.line("REMOVE_REFUSED", &game_dir.display().to_string(), "game is running");
         return Err(Error::GameRunning { exe: m.exe.clone() });
     }
+    // A half-done update is put right first, so there is one version to take out.
+    if change::recover(manifest_path, app, log)?.is_some() {
+        m = Manifest::load(manifest_path)?;
+    }
     log.line("REMOVE_START", &game_dir.display().to_string(), "");
     let files = check_files(&game_dir, &m)?;
     let missing: Vec<String> = files
@@ -249,8 +253,12 @@ pub fn remove_progress(manifest_path: &Path, app: &AppDirs, log: &Logger, decisi
     Ok(rep)
 }
 
-/// Half-written copies of the ini or the record that a crash left behind (see `write_atomic`).
+/// Half-written and set-aside copies of the ini or the record that a crash left behind (see `write_atomic`). A
+/// set-aside copy only goes while the real file is there.
 fn drop_temp_files(game_dir: &Path) {
+    for real in ["OptiScaler.ini", MANIFEST_NAME] {
+        let _ = put_back(&game_dir.join(real)); // drops it if the real file is there, else gives it its name back
+    }
     let Ok(rd) = fs::read_dir(game_dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
@@ -277,7 +285,7 @@ fn drop_backup_readme(full: &Path, rel: &str) {
 }
 
 /// `<name>.f5kept`, or `.f5kept2`, `.f5kept3` ... if that exists.
-fn kept_name(full: &Path) -> std::path::PathBuf {
+pub(crate) fn kept_name(full: &Path) -> std::path::PathBuf {
     let base = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for i in 1.. {
         let suffix = if i == 1 { ".f5kept".to_string() } else { format!(".f5kept{}", i) };

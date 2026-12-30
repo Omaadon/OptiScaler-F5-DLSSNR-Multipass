@@ -10,7 +10,7 @@ use crate::hashing::{hash_file, hex, sha256_bytes};
 use crate::log::{now_iso, AppDirs, Logger};
 use crate::manifest::{write_atomic, Entry, Manifest, BACKUP_DIR, MANIFEST_NAME};
 use crate::package::StagedPackage;
-use crate::plan::Plan;
+use crate::plan::{Choice, Plan};
 use crate::progress::Progress;
 use crate::registry::{self, InstallRecord};
 use crate::remove;
@@ -80,6 +80,9 @@ pub fn apply_with(plan: &Plan, staged: &StagedPackage, app: &AppDirs, log: &Logg
         pending: None,
         default_ini: staged.files.iter().find(|f| f.zip_path.eq_ignore_ascii_case("OptiScaler.ini")).map(|f| f.sha256.clone()),
         other_proxies: Vec::new(),
+        release_sha256: plan.release_sha256.clone(),
+        kept: Some(plan.existing.iter().filter(|e| e.choice == Choice::Keep).map(|e| e.path.clone()).collect()),
+        update: None,
     };
     m.create(&manifest_path)?; // fails with AlreadyInstalled if a record is there
     log.line("INSTALL_START", &game_dir.display().to_string(), &format!("release={} proxy={}", plan.release, plan.proxy_name));
@@ -207,7 +210,7 @@ impl<'a> Run<'a> {
                 if fs::symlink_metadata(&part).is_ok() {
                     let _ = fs::remove_file(&part); // left by an earlier crash
                 }
-                let res = self.copy_to_part(&self.staged.path_of(source), &part, sha256, path);
+                let res = copy_hashed(&self.staged.path_of(source), &part, sha256, path, self.faults.fail_write_at);
                 let res = res.and_then(|_| paths::rename_no_replace(&part, &target).map_err(|e| Error::io("put in place", &target, e)));
                 if let Err(e) = res {
                     let _ = fs::remove_file(&part);
@@ -232,35 +235,6 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    fn copy_to_part(&self, src: &Path, part: &Path, want: &str, rel: &str) -> Result<()> {
-        let mut inp = fs::File::open(src).map_err(|e| Error::io("open staged file", src, e))?;
-        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(part).map_err(|e| Error::io("create", part, e))?;
-        let mut sha = Sha256::new();
-        let mut buf = vec![0u8; 1 << 20];
-        let mut total = 0u64;
-        loop {
-            let n = inp.read(&mut buf).map_err(|e| Error::io("read staged file", src, e))?;
-            if n == 0 {
-                break;
-            }
-            sha.update(&buf[..n]);
-            if let Some(limit) = self.faults.fail_write_at {
-                if total + n as u64 > limit {
-                    let keep = (limit - total.min(limit)) as usize;
-                    let _ = out.write_all(&buf[..keep]);
-                    return Err(Error::Io { context: format!("write {}", rel), source: std::io::Error::new(std::io::ErrorKind::Other, "injected write failure") });
-                }
-            }
-            out.write_all(&buf[..n]).map_err(|e| Error::io("write", part, e))?;
-            total += n as u64;
-        }
-        out.sync_all().map_err(|e| Error::io("flush", part, e))?;
-        if hex(&sha.finalize()) != want {
-            return Err(Error::Apply(format!("staged file for {} does not match its hash", rel)));
-        }
-        Ok(())
-    }
-
     fn ensure_parents(&mut self, rel: &str) -> Result<()> {
         let Run { game_dir, manifest_path, m, faults, .. } = self;
         ensure_parents(game_dir, m, rel, &mut |m| {
@@ -271,6 +245,36 @@ impl<'a> Run<'a> {
             m.save(manifest_path)
         })
     }
+}
+
+/// Copy `src` to the new file `part`, flushed, and only good if it has the hash `want`.
+pub(crate) fn copy_hashed(src: &Path, part: &Path, want: &str, rel: &str, fail_at: Option<u64>) -> Result<()> {
+    let mut inp = fs::File::open(src).map_err(|e| Error::io("open staged file", src, e))?;
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(part).map_err(|e| Error::io("create", part, e))?;
+    let mut sha = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = inp.read(&mut buf).map_err(|e| Error::io("read staged file", src, e))?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        if let Some(limit) = fail_at {
+            if total + n as u64 > limit {
+                let keep = (limit - total.min(limit)) as usize;
+                let _ = out.write_all(&buf[..keep]);
+                return Err(Error::Io { context: format!("write {}", rel), source: std::io::Error::new(std::io::ErrorKind::Other, "injected write failure") });
+            }
+        }
+        out.write_all(&buf[..n]).map_err(|e| Error::io("write", part, e))?;
+        total += n as u64;
+    }
+    out.sync_all().map_err(|e| Error::io("flush", part, e))?;
+    if hex(&sha.finalize()) != want {
+        return Err(Error::Apply(format!("staged file for {} does not match its hash", rel)));
+    }
+    Ok(())
 }
 
 /// Create missing folders on the way to `rel` one by one. Each is written into the manifest first, so a
@@ -304,15 +308,21 @@ pub(crate) fn ensure_parents(game_dir: &Path, m: &mut Manifest, rel: &str, save:
 
 /// A short plain note in the stamp folder, for a player who finds it by hand.
 pub(crate) fn write_backup_readme(game_dir: &Path, backup_path: &str) -> Result<()> {
+    let day = backup_path.split('/').nth(1).and_then(|s| s.get(..10)).unwrap_or_default();
+    let text = format!(
+        "These are your original files from before OptiScaler-F5 Setup replaced them on {}.\r\n\r\nOptiScaler-F5 Setup > Installed games > Remove puts them back.\r\n\r\nBy hand: copy everything in this folder back over the game folder.\r\n",
+        day
+    );
+    write_readme(game_dir, backup_path, &text)
+}
+
+/// Put `text` as README.txt into the stamp folder of `backup_path`, unless it has one.
+pub(crate) fn write_readme(game_dir: &Path, backup_path: &str, text: &str) -> Result<()> {
     let stamp = backup_path.split('/').nth(1).unwrap_or_default();
     let readme = game_dir.join(BACKUP_DIR).join(stamp).join("README.txt");
     if fs::symlink_metadata(&readme).is_ok() {
         return Ok(());
     }
-    let text = format!(
-        "These are your original files from before OptiScaler-F5 Setup replaced them on {}.\r\n\r\nOptiScaler-F5 Setup > Installed games > Remove puts them back.\r\n\r\nBy hand: copy everything in this folder back over the game folder.\r\n",
-        stamp.get(..10).unwrap_or(stamp)
-    );
     fs::write(&readme, text).map_err(|e| Error::io("write backup note", &readme, e))
 }
 
