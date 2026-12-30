@@ -3,11 +3,12 @@ use crate::error::{Error, Result};
 use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::{local_now, stamp_name};
 use crate::manifest::{Entry, BACKUP_DIR, MANIFEST_NAME};
-use crate::mapping::{check_proxy, map_entry, Mapped};
+use crate::mapping::{check_proxy, map_entry, map_pack, Mapped, PACK_SOURCE};
 use crate::package::StagedPackage;
+use crate::packs::Kind;
 use crate::{ini, paths};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -164,10 +165,27 @@ impl Plan {
         let mut dests: Vec<(String, String, String, u64)> = Vec::new(); // (dest, source, sha, size)
         let mut not_installed = Vec::new();
         let mut left_out = Vec::new();
+        let mut pack_links: HashMap<&str, String> = HashMap::new(); // pack id -> the link that left files of it out
         for f in &staged.files {
-            match map_entry(&f.zip_path, proxy) {
+            let pack = match f.zip_path.strip_prefix(PACK_SOURCE).and_then(|r| r.split_once('/')) {
+                Some((id, path)) => Some((
+                    staged.packs.iter().find(|p| p.id == id).ok_or_else(|| Error::Plan(format!("unknown pack in {}", f.zip_path)))?,
+                    path,
+                )),
+                None => None,
+            };
+            let mapped = match pack {
+                Some((p, path)) => map_pack((p.kind == Kind::Kernels).then_some(p.name.as_str()), path)
+                    .map(Mapped::Install)
+                    .ok_or_else(|| Error::Plan(format!("the pack {} may not bring {}", p.name, path)))?,
+                None => map_entry(&f.zip_path, proxy),
+            };
+            match mapped {
                 Mapped::Install(dest) => {
                     if let Some(link) = paths::reparse_ancestor(&game_dir, &dest) {
+                        if let Some((p, _)) = pack {
+                            pack_links.insert(p.id.as_str(), link.clone());
+                        }
                         left_out.push(Skipped {
                             path: dest,
                             reason: format!("\"{}\" in the game folder is a junction or link; files are not written through it", link),
@@ -182,6 +200,22 @@ impl Plan {
         for name in &staged.skipped {
             if let Mapped::Skip(reason) = map_entry(name, proxy) {
                 not_installed.push(Skipped { path: name.clone(), reason: reason.to_string() });
+            }
+        }
+        // A kernels pack wins over the release's file of the same path (the set list that names what the pack adds).
+        // Its files can only be in its own set's folder; every other double destination stays an error.
+        let of_kernel_pack: HashSet<String> = dests
+            .iter()
+            .filter(|d| staged.packs.iter().any(|p| p.kind == Kind::Kernels && d.1.starts_with(&format!("{}{}/", PACK_SOURCE, p.id))))
+            .map(|d| d.0.to_ascii_lowercase())
+            .collect();
+        dests.retain(|d| d.1.starts_with(PACK_SOURCE) || !of_kernel_pack.contains(&d.0.to_ascii_lowercase()));
+        let mut warnings = warnings;
+        for p in &staged.packs {
+            if let Some(link) = pack_links.get(p.id.as_str()) {
+                let prefix = format!("{}{}/", PACK_SOURCE, p.id);
+                let what = if dests.iter().any(|d| d.1.starts_with(&prefix)) { format!("Part of {}", p.name) } else { p.name.clone() };
+                warnings.push(format!("{} is not installed: \"{}\" in the game folder is a junction or link, and files are never written through it.", what, link));
             }
         }
         dests.sort_by(|a, b| a.0.cmp(&b.0));
@@ -203,6 +237,7 @@ impl Plan {
                     let (sha_old, crc, _) = hash_file(&target)?;
                     let choice = match choices.get(dest) {
                         Some(c) => *c,
+                        None if use_defaults && hand_added_set(&game_dir, dest, &dests) => Choice::Keep,
                         None if use_defaults => Choice::default_for(dest),
                         None => Choice::Replace,
                     };
@@ -273,6 +308,23 @@ impl Plan {
             warnings,
         })
     }
+}
+
+/// Is `dest` the set list of a kernel set the player added to by hand? Then ours would take their additions off the
+/// list: the set's folder has a `modelB` folder that nothing in this plan brings, and no pack brings the set.
+fn hand_added_set(game_dir: &Path, dest: &str, dests: &[(String, String, String, u64)]) -> bool {
+    let parts: Vec<&str> = dest.split('/').collect();
+    let [a, b, set, file] = parts[..] else { return false };
+    if !(a.eq_ignore_ascii_case("OptiScaler") && b.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt")) {
+        return false;
+    }
+    let dir = format!("OptiScaler/nr_kernels/{}/", set).to_ascii_lowercase();
+    let model_b = format!("{}modelb/", dir);
+    let brought = dests.iter().any(|d| {
+        let l = d.0.to_ascii_lowercase();
+        l.starts_with(&model_b) || (d.1.starts_with(PACK_SOURCE) && l.starts_with(&dir))
+    });
+    !brought && paths::join(game_dir, &format!("OptiScaler/nr_kernels/{}/modelB", set)).is_dir()
 }
 
 /// `canonicalize` on Windows returns `\\?\C:\...`; keep paths in the form the player knows.

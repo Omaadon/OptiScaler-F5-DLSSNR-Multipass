@@ -10,6 +10,8 @@
 //! | `nvngx.dll_dlssnr.dll`                     | same                      | Neural Rendering forwarder, loaded by name |
 //! | `Licenses/**`, `LICENSE`                   | `OptiScaler/Licenses/**`  | legal notices travel with the files; kept inside our own folder so they cannot mix with a game's own Licenses folder |
 //! | `dlssnr-runtime/nvngx_dlssnr.dll` (not in the zip: the version the player picked, see `runtime`) | `nvngx_dlssnr.dll` | NVIDIA's Neural Rendering file |
+//! | from an optional kernels pack (see `packs`): `OptiScaler/nr_kernels/<its set>/**` | same path | |
+//! | from an optional weights pack: `nr_weights/**` | `OptiScaler/nr_weights/**` | where OptiScaler looks for them |
 //! | everything else (`docs/`, `*.md`, `setup_windows.bat`, `setup_linux.sh`, `get_*.ps1`, `SHA256SUMS.txt`, `redist/`, the "EXTRACT ALL FILES" marker) | not installed | documentation, the old scripts this app replaces, and manifests only those scripts read |
 //!
 //! Existing files that would be overwritten are moved to `OptiScaler-F5 Backup/<stamp>/` (see `plan`), or kept, per the player.
@@ -41,6 +43,35 @@ pub enum Mapped {
     Install(String),
     /// Leave it out; the text says why (shown in the package summary).
     Skip(&'static str),
+}
+
+/// How a file of an optional pack is named among the staged files and in the install record: `pack:<id>/<path>`. A
+/// release entry can never start like this (`:` is refused).
+pub const PACK_SOURCE: &str = "pack:";
+/// Where the packs are unpacked, below the staging folder.
+pub const PACK_STAGE: &str = "extras-unpacked";
+
+/// Where a file of an optional pack goes, or None if the pack may not bring it. A kernels pack (`kernel_set` = its
+/// name) writes only into its own set's folder, a weights pack only brings `nr_weights/**`. Neither brings a program,
+/// apart from the engine dll at the top of a kernel set.
+pub fn map_pack(kernel_set: Option<&str>, path: &str) -> Option<String> {
+    let (from, to) = match kernel_set {
+        Some(set) => {
+            let dir = format!("OptiScaler/nr_kernels/{}/", set);
+            (dir.clone(), dir)
+        }
+        None => ("nr_weights/".to_string(), "OptiScaler/nr_weights/".to_string()),
+    };
+    let rest = path.get(from.len()..).filter(|r| !r.is_empty())?;
+    if !path[..from.len()].eq_ignore_ascii_case(&from) {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    let program = [".exe", ".dll", ".asi", ".sys", ".com", ".scr", ".msi", ".bat", ".cmd", ".ps1", ".vbs"].iter().any(|e| lower.ends_with(e));
+    if program && !(kernel_set.is_some() && lower == "nr_engine.dll") {
+        return None;
+    }
+    Some(format!("{}{}", to, rest))
 }
 
 pub fn check_proxy(name: &str) -> Result<&'static str> {

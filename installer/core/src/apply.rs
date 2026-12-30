@@ -15,7 +15,7 @@ use crate::progress::Progress;
 use crate::registry::{self, InstallRecord};
 use crate::remove;
 use crate::settings::store_default_ini;
-use crate::{ini, paths};
+use crate::{ini, paths, space};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -64,6 +64,8 @@ pub fn apply_with(plan: &Plan, staged: &StagedPackage, app: &AppDirs, log: &Logg
     for e in &plan.entries {
         e.check(&plan.proxy_name, &plan.exe)?;
     }
+    // Replaced files are only moved to the backup folder, so every byte of ours is new on the game's drive.
+    space::need(game_dir, plan.entries.iter().map(|e| match e { Entry::Add { size, .. } => *size, _ => 0 }).sum())?;
     let m = Manifest {
         version: 1,
         status: "applying".into(),

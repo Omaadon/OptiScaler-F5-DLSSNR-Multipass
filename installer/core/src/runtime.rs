@@ -142,6 +142,7 @@ pub fn download(app: &AppDirs, r: &Runtime, progress: &mut dyn FnMut(u64) -> boo
         sha256: r.zip_sha256.to_ascii_lowercase(),
         url: r.url.clone(),
         file: None,
+        packs: Vec::new(),
     };
     fetch::download(app, &offer, progress).map(|_| ())
 }

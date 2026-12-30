@@ -4,9 +4,10 @@
 //! The transfer is done by the curl.exe that is part of Windows. Redirects are not left to curl: every address is
 //! checked here first (https, GitHub's own hosts).
 use crate::error::{Error, Result};
-use crate::hashing::hash_file;
+use crate::hashing::{hash_file, sha256_bytes};
 use crate::log::AppDirs;
-use crate::paths;
+use crate::packs::{self, PackOffer};
+use crate::{paths, runtime, space};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -59,6 +60,8 @@ pub struct Offer {
     pub url: String,
     /// Where it is on this PC, if it was downloaded before and is still whole.
     pub file: Option<String>,
+    /// The release's optional packs.
+    pub packs: Vec<PackOffer>,
 }
 
 #[derive(Deserialize)]
@@ -91,18 +94,57 @@ pub fn read_offer(channel: Channel, json: &[u8]) -> Result<Offer> {
         _ => return Err(bad("it has more than one release zip")),
     };
     let name = paths::check_file_name(&a.name)?;
+    let sha256 = checked(&a, MAX_ZIP).map_err(bad)?;
+    let date = r.published_at.unwrap_or_default().chars().take(10).collect();
+    Ok(Offer { channel, name, date, size: a.size, sha256, url: a.browser_download_url, file: None, packs: Vec::new() })
+}
+
+/// The asset's SHA-256, if it can be downloaded and checked: it has a hash and a size that makes sense, and it is on
+/// our page.
+fn checked(a: &ApiAsset, max: u64) -> std::result::Result<String, &'static str> {
     let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default().to_ascii_lowercase();
     if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(bad("it has no SHA-256 to check the download with"));
+        return Err("it has no SHA-256 to check the download with");
     }
-    if a.size == 0 || a.size > MAX_ZIP {
-        return Err(bad("the size of its zip makes no sense"));
+    if a.size == 0 || a.size > max {
+        return Err("the size of its zip makes no sense");
     }
     if !a.browser_download_url.starts_with(&format!("https://github.com/{}/releases/download/", REPO)) {
-        return Err(bad("its zip is not on our GitHub page"));
+        return Err("its zip is not on our GitHub page");
     }
-    let date = r.published_at.unwrap_or_default().chars().take(10).collect();
-    Ok(Offer { channel, name, date, size: a.size, sha256, url: a.browser_download_url, file: None })
+    Ok(sha256)
+}
+
+/// Where the release's list of packs is, with its size and SHA-256. None if it has none that can be checked.
+pub fn list_asset(json: &[u8]) -> Option<(String, u64, String)> {
+    let r: ApiRelease = serde_json::from_slice(json).ok()?;
+    let a = r.assets.into_iter().find(|a| a.name == packs::LIST)?;
+    let sha256 = checked(&a, packs::MAX_LIST).ok()?;
+    Some((a.browser_download_url, a.size, sha256))
+}
+
+/// The packs on offer: the release's list joined with its zips. A list that is not the one GitHub names, or cannot be
+/// read, gives none; a pack whose zip is missing or cannot be checked is not offered. `card` is the PC's RTX
+/// generation.
+pub fn read_packs(json: &[u8], list: &[u8], card: Option<u32>) -> Vec<PackOffer> {
+    let Some((_, size, sha256)) = list_asset(json) else { return Vec::new() };
+    if list.len() as u64 != size || sha256_bytes(list) != sha256 {
+        return Vec::new();
+    }
+    let (Ok(release), Ok(list)) = (serde_json::from_slice::<ApiRelease>(json), packs::parse(list)) else { return Vec::new() };
+    list.into_iter()
+        .filter(|p| p.kind != packs::Kind::Builtin)
+        .filter_map(|p| {
+            let zip = p.zip.clone()?;
+            let a = release.assets.iter().find(|a| a.name == zip)?;
+            let sha256 = checked(a, MAX_ZIP).ok()?;
+            let blocked = packs::blocked(&p, card);
+            Some(PackOffer {
+                id: p.id, kind: p.kind, name: p.name, about: p.about, unpacked: p.unpacked, zip,
+                size: a.size, sha256, url: a.browser_download_url.clone(), blocked, downloaded: false,
+            })
+        })
+        .collect()
 }
 
 /// Ask GitHub what is there now. `progress` returns false to stop.
@@ -114,12 +156,59 @@ pub fn look_up(app: &AppDirs, channel: Channel, progress: &mut dyn FnMut(u64) ->
     let res = get(&api, &answer, MAX_ANSWER, github, progress)
         .and_then(|_| fs::read(&answer).map_err(|e| Error::io("read", &answer, e)));
     let _ = fs::remove_file(&answer);
-    let mut offer = read_offer(channel, &res?)?;
+    let json = res?;
+    let mut offer = read_offer(channel, &json)?;
     let have = dir.join(&offer.name);
-    if is_whole(&have, &offer) {
+    if is_whole(&have, offer.size, &offer.sha256) {
         offer.file = Some(have.display().to_string());
     }
+    // The extras are extra: whatever goes wrong with them, the release is still offered. Only Cancel stops.
+    if let Some((url, size, _)) = list_asset(&json) {
+        let part = dir.join("packs.json.part");
+        let list = get(&url, &part, size, github, progress).and_then(|_| fs::read(&part).map_err(|e| Error::io("read", &part, e)));
+        let _ = fs::remove_file(&part);
+        match list {
+            Ok(list) => offer.packs = read_packs(&json, &list, runtime::gpu_series()),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
+        }
+    }
+    for p in &mut offer.packs {
+        p.downloaded = pack_file(app, channel, p).is_ok_and(|f| is_whole(&f, p.size, &p.sha256));
+    }
     Ok(offer)
+}
+
+/// Where the offered release zip is (to be) kept.
+pub fn release_file(app: &AppDirs, offer: &Offer) -> PathBuf {
+    app.downloads().join(offer.channel.dir()).join(&offer.name)
+}
+
+/// Where a pack's zip is kept: its own folder per channel and pack, so one channel's clean-up never takes the
+/// other's.
+pub fn pack_file(app: &AppDirs, channel: Channel, p: &PackOffer) -> Result<PathBuf> {
+    let id = paths::check_file_name(&p.id)?;
+    Ok(app.downloads().join(channel.dir()).join("packs").join(id).join(paths::check_file_name(&p.zip)?))
+}
+
+/// Downloaded before? Only the size is looked at; the hash is checked when the pack is unpacked.
+pub fn have_pack(app: &AppDirs, channel: Channel, p: &PackOffer) -> bool {
+    pack_file(app, channel, p).is_ok_and(|f| fs::metadata(f).is_ok_and(|m| m.is_file() && m.len() == p.size))
+}
+
+/// Fetch a pack's zip, checked like the release zip.
+pub fn download_pack(app: &AppDirs, channel: Channel, p: &PackOffer, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
+    download_pack_from(app, channel, p, github, progress)
+}
+
+#[doc(hidden)] // tests use a local server
+pub fn download_pack_from(app: &AppDirs, channel: Channel, p: &PackOffer, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
+    let to = pack_file(app, channel, p)?;
+    if !is_whole(&to, p.size, &p.sha256) {
+        space::need(&app.downloads(), p.size)?;
+    }
+    save(&to, p.size, &p.sha256, &p.url, true, allowed, progress)?;
+    Ok(to)
 }
 
 /// Fetch the offered zip. `progress` gets the bytes so far and returns false to stop.
@@ -129,45 +218,52 @@ pub fn download(app: &AppDirs, offer: &Offer, progress: &mut dyn FnMut(u64) -> b
 
 #[doc(hidden)] // tests use a local server
 pub fn download_from(app: &AppDirs, offer: &Offer, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<PathBuf> {
-    let dir = app.downloads().join(offer.channel.dir());
-    fs::create_dir_all(&dir).map_err(|e| Error::io("create download folder", &dir, e))?;
-    let to = dir.join(paths::check_file_name(&offer.name)?);
-    if is_whole(&to, offer) {
-        return Ok(to);
+    let to = app.downloads().join(offer.channel.dir()).join(paths::check_file_name(&offer.name)?);
+    // players go back and forth between the Neural Rendering files
+    save(&to, offer.size, &offer.sha256, &offer.url, offer.channel != Channel::Runtime, allowed, progress)?;
+    Ok(to)
+}
+
+/// Download `url` to `to` unless the right file is there. With `keep_one` other zips in that folder go.
+fn save(to: &Path, size: u64, sha256: &str, url: &str, keep_one: bool, allowed: fn(&str) -> bool, progress: &mut dyn FnMut(u64) -> bool) -> Result<()> {
+    let dir = to.parent().ok_or_else(|| Error::Plan("the download has no folder".into()))?;
+    fs::create_dir_all(dir).map_err(|e| Error::io("create download folder", dir, e))?;
+    if is_whole(to, size, sha256) {
+        return Ok(());
     }
     // A download of a setup that was killed may still be writing: never share a name with it. Finished leftovers go.
-    for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.file_name().to_string_lossy().ends_with(".part") {
             let _ = fs::remove_file(e.path());
         }
     }
     let part = dir.join(format!("download-{}.part", std::process::id()));
-    let res = get(&offer.url, &part, offer.size, allowed, progress).and_then(|_| {
-        if !is_whole(&part, offer) {
+    let res = get(url, &part, size, allowed, progress).and_then(|_| {
+        if !is_whole(&part, size, sha256) {
             return Err(Error::Plan("The download is damaged: it is not the file GitHub lists. Try again.".into()));
         }
-        let _ = fs::remove_file(&to);
-        paths::retry(|| fs::rename(&part, &to)).map_err(|e| Error::io("save the download", &to, e))
+        let _ = fs::remove_file(to);
+        paths::retry(|| fs::rename(&part, to)).map_err(|e| Error::io("save the download", to, e))
     });
     if res.is_err() {
         let _ = fs::remove_file(&part);
     }
     res?;
-    if offer.channel == Channel::Runtime {
-        return Ok(to); // players go back and forth between these
+    if !keep_one {
+        return Ok(());
     }
-    // One zip per channel is kept; the one before it goes.
-    for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+    // One zip per channel (or per pack of a channel) is kept; the one before it goes.
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".zip") && e.path() != to;
         if old && e.file_type().map_or(false, |t| t.is_file()) {
             let _ = fs::remove_file(e.path());
         }
     }
-    Ok(to)
+    Ok(())
 }
 
-fn is_whole(p: &Path, offer: &Offer) -> bool {
-    fs::symlink_metadata(p).map_or(false, |m| m.is_file() && m.len() == offer.size) && hash_file(p).map_or(false, |h| h.0 == offer.sha256)
+pub(crate) fn is_whole(p: &Path, size: u64, sha256: &str) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() == size) && hash_file(p).is_ok_and(|h| h.0 == sha256)
 }
 
 /// https, and a host GitHub serves releases from.

@@ -1,6 +1,8 @@
 //! Open a release zip, refuse unsafe entries before extracting anything, stage the files we need.
 use crate::error::{Error, Result};
 use crate::hashing::hex;
+use crate::mapping::{PACK_SOURCE, PACK_STAGE};
+use crate::packs::Kind;
 use crate::paths;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -45,11 +47,23 @@ pub struct StagedPackage {
     pub files: Vec<StagedFile>,
     /// Zip files that were not extracted because the caller did not want them.
     pub skipped: Vec<String>,
+    /// Optional packs unpacked among them (see `packs`); their files are named `pack:<id>/<path in the pack>`.
+    pub packs: Vec<StagedPack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedPack {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
 }
 
 impl StagedPackage {
     pub fn path_of(&self, zip_path: &str) -> PathBuf {
-        paths::join(&self.root, zip_path)
+        match zip_path.strip_prefix(PACK_SOURCE) {
+            Some(rest) => paths::join(&self.root.join(PACK_STAGE), rest),
+            None => paths::join(&self.root, zip_path),
+        }
     }
     pub fn find(&self, zip_path: &str) -> Option<&StagedFile> {
         self.files.iter().find(|f| f.zip_path == zip_path)
@@ -236,6 +250,6 @@ impl Package {
             }
             files.push(StagedFile { zip_path: e.name.clone(), sha256: hex(&sha.finalize()), size });
         }
-        Ok(StagedPackage { root: staging_dir.to_path_buf(), files, skipped })
+        Ok(StagedPackage { root: staging_dir.to_path_buf(), files, skipped, packs: Vec::new() })
     }
 }
