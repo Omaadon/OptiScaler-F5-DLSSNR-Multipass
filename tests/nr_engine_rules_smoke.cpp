@@ -772,8 +772,35 @@ int main()
             CHECK(!HasRtx20Code(m));
             m.files.push_back({ "int8/a.sm75.cubin" });
             CHECK(HasRtx20Code(m));
+            CHECK(!IsRtx20Only(m)); // RTX 30 kernels are there too
             m.kind = Kind::Fp8;
-            CHECK(!HasRtx20Code(m));
+            CHECK(!HasRtx20Code(m) && !IsRtx20Only(m));
+        }
+        // A set with RTX 20 kernels only: every newer card is refused, and the line names the card it is for
+        {
+            Manifest m;
+            m.kind = Kind::Int8;
+            m.files.push_back({ "int8/int8_set1.bin" });
+            CHECK(!IsRtx20Only(m));
+            m.files.push_back({ "int8/a.sm75.cubin" });
+            CHECK(IsRtx20Only(m));
+            for (const char* newer : { ".sm86.cubin", ".sm89.cubin", ".sm120.cubin" })
+            {
+                Manifest both = m;
+                both.files.push_back({ std::string("int8/a") + newer });
+                CHECK(HasRtx20Code(both) && !IsRtx20Only(both));
+            }
+            auto only = [](const char* gpu) { return GpuRefusal(gpu, Kind::Int8, 0x10DE, true, true); };
+            CHECK(only("NVIDIA GeForce RTX 2060").empty() && only("NVIDIA TITAN RTX").empty() && only("Quadro RTX 4000").empty());
+            CHECK(only("NVIDIA GeForce RTX 5070 Ti") == "RTX 50" && only("NVIDIA GeForce RTX 4090") == "RTX 40");
+            CHECK(only("NVIDIA GeForce RTX 3060") == "RTX 30" && only("NVIDIA GeForce RTX 2050") == "RTX 30");
+            CHECK(only("NVIDIA RTX 2000 Ada Generation") == "RTX 40" && only("NVIDIA GeForce GTX 1660") == "GTX");
+            CHECK(GpuLine(Kind::Int8, "RTX 50", true) == "INT8 needs an RTX 20 GPU (this is RTX 50)");
+            EngineInput in;
+            in.kind = Kind::Int8;
+            in.gpuRefusal = "RTX 50";
+            in.rtx20Only = true;
+            CHECK(StatusFor(in).text == "Base is running: INT8 needs an RTX 20 GPU (this is RTX 50)");
         }
         CHECK(GpuRefusal("NVIDIA RTX A4000", Kind::Int8).empty() && GpuRefusal("NVIDIA RTX 2000 Ada Generation", Kind::Fp8).empty());
         CHECK(GpuRefusal("AMD Radeon RX 7900", Kind::Int8, 0x1002) == "a non-NVIDIA GPU");

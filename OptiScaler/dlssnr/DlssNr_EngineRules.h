@@ -46,7 +46,10 @@ enum class Kind
 
 inline const char* KindName(Kind k) { return k == Kind::Int8 ? "int8" : k == Kind::Fp8 ? "fp8" : "nvfp4"; }
 inline const char* KindLabel(Kind k) { return k == Kind::Int8 ? "INT8" : k == Kind::Fp8 ? "FP8" : "NVFP4"; }
-inline const char* KindGpuNeed(Kind k) { return k == Kind::Nvfp4 ? "an RTX 50 GPU" : "an RTX 30 or newer GPU"; }
+inline const char* KindGpuNeed(Kind k, bool rtx20Only = false)
+{
+    return rtx20Only ? "an RTX 20 GPU" : k == Kind::Nvfp4 ? "an RTX 50 GPU" : "an RTX 30 or newer GPU";
+}
 // Only the 4-bit plan hands the plugin its ViT launches by name, so only it can skip them
 inline bool KindHasReuse(Kind k) { return k == Kind::Nvfp4; }
 // INT8 and FP8 keep the records of every weights name they ran on the GPU (hundreds of MB each) until their objects of
@@ -695,15 +698,27 @@ inline bool HasRtx20Code(const Manifest& m)
     return false;
 }
 
+// A set with kernels for RTX 20 and for no other card: on RTX 30 and newer none of its files would load
+inline bool IsRtx20Only(const Manifest& m)
+{
+    if (!HasRtx20Code(m))
+        return false;
+    for (const auto& f : m.files)
+        if (f.path.ends_with(".sm86.cubin") || f.path.ends_with(".sm89.cubin") || f.path.ends_with(".sm120.cubin"))
+            return false;
+    return true;
+}
+
 // Why the engine cannot run on this GPU, by its name and vendor ("RTX 20", "RTX 30", "RTX 40", "GTX", "a non-NVIDIA
 // GPU"), or empty when it may. NVFP4 needs an RTX 50; INT8 and FP8 run on RTX 30, 40 and 50 (the lists name the code:
 // sm86 for RTX 30, sm89 for RTX 40, where the shared helper file falls back to sm86, sm120 for RTX 50). A vendor id of
 // 0 means unknown. A name this does not know is tried (workstation cards such as "RTX A4000" are Ampere). Turing cards
 // named "Quadro RTX nnnn" and "TITAN RTX" are RTX 20, the mobile "RTX 2050" is Ampere (RTX 30), and "RTX 2000 Ada"
 // style names are Ada (RTX 40).
-// `rtx20` = the set carries RTX 20 code (HasRtx20Code), so a Turing card may run it.
+// `rtx20` = the set carries RTX 20 code (HasRtx20Code), so a Turing card may run it; `rtx20Only` = it carries no other
+// (IsRtx20Only), so only a Turing card may.
 inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::Nvfp4, unsigned vendorId = 0,
-                              bool rtx20 = false)
+                              bool rtx20 = false, bool rtx20Only = false)
 {
     if (vendorId != 0 && vendorId != 0x10DE)
         return "a non-NVIDIA GPU";
@@ -719,23 +734,24 @@ inline std::string GpuRefusal(const std::string& adapterName, Kind kind = Kind::
         return {};
     at += 4;
     if (n.find(" ADA") != std::string::npos)
-        return kind == Kind::Nvfp4 ? "RTX 40" : std::string();
+        return kind == Kind::Nvfp4 || rtx20Only ? "RTX 40" : std::string();
     if (at + 4 <= n.size() && std::isdigit((unsigned char) n[at]) && std::isdigit((unsigned char) n[at + 1]) &&
         std::isdigit((unsigned char) n[at + 2]) && std::isdigit((unsigned char) n[at + 3]))
     {
         int family = (n[at] - '0') * 10 + (n[at + 1] - '0');
         if (family == 20 && n[at + 2] == '5' && n[at + 3] == '0')
             family = 30; // RTX 2050 (mobile) is an Ampere part
-        if ((family == 20 && !rtx20) || (kind == Kind::Nvfp4 && (family == 30 || family == 40)))
+        if ((family == 20 && !rtx20) || (family > 20 && rtx20Only) ||
+            (kind == Kind::Nvfp4 && (family == 30 || family == 40)))
             return "RTX " + std::to_string(family);
     }
     return {};
 }
 
 // The card reason of a set that can never run on this GPU, as the Kernels page says it (grey reason and status line)
-inline std::string GpuLine(Kind kind, const std::string& refusal)
+inline std::string GpuLine(Kind kind, const std::string& refusal, bool rtx20Only = false)
 {
-    return std::string(KindLabel(kind)) + " needs " + KindGpuNeed(kind) + " (this is " + refusal + ")";
+    return std::string(KindLabel(kind)) + " needs " + KindGpuNeed(kind, rtx20Only) + " (this is " + refusal + ")";
 }
 
 // The plugin of a set was loaded: does it know its kind? `setKind` is its nr_engine_set_kind (null = the plugin has
@@ -1644,6 +1660,7 @@ struct EngineInput
     bool manifestNewer = false; // the manifest asks for something only a newer OptiScaler runs
     std::string gpuName;        // the adapter, for "Active: ... on RTX 5070 Ti"
     std::string gpuRefusal;     // GpuRefusal(adapter)
+    bool rtx20Only = false;     // IsRtx20Only: gpuRefusal then says RTX 20 is what it needs
     bool checking = false;      // the files are being read
     unsigned long long checkedBytes = 0;
     unsigned long long totalBytes = 0;
@@ -1694,7 +1711,7 @@ inline EngineStatus StatusFor(const EngineInput& in)
         return { "Base is running: the set's files are damaged. Copy the nr_kernels folder again", 2, true };
     }
     if (!in.gpuRefusal.empty())
-        return { "Base is running: " + GpuLine(in.kind, in.gpuRefusal), 2, false };
+        return { "Base is running: " + GpuLine(in.kind, in.gpuRefusal, in.rtx20Only), 2, false };
     if (!in.filesRefusal.empty())
         return { in.filesRefusal + ". Base is running.", 2, true };
     if (in.checking)
