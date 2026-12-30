@@ -11799,7 +11799,7 @@ bool MenuCommon::RenderMenu()
     ctx.now = Util::MillisecondsNow();
     ctx.currentFeature = ctx.state.currentFeature;
     // The FSR1 owner may retire between the header and the settings page. Read its present snapshot instead.
-    if (SpatialPassDx12::Owns(ctx.currentFeature))
+    if (SpatialPassDx12::Owns(ctx.currentFeature) || SpatialPassDx11::Owns(ctx.currentFeature))
         ctx.currentFeature = nullptr;
 
     // Applied here, the feature isn't safe to read from the plugin's thread, kept until there is one

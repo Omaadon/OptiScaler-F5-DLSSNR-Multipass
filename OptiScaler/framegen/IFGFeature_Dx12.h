@@ -10,6 +10,7 @@
 
 #include <dxgi1_6.h>
 #include <d3d12.h>
+#include <wrl/client.h>
 
 struct Dx12Resource
 {
@@ -137,6 +138,16 @@ class IFGFeature_Dx12 : public virtual IFGFeature
 
     virtual void CreateContext(ID3D12Device* device, FG_Constants& fgConstants) = 0;
     virtual void EvaluateState(ID3D12Device* device, FG_Constants& fgConstants) = 0;
+    // No new evaluate follows a lost scene or a disabled replacement. Drop its slot owners as well as pausing FG.
+    void EndSpatialInput(ID3D12Device* device, bool enabled)
+    {
+        if (!enabled)
+            return EvaluateState(device, _constants);
+        OwnedLockGuard lock(Mutex, 555);
+        Disable();
+        if (!IsActive())
+            ReleaseResourceCopies();
+    }
 
     virtual bool SetResource(Dx12Resource* inputResource) = 0;
     void PinInput(const std::shared_ptr<void>& owner)
@@ -148,6 +159,15 @@ class IFGFeature_Dx12 : public virtual IFGFeature
     virtual void SetCommandQueue(FG_ResourceType type, ID3D12CommandQueue* queue) = 0;
 
     ID3D12GraphicsCommandList* GetUICommandList(int index = -1);
+    // The D3D11 bridge lends its output until the format conversion, not until the next upscaler submission.
+    bool SubmitHudless(UINT index, Microsoft::WRL::ComPtr<ID3D12Fence>& fence, UINT64& value)
+    {
+        if (index >= BUFFER_COUNT || !_uiCommandListResetted[index])
+            return false;
+        fence = _uiFence;
+        value = _uiAllocatorFenceValues[index];
+        return SubmitUICommandList(index);
+    }
     ID3D12GraphicsCommandList* GetSCCommandList(int index = -1);
 
     LockedDx12Resource GetResource(FG_ResourceType type, int index = -1);

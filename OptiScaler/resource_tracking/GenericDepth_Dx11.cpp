@@ -333,7 +333,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* This, UINT VertexCount, UINT 
         g_core.OnDraw((uint64_t) (size_t) This, VertexCount, 1);
         if (g_installed)
             native::lowlatency::OnFirstSubmit();
-        if (g_spatial && VertexCount == 3 && !StartVertexLocation && SpatialPassDx11::Replace(This))
+        if (g_spatial && VertexCount == 3 && !StartVertexLocation && SpatialPassDx11::Replace(This, o_Draw))
             return;
     }
 

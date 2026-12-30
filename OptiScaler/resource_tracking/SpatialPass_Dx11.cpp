@@ -9,6 +9,7 @@
 #include <dlssnr/DlssNrFeature_Dx12.h>
 #include <format>
 #include <hooks/ListHooks.h>
+#include <inputs/FG/Upscaler_Inputs_Dx12.h>
 #include <misc/IdentifyGpu.h>
 #include <native/DepthCopyDx11.h>
 #include <native/DepthFinderCore.h>
@@ -32,16 +33,19 @@ using Texture = ID3D11Texture2D;
 using List = ID3D12GraphicsCommandList;
 constexpr auto fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr const char* pipelineBusy = "Pipeline busy: 32 frames pending";
+constexpr const char* lostGuides = "FSR FG lost current scene guides";
 constexpr GUID easuTag = { 0x848692ad, 0x909a, 0x423e, { 0xb7, 0xfa, 0x06, 0x32, 0xab, 0x7d, 0x23, 0x7b } };
 struct Binding
 {
     UINT srv, cb;
+    bool rcas;
 };
 
 HRESULT(STDMETHODCALLTYPE* createPS)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, Shader**);
 void(STDMETHODCALLTYPE* setPS)(Context*, Shader*, ID3D11ClassInstance* const*, UINT);
 bool installed = false;
 std::atomic<const char*> status { "Restart to install the D3D11 hooks" };
+std::atomic<const void*> currentInput {};
 
 // Creation can run on worker threads. A bit only invites a check; the shader itself owns its identity.
 std::atomic_bool candidates[4096] {};
@@ -55,11 +59,14 @@ HRESULT STDMETHODCALLTYPE CreatePS(ID3D11Device* device, const void* code, SIZE_
     if (SUCCEEDED(hr) && shader && *shader && code && !linkage)
     {
         const auto info = native::fsr1::Classify(code, length);
-        if (info.pass == native::fsr1::Pass::Easu && info.stage == native::fsr1::Stage::Pixel && !info.uber &&
+        const bool rcas = info.pass == native::fsr1::Pass::Rcas &&
+                          State::Instance().activeFgInput == FGInput::Upscaler &&
+                          State::Instance().activeFgOutput == FGOutput::FSRFG;
+        if ((info.pass == native::fsr1::Pass::Easu || rcas) && info.stage == native::fsr1::Stage::Pixel && !info.uber &&
             UINT(info.textureRegister) < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT &&
             UINT(info.constantRegister) < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
         {
-            const Binding binding { UINT(info.textureRegister), UINT(info.constantRegister) };
+            const Binding binding { UINT(info.textureRegister), UINT(info.constantRegister), rcas };
             if (SUCCEEDED((*shader)->SetPrivateData(easuTag, sizeof(binding), &binding)))
                 Bucket(*shader) = true;
         }
@@ -160,7 +167,10 @@ struct Pass
             return { "EASU output does not match the display",
                      std::format(" ({}x{} vs {}x{})", output.w, output.h, display.w, display.h) };
         // Constants::Check verifies full coverage at admission; the game can round the two axes independently.
-        if (input.w >= output.w || input.h >= output.h || output.w > 3 * input.w || output.h > 3 * input.h)
+        if (binding.rcas && input != output)
+            return { "RCAS changes the picture size" };
+        if (!binding.rcas &&
+            (input.w >= output.w || input.h >= output.h || output.w > 3 * input.w || output.h > 3 * input.h))
             return { "EASU scale outside (1x, 3x]",
                      std::format(" ({}x{} -> {}x{})", input.w, input.h, output.w, output.h) };
 
@@ -216,6 +226,8 @@ struct Pass
         if (predicate)
             return { "EASU draw is predicated" };
 
+        if (binding.rcas)
+            return {};
         context->PSGetConstantBuffers1(binding.cb, 1, &constants, &first, &count);
         if (!constants)
             return { "EASU constant buffer missing", std::format(" (b{})", binding.cb) };
@@ -367,20 +379,162 @@ struct Bridge
     native::SharedFence fence;
     native::SharedTexture color, depth, output;
     native::NativeProducer producer;
-    native::ScaledUpscaler scaler;
+    std::shared_ptr<native::ScaledUpscaler> scaler = std::make_shared<native::ScaledUpscaler>();
     UINT64 prepared = 0;
     UINT slot = 0;
     bool ready = false;
 
+    HWND window = nullptr;
+    IUnknown* gameQueue = nullptr;
+    IFGFeature_Dx12* consumer = nullptr;
+    const char* fgError = nullptr;
+    ComPtr<Texture> easuOutput;
+    UINT64 fgFrame = 0, uiDone = 0;
+    ComPtr<ID3D12Fence> uiFence;
+    UINT delivered = 0;
+
     ~Bridge()
     {
+        Unpublish();
         output.Reset();
         depth.Reset();
         color.Reset();
         fence.Reset();
     }
 
-    bool Finished() const { return !fence.Ready() || fence.Fence12()->GetCompletedValue() >= fence.Value(); }
+    bool Finished() const
+    {
+        return (!fence.Ready() || fence.Fence12()->GetCompletedValue() >= fence.Value()) &&
+               (!uiFence || uiFence->GetCompletedValue() >= uiDone);
+    }
+
+    void Unpublish()
+    {
+        if (!consumer)
+            return;
+        auto& current = State::Instance().currentFeature;
+        if (current == scaler->Feature())
+            current = nullptr;
+        currentInput = nullptr;
+        consumer = nullptr;
+        fgFrame = delivered = 0;
+        easuOutput.Reset();
+    }
+
+    void RejectFG(const char* reason)
+    {
+        fgError = reason;
+        status = reason;
+        LOG_WARN("FSR1 (D3D11): FSR 4 continues without FG: {}", reason);
+    }
+
+    void PauseFG(const char* reason = nullptr)
+    {
+        if (consumer && consumer == State::Instance().currentFG && !State::Instance().isShuttingDown)
+            consumer->EndSpatialInput(device.Get(), Config::Instance()->IsFGEnabled());
+        if (delivered)
+            LOG_INFO("FSR1 (D3D11): FSR FG input ended after {} guide and post-RCAS pairs", delivered);
+        Unpublish();
+        if (reason)
+            RejectFG(reason);
+    }
+
+    void Feed(List* list, const native::NativeFrame& guides, Texture* target)
+    {
+        auto& state = State::Instance();
+        const auto& cfg = *Config::Instance();
+        if (!window || fgError || !cfg.IsFGEnabled() || state.isShuttingDown)
+            return;
+        auto* fg = state.currentFG;
+        if (!BridgeRoute() || !fg || !fg->SwapchainContext() || fg->Hwnd() != window ||
+            fg->GameCommandQueue() != gameQueue)
+            return RejectFG("FSR FG requires the game's bridge and queue");
+        if (cfg.FGDisableHudless.value_or_default())
+            return RejectFG("FSR FG requires HUD-less capture");
+        if (!guides.depth || !guides.motion)
+        {
+            if (delivered)
+                RejectFG(lostGuides);
+            else
+                status = "FSR 4 (D3D11), waiting for scene guides";
+            return;
+        }
+
+        consumer = fg;
+        currentInput = static_cast<IFeature*>(scaler->Feature());
+        state.currentFeature = scaler->Feature();
+        UpscalerInputsDx12::Init(device.Get());
+        constexpr auto source = UpscalerInputsDx12::Source::Spatial;
+        const bool hadContext = fg->FrameGenerationContext() != nullptr;
+        const bool paused = fg->IsPaused();
+        UpscalerInputsDx12::UpscaleStart(list, scaler->Parameters(), scaler->Feature(), source);
+        UpscalerInputsDx12::UpscaleEnd(list, scaler->Parameters(), scaler->Feature(), source);
+        if (!hadContext && !fg->FrameGenerationContext())
+            return RejectFG("FSR FG could not create its context");
+        if (fg->IsPaused() || (paused && !fg->IsActive()) || !fg->FrameGenerationContext())
+        {
+            status = "FSR 4 (D3D11), preparing FSR FG";
+            return;
+        }
+        if (!fg->IsGenerating() || !fg->IsResourceReady(FG_ResourceType::Depth) ||
+            !fg->IsResourceReady(FG_ResourceType::Velocity) || fg->GetIndex() != fg->GetIndexWillBeDispatched())
+            return RejectFG("FSR FG did not accept the current guides");
+
+        // The guides are copied on this bank's list. Pin the feature (including its shared output) for the FG slot.
+        fg->PinInput(scaler);
+        fgFrame = fg->FrameCount();
+        easuOutput = target;
+    }
+
+    void FinishFG(ID3D12CommandQueue* copyQueue, bool transition)
+    {
+        if (!window)
+            return;
+        const bool enabled = Config::Instance()->IsFGEnabled();
+        // Even a rejected pair can have a guide copy in Run's list. Retire only after that list has been submitted.
+        if (!enabled || transition || fgError)
+        {
+            if (!enabled && !transition && (consumer || fgError))
+                status = "FSR 4 (D3D11)";
+            PauseFG();
+            if (!enabled)
+                fgError = nullptr;
+            return;
+        }
+        if (!fgFrame)
+            return;
+        auto* fg = State::Instance().currentFG;
+        if (!fg || fg != consumer || fg->FrameCount() != fgFrame || !fg->IsGenerating() || copyQueue != queue.Get() ||
+            fg->GameCommandQueue() != gameQueue)
+            return PauseFG("FSR FG lost the bridge frame or queue");
+        if (easuOutput)
+            return PauseFG("FSR FG requires game RCAS after EASU");
+
+        // Present has queued the D3D11 fence wait. Convert directly from the shared image on that same queue.
+        // Submit now: the next FSR 4 evaluation must follow this read even if the SDK skips its Present.
+        Dx12Resource image {};
+        image.type = FG_ResourceType::HudlessColor;
+        image.resource = output.Res12();
+        image.width = output.Width();
+        image.height = output.Height();
+        image.validity = FG_ResourceValidity::UntilPresent;
+        image.frameIndex = fg->GetIndex();
+        const bool accepted = fg->SetResource(&image);
+        const bool submitted = fg->SubmitHudless(image.frameIndex, uiFence, uiDone);
+        bool converted = false;
+        if (accepted && submitted && fg->IsResourceReady(image.type, image.frameIndex))
+        {
+            auto view = fg->GetResource(image.type, image.frameIndex);
+            converted = view && view->copy && view->copy != image.resource;
+        }
+        if (!converted)
+            return PauseFG("FSR FG could not convert the RCAS picture");
+        fgFrame = 0;
+        status = "FSR 4 (D3D11), FSR FG inputs ready";
+        if (++delivered == 1 || delivered % 600 == 0)
+            LOG_INFO("FSR1 (D3D11): {} guide and post-RCAS pairs delivered to FSR FG, frame {}", delivered,
+                     fg->FrameCount());
+    }
 
     bool SameAdapter(ID3D11Device* game)
     {
@@ -415,6 +569,8 @@ struct Bridge
         queue = WithDx12::GetD3D12CommandQueue();
         if (!device || !queue || !SameAdapter(game))
             return "No matching D3D12 device and direct queue";
+        if (window)
+            gameQueue = Util::RealObjectIdentity(queue.Get());
         if (!fence.Create(device.Get(), game))
             return "Cannot share a fence";
         if (!color.Create(game, input.w, input.h, fp16, D3D11_BIND_SHADER_RESOURCE) ||
@@ -439,9 +595,9 @@ struct Bridge
                                                 display.h,    fp16,          fp16,    false };
         auto* list = banks[0].list.Get();
         OutputBarrier(list, true);
-        if (!scaler.Prepare(list, key, producer, output.Res12()))
-            return scaler.Feature() && scaler.Feature()->Version().major != 4 ? "FFX did not select FSR 4"
-                                                                              : "FSR 4 preparation failed";
+        if (!scaler->Prepare(list, key, producer, output.Res12()))
+            return scaler->Feature() && scaler->Feature()->Version().major != 4 ? "FFX did not select FSR 4"
+                                                                                : "FSR 4 preparation failed";
         OutputBarrier(list, false);
         if (FAILED(list->Close()))
             return "Cannot close preparation list";
@@ -462,7 +618,7 @@ struct Bridge
             return nullptr;
         for (UINT i = 0; i < std::size(banks); ++i)
             producer.FinishCut(i, false);
-        scaler.FinishPreparation();
+        scaler->FinishPreparation();
         ready = true;
         return nullptr;
     }
@@ -512,9 +668,14 @@ struct Bridge
         if (pass)
         {
             OutputBarrier(list, true);
-            const auto result =
-                producer.RecordInList(list, frame, region, [&](List* cmd, const native::NativeFrame& guides)
-                                      { return scaler.Record(cmd, guides, region, {}); });
+            const auto result = producer.RecordInList(list, frame, region,
+                                                      [&](List* cmd, const native::NativeFrame& guides)
+                                                      {
+                                                          if (!scaler->Record(cmd, guides, region, {}))
+                                                              return false;
+                                                          Feed(cmd, guides, pass->target.Get());
+                                                          return true;
+                                                      });
             if (!result.nativeRan)
                 return result.stoppedAt ? result.stoppedAt : "FSR 4 dispatch failed";
             OutputBarrier(list, false);
@@ -563,7 +724,6 @@ struct Bridge
 
 struct Session
 {
-    HWND bridgeWindow = nullptr;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11Device> game;
     ComPtr<Shader> verified;
@@ -577,11 +737,30 @@ struct Session
 
     void Stop(const char* reason, std::string_view details = {})
     {
+        if (bridge.consumer)
+            bridge.PauseFG();
         if (!stopped)
             LOG_WARN("FSR1 (D3D11): stopped: {}{}. Replaced {}, original in steady state {}, pipeline busy {}", reason,
                      details, replaced, originals, busy);
         status = reason;
         stopped = true;
+    }
+
+    bool Sharpen(Binding binding, Context* ctx, DrawTriangle draw)
+    {
+        if (!bridge.easuOutput)
+            return false;
+        Pass pass;
+        if (pass.Resolve(context.Get(), binding, display).reason || pass.color.Get() != bridge.easuOutput.Get())
+            return false;
+
+        draw(ctx, 3, 0);
+        // The game has already read its EASU target. The D3D11 context first copied the shared UAV into it.
+        ctx->CopyResource(bridge.output.Tex11(), pass.target.Get());
+        bridge.easuOutput.Reset();
+        if (FAILED(context->Signal(bridge.fence.Fence11(), bridge.fence.Next())))
+            bridge.RejectFG("FSR FG could not fence the RCAS picture");
+        return true;
     }
 
     bool Draw(Shader* shader, Binding binding)
@@ -713,7 +892,7 @@ struct Session
                     return Stop(failure);
                 if (bridge.ready)
                 {
-                    const auto version = bridge.scaler.Feature()->Version();
+                    const auto version = bridge.scaler->Feature()->Version();
                     status = "FSR 4 (D3D11)";
                     LOG_INFO("FSR1 (D3D11): FSR {}.{}.{} ready, FP16 {}x{} -> {}x{}, SDR, reversed depth {}, "
                              "nonlinear {}, sRGB {}, game RCAS",
@@ -739,7 +918,9 @@ struct Session
                 recovering = false;
                 reset = true;
                 phase = replaced = originals = noPass = noDepth = noJitter = busy = 0;
-                status = "FSR 4 (D3D11)";
+                if (bridge.fgError == lostGuides)
+                    bridge.fgError = nullptr;
+                status = bridge.fgError ? bridge.fgError : "FSR 4 (D3D11)";
             }
         }
         else
@@ -793,6 +974,7 @@ std::atomic_bool detached { false };
 
 const char* Status() { return detached ? "Waiting for native D3D11" : status.load(); }
 bool OwnsContext() { return !detached && session && !session->stopped; }
+bool Owns(const void* feature) { return feature && currentInput.load() == feature; }
 
 bool Attach(void* create, void* set)
 {
@@ -824,7 +1006,8 @@ bool BridgeRoute()
            state.activeFgOutput == FGOutput::FSRFG;
 }
 
-void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow)
+void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow,
+             ID3D12CommandQueue* copyQueue)
 {
     if (!installed)
         return;
@@ -849,6 +1032,9 @@ void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND 
     }
     const auto& cfg = *Config::Instance();
     const bool enabled = cfg.ReplaceGameFsr1.value_or_default();
+    if (session)
+        session->bridge.FinishFG(copyQueue,
+                                 !enabled || session->stopped || session->resizing || !session->seen || !bridge);
     if (!enabled)
         blocked = false;
     if (session && (!enabled || session->stopped))
@@ -869,7 +1055,7 @@ void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND 
         Context* immediate = nullptr;
         const char* error = GenericDepthDx11::WatchSpatialContext(chain, immediate);
         session = new Session;
-        session->bridgeWindow = bridgeWindow;
+        session->bridge.window = bridgeWindow;
         if (error)
             return session->Stop(error);
         immediate->GetDevice(&session->game);
@@ -963,7 +1149,7 @@ bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIE
     return true;
 }
 
-bool Replace(Context* context)
+bool Replace(Context* context, DrawTriangle draw)
 {
     if (!possible || !OwnsContext() || session->resizing)
         return false;
@@ -973,6 +1159,8 @@ bool Replace(Context* context)
     UINT bytes = sizeof(binding);
     if (!shader || shader->GetPrivateData(easuTag, &bytes, &binding) != S_OK || bytes != sizeof(binding))
         return false;
+    if (binding.rcas)
+        return session->Sharpen(binding, context, draw);
     return session->Draw(shader.Get(), binding);
 }
 } // namespace SpatialPassDx11

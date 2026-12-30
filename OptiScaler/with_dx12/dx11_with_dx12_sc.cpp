@@ -528,7 +528,10 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 
     // The hidden D3D11 chain has the game's context. Only this wrapper presents a game frame, even when FG is off.
     const bool spatial = SpatialPassDx11::OwnsContext();
-    SpatialPassDx11::Present(_real, this, tracked && State::Instance().currentFGSwapchain == _fgSwapChain, _handle);
+    const bool fgHookedPresenter =
+        State::Instance().currentFGSwapchain == _fgSwapChain && !FGHooks::IsDx12InteropPresentSC(_fgSwapChain);
+    SpatialPassDx11::Present(_real, this, tracked && State::Instance().currentFGSwapchain == _fgSwapChain, _handle,
+                             frameCopied && fgHookedPresenter ? _dx12CommandQueue : nullptr);
     if (spatial || SpatialPassDx11::OwnsContext())
         NativeMotionDx11::CloseFrame(_real);
     else if (frameCopied)
@@ -541,9 +544,6 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
 
     if (!frameCopied)
         LOG_ERROR("Interop copy failed, presenting without the new frame");
-
-    const bool fgHookedPresenter =
-        State::Instance().currentFGSwapchain == _fgSwapChain && !FGHooks::IsDx12InteropPresentSC(_fgSwapChain);
 
     // The game-facing DX11 swapchain is never presented in this wrapper.
     // For a plain external DX12 presenter, draw Opti's overlay here.
