@@ -520,7 +520,7 @@ struct Session
     Bridge bridge;
     UINT consecutive = 0, phase = 0, replaced = 0, originals = 0, noPass = 0, noDepth = 0, noJitter = 0, busy = 0;
     UINT seen = 0, recoveryPasses = 0, ambiguous = 0;
-    bool recovering = false, reset = true, stopped = false;
+    bool recovering = false, resizing = false, reset = true, stopped = false;
 
     void Stop(const char* reason)
     {
@@ -546,13 +546,43 @@ struct Session
             return false;
         }
         const bool duplicate = seen && !recovering;
-        if (duplicate || (verified && (scene.input != pass.input || verified.Get() != shader)))
+        const bool changed = verified && scene.input != pass.input;
+        if (duplicate || (verified && !changed && verified.Get() != shader))
         {
             originals += bridge.ready;
-            Stop(duplicate ? "More than one EASU per frame" : "EASU shader or input size changed");
+            Stop(duplicate ? "More than one EASU per frame" : "EASU shader changed");
             return false;
         }
         ++seen;
+        if (changed && seen == 1)
+        {
+            if (bridge.prepared)
+            {
+                // A provisional recovery copy may follow the last output fence. Never signal past an unfinished
+                // D3D12 preparation: only a published bridge can have such a D3D11 copy.
+                if (recovering && FAILED(context->Signal(bridge.fence.Fence11(), bridge.fence.Next())))
+                {
+                    Stop("Cannot signal D3D11 scale transition");
+                    return false;
+                }
+                resizing = true;
+                scene.x = scene.y = 0;
+                status = "Waiting for a stable render scale";
+                LOG_INFO("FSR1 (D3D11): input {}x{} -> {}x{}, retiring bridge, replaced {}, original {}, no pass {}, "
+                         "pipeline busy {}, no current depth {}, no jitter {}",
+                         scene.input.w, scene.input.h, pass.input.w, pass.input.h, replaced, originals, noPass, busy,
+                         noDepth, noJitter);
+                return false;
+            }
+
+            // Still moving the slider during admission. None of the previous size's evidence applies.
+            scene.input = {};
+            scene.Next();
+            scene.selector.Reset();
+            scene.pick = {};
+            constants.staging.Reset();
+            consecutive = 0;
+        }
         if (recovering)
         {
             // Keep the seed paired with its own constant range until the non-blocking read completes.
@@ -613,7 +643,7 @@ struct Session
         }
         if (!bridge.ready)
         {
-            consecutive = seen && depth ? consecutive + 1 : 0;
+            consecutive = single ? consecutive + 1 : 0;
             if (seen && !constants.staging && !bridge.prepared)
             {
                 status = "Waiting for scene depth";
@@ -772,6 +802,15 @@ void Present(IDXGISwapChain* chain)
     const Size size { desc.BufferDesc.Width, desc.BufferDesc.Height };
     if (session->scene.input.w && session->display != size)
         return session->Stop("Output size changed");
+    if (session->resizing)
+    {
+        if (!session->bridge.Finished())
+            return;
+        if (session->bridge.fence.Fence12()->GetCompletedValue() == UINT64_MAX)
+            return session->Stop("D3D12 device removed during scale transition");
+        delete std::exchange(session, nullptr);
+        return;
+    }
     session->display = size;
     session->EndFrame();
 }
@@ -834,7 +873,7 @@ bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIE
 
 bool Replace(Context* context)
 {
-    if (!possible || !session || session->stopped)
+    if (!possible || !session || session->stopped || session->resizing)
         return false;
     ComPtr<Shader> shader;
     context->PSGetShader(&shader, nullptr, nullptr);
