@@ -1,8 +1,8 @@
 // nr_engine_*.dll: the NVFP4, INT8 and FP8 Neural Rendering engines as one plugin source.
 //
 // A third party's host (wilsjo/, GPL-3.0, copied with a few small edits of ours, see its SOURCE.txt) records one whole
-// Model A pass (or, on the INT8 engine from a plan and records of a set that has Model B, one Model B pass) on the
-// caller's command list through the driver's CUDA-on-D3D12
+// Model A pass (or, on the INT8 and NVFP4 engines from a plan and records of a set that has Model B, one Model B pass)
+// on the caller's command list through the driver's CUDA-on-D3D12
 // entry points, from 4-bit, INT8 or FP8 kernels and weights the player supplies. One build runs all three kinds.
 // Which kind this copy of the DLL runs is told once, before
 // anything else, by nr_engine_set_kind (no call = NVFP4, what the first packs did); it cannot change after the 4-bit
@@ -12,8 +12,10 @@
 // / _release / _error), so the pipeline can call it the way it calls the forwarder, plus a few exports the engine needs
 // (nr_engine_*).
 //
-// Model B (the small network, Preset B): the INT8 engine can run it too, from a plan and records in their own folder
-// (nr_engine_configure_b). dlssnr_call_create says which model with its preset: 2 = Model B, anything else = Model A.
+// Model B (the small network, Preset B): the INT8 and NVFP4 engines can run it too, from a plan and records in their
+// own folder (nr_engine_configure_b). In the NVFP4 engine its split, transformer and feed-forward layers are 4-bit; the
+// rest runs FP8 kernels (the pack's host4 folder, and its fp8 folder for the blocks Model A runs in 4 bits there).
+// dlssnr_call_create says which model with its preset: 2 = Model B, anything else = Model A.
 // Both use the same kernels (the pack folder) and the same device objects; every feature is one host of one model. A
 // plugin without nr_engine_configure_b is one that cannot run Model B (the caller then keeps Preset B on the DLL).
 //
@@ -114,7 +116,7 @@ std::recursive_mutex g_mutex; // the exports are called from the render thread; 
 std::set<Feature*> g_features;
 fs::path g_pack;
 unsigned g_set = 0;
-fs::path g_packB; // Model B's plan and records (INT8 only), set by nr_engine_configure_b
+fs::path g_packB; // Model B's plan and records (INT8 and NVFP4), set by nr_engine_configure_b
 unsigned g_setB = 0;
 bool g_haveB = false;
 bool g_layersOn = false;
@@ -130,7 +132,7 @@ void Log(const char* line)
         fprintf(stderr, "%s\n", line);
 }
 
-// True when a records list (int8_set<n>.txt) has a "blendweight <hex>" line
+// True when a records list (int8_set<n>.txt, fp8b_set<n>.txt) has a "blendweight <hex>" line
 bool RecordsHaveBlendWeight(const fs::path& txt)
 {
     std::ifstream in(txt);
@@ -185,6 +187,13 @@ void EnsureLayers(const fs::path& pack)
     n.family[NrNet4::Split].groups = 63;
     n.family[NrNet4::Vit].groups = 7;
     n.family[NrNet4::Split].trained = n.family[NrNet4::Vit].trained = true;
+#ifdef NR_ENGINE_TEST_FP8_LAYERS
+    // A bench build only (tests/life.cpp): the 4-bit layers are there but run nothing, so Model B in the 4-bit host
+    // must give the FP8 engine's picture bit for bit
+    n.family[NrNet4::Split].slots = n.family[NrNet4::Vit].slots = { 0, 0 };
+    f.nativeMinTokens = ~0u;
+    NrFfnV2::Enable(f);
+#endif
     NrNet4::Enable(n);
 
     g_pack = pack;
@@ -264,9 +273,11 @@ NR_ENGINE_API int nr_engine_configure(const wchar_t* packDir, int weightSet)
     }
 }
 
-// Model B (the small network, Preset B): the folder that holds its plan (modelB_i8.plan) and its records
-// (int8_set<n>.bin / .txt), and its weights number (1 to 7). INT8 only: the kernels are the pack's. Takes effect at the
-// next create with preset 2; features that exist keep theirs. Returns 1, or 0 with dlssnr_call_error saying why.
+// Model B (the small network, Preset B): the folder that holds its plan and its records, and its weights number (1 to
+// 7). INT8: modelB_i8.plan and int8_set<n>.bin / .txt. NVFP4: modelB_fp4.plan, fp8b_set<n>.bin / .txt (FP8 records of
+// every launch), ffn4b_set<n>.bin / .txt, split4b_set<n>.bin and vit4b_set<n>.bin. The kernels are the pack's. Takes
+// effect at the next create with preset 2; features that exist keep theirs. Returns 1, or 0 with dlssnr_call_error
+// saying why.
 NR_ENGINE_API int nr_engine_configure_b(const wchar_t* folderB, int weightSet)
 {
     try
@@ -274,8 +285,8 @@ NR_ENGINE_API int nr_engine_configure_b(const wchar_t* folderB, int weightSet)
         std::lock_guard<std::recursive_mutex> lock(g_mutex);
         g_error.clear();
 
-        if (g_kind != Kind::Int8)
-            throw std::runtime_error("Model B runs on the INT8 engine only");
+        if (g_kind == Kind::Fp8)
+            throw std::runtime_error("Model B runs on the INT8 and NVFP4 engines only");
 
         if (!folderB || !*folderB)
             throw std::runtime_error("no Model B folder");
@@ -299,6 +310,10 @@ NR_ENGINE_API int nr_engine_configure_b(const wchar_t* folderB, int weightSet)
         return 0;
     }
 }
+
+// The engine kinds this DLL runs Model B on, one bit each (1 << kind). A DLL that has nr_engine_configure_b and not
+// this export runs it on INT8 only.
+NR_ENGINE_API int nr_engine_model_b_kinds() { return 1 << (int) Kind::Nvfp4 | 1 << (int) Kind::Int8; }
 
 // Which engine this copy of the DLL is: 0 NVFP4, 1 INT8, 2 FP8. Once, before the first create; a different kind after
 // features exist or the 4-bit layers are on is refused (their kernels and the host state of the first kind stay in the
@@ -358,7 +373,7 @@ NR_ENGINE_API void nr_engine_set_log(void (*log)(const char* line)) { g_userLog 
 NR_ENGINE_API const char* dlssnr_call_error() { return g_error.c_str(); }
 
 // Same shape as the forwarder's create. Used from it: device, width, height (the model's size; at least 64) and the
-// preset, which here only says the network: 2 = Model B (the INT8 engine, after nr_engine_configure_b), anything else =
+// preset, which here only says the network: 2 = Model B (INT8 and NVFP4, after nr_engine_configure_b), anything else =
 // Model A. The NGX snippet and data paths, the capability block and the look values are the NVIDIA runtime's: here the
 // weight set comes from nr_engine_configure and the look values arrive with each evaluation. `cmd` is not used: the
 // host uploads its weights on its own queue.
@@ -394,13 +409,35 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
         NrHost::Options options;
         const bool modelB = preset == 2;
 
-        if (modelB && (g_kind != Kind::Int8 || !g_haveB))
+        if (modelB && !g_haveB)
             throw std::runtime_error("no Model B folder (nr_engine_configure_b was not called)");
+
+        const std::wstring numberB = std::to_wstring(g_setB);
+        // Model B's history blend weight is its own (Model A's would blur it): a records list without the line is
+        // refused instead of run with the wrong value
+        const auto needBlendWeight = [&](const wchar_t* list)
+        {
+            if (!RecordsHaveBlendWeight(g_packB / (list + numberB + L".txt")))
+                throw std::runtime_error("Model B's records list has no blendweight line (copy the nr_kernels folder "
+                                         "again)");
+        };
 
         if (g_kind == Kind::Nvfp4)
         {
             EnsureLayers(g_pack);
             options = NrHost::FourBitOptions(g_pack, false);
+            if (modelB)
+            {
+                options.plan = g_packB / L"modelB_fp4.plan";
+                options.records = g_packB;
+                options.recordsName = "fp8b_set";
+                options.fp8Kernels = g_pack / L"fp8";
+                options.model = { g_packB / (L"split4b_set" + numberB + L".bin"),
+                                  g_packB / (L"vit4b_set" + numberB + L".bin"),
+                                  g_packB / (L"ffn4b_set" + numberB + L".bin"),
+                                  g_packB / (L"ffn4b_set" + numberB + L".txt") };
+                needBlendWeight(L"fp8b_set");
+            }
         }
         else if (g_kind == Kind::Int8)
         {
@@ -412,11 +449,7 @@ NR_ENGINE_API void* dlssnr_call_create(const wchar_t* snippetPath, const wchar_t
                 // The small network: its own plan and records, the same kernels and manifests as Model A's
                 options.plan = g_packB / L"modelB_i8.plan";
                 options.records = g_packB;
-                // Model B's history blend weight is its own (Model A's would blur it): a records list without the
-                // line is refused instead of run with the wrong value
-                if (!RecordsHaveBlendWeight(g_packB / (L"int8_set" + std::to_wstring(g_setB) + L".txt")))
-                    throw std::runtime_error("Model B's records list has no blendweight line (copy the nr_kernels "
-                                             "folder again)");
+                needBlendWeight(L"int8_set");
             }
         }
         else

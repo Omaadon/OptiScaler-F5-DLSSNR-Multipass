@@ -19,6 +19,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +44,13 @@ struct Options {
     unsigned layout = 3109;
     std::filesystem::path trace, report;
     std::filesystem::path timing;       // NR_HOST_TIMING: GPU microseconds per launch (lab)
+    // The four-bit host with a model that is not Model A (Model B): `records` then holds FP8 records of every launch and
+    // these files hold the four-bit ones, in the layouts of split4.bin, vit4.bin, ffn_v2_trained.bin and ffn_v2.txt.
+    // Launches no four-bit layer runs take the kernels of `kernels`, or of `fp8Kernels` (sm120) where those have none.
+    // The fused four-bit Swin blocks stay off: they carry Model A's weights.
+    struct ModelFiles { std::filesystem::path split, vit, ffn, ffnList; };
+    std::optional<ModelFiles> model;
+    std::filesystem::path fp8Kernels;
     bool callerTracksGpuLifetime = false; // Caller holds the host until its command lists can no longer execute.
 };
 // NR_HOST_* keys; throws on malformed values. `exeDir` gives the defaults (<exe>/nvfp4/host/...).

@@ -214,22 +214,26 @@ int main()
         CHECK(PresetsLine(true, true) == "Preset A, Preset B and Default run this set.");
         CHECK(PresetsLine(true, false) ==
               "Preset A and Preset B run this set; Default runs the DLL's own kernels.");
+        // (one of the pack's: the player's own folder is what has to be put right, not ours)
+        CHECK(ModelBLine("k.cubin", "nvfp4", "v0.10.3.2") ==
+              "Preset B runs the DLL's own kernels: k.cubin is missing, damaged or of another version. Put the nvfp4 "
+              "folder from wilsjo2's OptiScaler NR v0.10.3.2 there again (copy only that folder)");
         CHECK(ModelBLine("int8_set3.bin") ==
               "Preset B runs the DLL's own kernels: int8_set3.bin is missing or damaged. Copy the nr_kernels folder "
               "again");
         // the Preset B weights set on an INT8 set: which file, one sentence per state, the numbers
         {
-            CHECK(Int8WeightsFile(0x00ABCDEFu, ".diff") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.diff");
-            CHECK(Int8WeightsFile(0x00ABCDEFu, ".txt") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt");
+            CHECK(WeightsFileName(Kind::Int8, 0x00ABCDEFu, ".diff") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.diff");
+            CHECK(WeightsFileName(Kind::Int8, 0x00ABCDEFu, ".txt") == "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt");
             const std::string diff = "weights_cc_small_int8.00abcdef.DIFF", txt = "WEIGHTS_CC_SMALL_INT8.00ABCDEF.txt";
-            CHECK(FindInt8Files({}, 0xABCDEF) == Int8Files::None);
-            CHECK(FindInt8Files({ "WEIGHTS_CC_SMALL_FP8.00ABCDEF.diff" }, 0xABCDEF) == Int8Files::None);
-            CHECK(FindInt8Files({ "readme.txt", diff, txt }, 0xABCDEF) == Int8Files::Found);
-            CHECK(FindInt8Files({ diff }, 0xABCDEF) == Int8Files::Incomplete);
-            CHECK(FindInt8Files({ txt }, 0xABCDEF) == Int8Files::Incomplete);
-            CHECK(FindInt8Files({ diff, txt }, 0xABCDEE) == Int8Files::OtherStock);
+            CHECK(FindWeightsFiles(Kind::Int8, {}, 0xABCDEF) == WeightsFiles::None);
+            CHECK(FindWeightsFiles(Kind::Int8, { "WEIGHTS_CC_SMALL_FP8.00ABCDEF.diff" }, 0xABCDEF) == WeightsFiles::None);
+            CHECK(FindWeightsFiles(Kind::Int8, { "readme.txt", diff, txt }, 0xABCDEF) == WeightsFiles::Found);
+            CHECK(FindWeightsFiles(Kind::Int8, { diff }, 0xABCDEF) == WeightsFiles::Incomplete);
+            CHECK(FindWeightsFiles(Kind::Int8, { txt }, 0xABCDEF) == WeightsFiles::Incomplete);
+            CHECK(FindWeightsFiles(Kind::Int8, { diff, txt }, 0xABCDEE) == WeightsFiles::OtherStock);
             // only a difference file is one: a plain .bin or a list alone is nothing the set could use
-            CHECK(FindInt8Files({ "WEIGHTS_CC_SMALL_INT8.00ABCDEF.bin", txt }, 0xABCDEE) == Int8Files::None);
+            CHECK(FindWeightsFiles(Kind::Int8, { "WEIGHTS_CC_SMALL_INT8.00ABCDEF.bin", txt }, 0xABCDEE) == WeightsFiles::None);
 
             const std::string own = "launch a 0 10\r\nlaunch b 10 20\r\nblendweight 3A00\r\n";
             CHECK(RecordsListFits(own, own));
@@ -244,46 +248,136 @@ int main()
             const std::string set = "INT8 (RTX 30+)";
             const std::string runsOwn = " The kernel set's own weights run.";
             using S = WeightsBState;
-            CHECK(WeightsBLine(S::Stock, set).empty());
-            CHECK(WeightsBLine(S::InUse, set) == "Runs on INT8 (RTX 30+) with this set's INT8 file.");
-            CHECK(WeightsBLine(S::Reading, set) == "Reading the INT8 file...");
-            CHECK(WeightsBLine(S::NoInt8File, set) ==
+            CHECK(WeightsBLine(S::Stock, set, Kind::Int8).empty());
+            CHECK(WeightsBLine(S::InUse, set, Kind::Int8) == "Runs on INT8 (RTX 30+) with this set's INT8 file.");
+            CHECK(WeightsBLine(S::Reading, set, Kind::Int8) == "Reading the INT8 file...");
+            CHECK(WeightsBLine(S::NoFile, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): this weights set has no INT8 file." + runsOwn);
-            CHECK(WeightsBLine(S::OtherStock, set) ==
+            CHECK(WeightsBLine(S::OtherStock, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): its INT8 file was made for another version of the kernel set." +
                       runsOwn);
-            CHECK(WeightsBLine(S::Damaged, set) ==
+            CHECK(WeightsBLine(S::Damaged, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): the INT8 file is damaged. Copy the weights set again, then pick it again." +
                       runsOwn);
-            CHECK(WeightsBLine(S::NoNumber, set) ==
+            CHECK(WeightsBLine(S::NoNumber, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): too many weights sets tried this session. Restart the game to use "
                   "this one.");
-            CHECK(WeightsBLine(S::CannotUnpack, set) ==
+            CHECK(WeightsBLine(S::CannotUnpack, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): the INT8 file could not be unpacked (not enough memory or disk space, or "
                   "the folder is read-only)." +
                       runsOwn);
-            CHECK(WeightsBLine(S::CannotOpen, set) ==
+            CHECK(WeightsBLine(S::CannotOpen, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): the unpacked INT8 file could not be opened (another program may be "
                   "using it)." +
                       runsOwn);
-            CHECK(WeightsBLine(S::Linked, set) ==
+            CHECK(WeightsBLine(S::Linked, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): nr_kernels\\cache or this set's folder in it is a link. Replace the link "
                   "with a real folder, then pick the set again." +
                       runsOwn);
-            CHECK(WeightsBLine(S::DamagedStays, set) ==
+            CHECK(WeightsBLine(S::DamagedStays, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): a damaged unpacked file in nr_kernels\\cache was left there because of "
                   "a link. Delete that file, then pick the set again." +
                       runsOwn);
-            CHECK(WeightsBLine(S::OwnUnreadable, set) ==
+            CHECK(WeightsBLine(S::OwnUnreadable, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): the kernel set's own Model B files could not be read. Copy the "
                   "nr_kernels folder again.");
-            CHECK(WeightsBLine(S::CannotStart, set) ==
+            CHECK(WeightsBLine(S::CannotStart, set, Kind::Int8) ==
                   "Not used with INT8 (RTX 30+): Model B did not start with the INT8 file." + runsOwn);
             for (const S s : { S::Stock, S::InUse, S::Reading })
-                CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && *WeightsBShort(s) == 0);
-            for (const S s : { S::NoInt8File, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
+                CHECK(!WeightsBWarns(s) && !WeightsBRetry(s) && WeightsBShort(s, Kind::Int8).empty());
+            for (const S s : { S::NoFile, S::OtherStock, S::Damaged, S::NoNumber, S::CannotUnpack, S::CannotOpen,
                                S::Linked, S::DamagedStays, S::OwnUnreadable, S::CannotStart })
-                CHECK(WeightsBWarns(s) && *WeightsBShort(s) != 0 && WeightsBRetry(s) == (s != S::NoNumber));
+                CHECK(WeightsBWarns(s) && !WeightsBShort(s, Kind::Int8).empty() && WeightsBRetry(s) == (s != S::NoNumber));
+
+            // the same for an NVFP4 set: its own names and word, and an INT8 file is no file for it
+            CHECK(WeightsFileName(Kind::Nvfp4, 0xABCDEFu, ".diff") == "WEIGHTS_CC_SMALL_NVFP4.00ABCDEF.diff");
+            CHECK(FindWeightsFiles(Kind::Nvfp4, { diff, txt }, 0xABCDEF) == WeightsFiles::None);
+            CHECK(FindWeightsFiles(Kind::Nvfp4, { "WEIGHTS_CC_SMALL_NVFP4.00ABCDEF.diff", "WEIGHTS_CC_SMALL_NVFP4.00ABCDEF.txt" },
+                                   0xABCDEF) == WeightsFiles::Found);
+            CHECK(FindWeightsFiles(Kind::Int8, { "WEIGHTS_CC_SMALL_NVFP4.00ABCDEF.diff", txt }, 0xABCDEF) ==
+                  WeightsFiles::Incomplete);
+            for (int s = (int) S::Stock; s <= (int) S::CannotStart; ++s)
+            {
+                std::string line = WeightsBLine((S) s, set, Kind::Int8), few = WeightsBShort((S) s, Kind::Int8);
+                for (std::string* words : { &line, &few })
+                    for (size_t at = 0; (at = words->find("INT8 file", at)) != std::string::npos;)
+                        words->replace(at, 4, "NVFP4");
+                // four files checked as one: nobody knows which of them is damaged, so the line does not say "that file"
+                if ((S) s == S::DamagedStays)
+                    line = "Not used with INT8 (RTX 30+): damaged unpacked files in nr_kernels\\cache were left there "
+                           "because of a link. Delete the folders in it, then pick the set again. The kernel set's own "
+                           "weights run.";
+                CHECK(WeightsBLine((S) s, set, Kind::Nvfp4) == line && WeightsBShort((S) s, Kind::Nvfp4) == few);
+            }
+
+            // CRC32 of two blocks joined, for every kind of length
+            {
+                std::vector<uint8_t> data(70000);
+                for (size_t i = 0; i < data.size(); ++i)
+                    data[i] = (uint8_t) (i * 7 + i / 251);
+                const auto crc = [&](size_t from, size_t to)
+                { return Crc32Update(0xFFFFFFFFu, data.data() + from, to - from) ^ 0xFFFFFFFFu; };
+                for (const size_t cut : { (size_t) 0, (size_t) 1, (size_t) 255, (size_t) 4096, (size_t) 65537, data.size() })
+                    CHECK(Crc32Join(crc(0, cut), crc(cut, data.size()), data.size() - cut) == crc(0, data.size()));
+            }
+
+            // the list of the 4-bit feed-forward records: scales of its own, and nothing else
+            {
+                const std::string head = "kernels stages 2 steps 2\n", tail = "small_direct max_tokens 640 file k.cubin\n";
+                const auto block = [](const char* w1, const char* tx, const char* out2)
+                {
+                    return std::string("block 0 w1 ") + w1 + " w2 16 gain 32 tx " + tx + " out1 0x39800000 th 0x3f800000 out2 " +
+                           out2 + "\n";
+                };
+                const std::string ffn = head + block("0", "0x3f800000", "0x38800000") + "bytes 48 note\n" + tail;
+                CHECK(FfnListFits(ffn, ffn));
+                CHECK(FfnListFits(head + block("0", "0x3f000000", "0x1") + tail, ffn));   // other scales, no note
+                CHECK(!FfnListFits(head + block("16", "0x3f800000", "0x38800000") + tail, ffn));
+                CHECK(!FfnListFits(head + block("0", "0x7f800000", "0x38800000") + tail, ffn)); // infinity
+                CHECK(!FfnListFits(head + block("0", "0xffc00000", "0x38800000") + tail, ffn)); // not a number
+                CHECK(!FfnListFits(head + block("0", "1.0", "0x38800000") + tail, ffn));
+                CHECK(!FfnListFits(head + block("0", "0x3f800000", "0x388000001") + tail, ffn));
+                CHECK(!FfnListFits(head + block("0", "0x3f800000", "") + tail, ffn));
+                CHECK(!FfnListFits(head + block("0", "0x3f800000", "0x38800000 0x1") + tail, ffn));
+                CHECK(!FfnListFits(head + block("0", "0x3f800000", "0x38800000"), ffn)); // no small kernel
+                CHECK(!FfnListFits(head + block("0", "0x3f800000", "0x38800000") + "small_direct max_tokens 640 file ..\\x\n", ffn));
+                CHECK(!FfnListFits(block("0", "0x3f800000", "0x38800000") + tail, ffn));
+                CHECK(!FfnListFits("", "") && !FfnListFits("", ffn));
+
+                // both lists out of a weights set's .txt
+                OwnRecords records;
+                records.parts = { { "a", 100, 0, {} }, { "b", 48, 0, {} }, { "c", 7, 0, {} }, { "d", 9, 0, {} } };
+                const std::vector<std::string> ownLists { own, ffn };
+                const std::string parts = "part fp8 100\npart ffn 48\npart split 7\npart vit 9\n";
+                const std::string body = "[fp8.txt]\n" + own + "[ffn.txt]\n" + ffn;
+                const auto lists = [&](const std::string& t) { return ListsFrom(Kind::Nvfp4, t, records, ownLists); };
+                CHECK(lists("nvfp4b 1\n" + parts + body) == ownLists);
+                CHECK(lists("nvfp4b 1\r\n" + parts + body) == ownLists);
+                // the plugin takes these for the end of a word or of nothing at all, so such a list is not looked into
+                for (const char* sign : { "\v", "\f", "\r", "\x01", "\x1b", "\x7f" })
+                {
+                    CHECK(!FfnListFits(ffn + sign + "small_direct max_tokens 640 file other.cubin\n", ffn));
+                    CHECK(!FfnListFits(ffn + "block" + sign + "1 w1 0\n", ffn));
+                    CHECK(!RecordsListFits(own + "launch" + sign + "9 name z offset 0 bytes 1\n", own));
+                    CHECK(lists("nvfp4b 1\n" + parts + body + sign + "note\n").empty());
+                }
+                CHECK(!FfnListFits(ffn + std::string("a\0b\n", 4), ffn));
+                CHECK(FfnListFits(ffn + "a\tnote\r\n", ffn) && RecordsListFits(own + "a\tnote\r\n", own));
+                CHECK(lists("nvfp4b 2\n" + parts + body).empty() && lists(parts + body).empty() && lists("").empty());
+                CHECK(lists("nvfp4b 1\n" + body).empty());
+                CHECK(lists("nvfp4b 1\npart ffn 48\npart fp8 100\npart split 7\npart vit 9\n" + body).empty());
+                CHECK(lists("nvfp4b 1\npart fp8 100\npart ffn 48\npart split 7\npart vit 8\n" + body).empty());
+                CHECK(lists("nvfp4b 1\n" + parts + "[fp8.txt]\n" + own).empty());
+                CHECK(lists("nvfp4b 1\n" + parts + "[ffn.txt]\n" + ffn + "[fp8.txt]\n" + own).empty());
+                CHECK(lists("nvfp4b 1\n" + parts + "[fp8.txt]\nlaunch a 0 10\nblendweight 3A00\n[ffn.txt]\n" + ffn).empty());
+                CHECK(lists("nvfp4b 1\n" + parts + "[fp8.txt]\n" + own + "[ffn.txt]\n" + head).empty());
+                CHECK(lists(own).empty() && ListsFrom(Kind::Int8, "nvfp4b 1\n" + parts + body, records, ownLists).empty());
+                OwnRecords single;
+                single.parts = { { "a", 100, 0, {} } };
+                CHECK(ListsFrom(Kind::Int8, own, single, { own }) == std::vector<std::string> { own });
+                CHECK(ListsFrom(Kind::Int8, "launch a 0 10\n", single, { own }).empty());
+                CHECK(ListsFrom(Kind::Fp8, own, single, { own }).empty());
+            }
 
             // the presets of the passes that run, no more and in their order
             const auto presetOf = [](unsigned pass) { return pass == 1 ? 2u : pass == 2 ? 0u : 1u; };
@@ -307,7 +401,7 @@ int main()
         {
             using S = WeightsBState;
             const auto facts = [](bool usable, S state, bool small = false)
-            { return ModelBFacts { usable, small, state, "INT8 (RTX 30+)" }; };
+            { return ModelBFacts { usable, small, state, "INT8 (RTX 30+)", Kind::Int8 }; };
             // listed is not enough: a refused card or folder, a failed Model B
             CHECK(ModelBUsable(true, false, false, true) && ModelBUsable(true, false, true, false));
             CHECK(!ModelBUsable(false, false, true, true) && !ModelBUsable(true, true, true, true) &&
@@ -319,25 +413,33 @@ int main()
             CHECK(use.onEngine && !use.onDll && !use.warns && use.notInUse.empty() && use.line.rfind("Runs on", 0) == 0);
             use = UseOfModelB({ 1, 2 }, facts(true, S::Damaged));
             CHECK(use.onEngine && !use.onDll && use.warns && use.notInUse == "INT8 file damaged" &&
-                  use.line == WeightsBLine(S::Damaged, "INT8 (RTX 30+)"));
+                  use.line == WeightsBLine(S::Damaged, "INT8 (RTX 30+)", Kind::Int8));
             use = UseOfModelB({ 2 }, facts(true, S::Reading));
             CHECK(use.onEngine && !use.warns && use.line == "Reading the INT8 file..." && use.notInUse.empty());
-            use = UseOfModelB({ 2, 0 }, facts(true, S::NoInt8File)); // Default is on the DLL: the set runs there
+            use = UseOfModelB({ 2, 0 }, facts(true, S::NoFile)); // Default is on the DLL: the set runs there
             CHECK(use.onEngine && use.onDll && use.warns && use.notInUse.empty());
             use = UseOfModelB({ 2 }, facts(false, S::Stock)); // Model B is not the engine's: the DLL's file counts
             CHECK(!use.onEngine && use.onDll && use.line.empty() && !use.warns);
-            use = UseOfModelB({ 1 }, facts(true, S::NoInt8File)); // no pass runs it
+            use = UseOfModelB({ 1 }, facts(true, S::NoFile)); // no pass runs it
             CHECK(!use.onEngine && !use.onDll && use.line.empty() && !use.warns && use.notInUse.empty());
 
             DlssNr::WeightsRules::Models fp8, int8, both;
             fp8.b = int8.b8 = both.b = both.b8 = true;
-            const auto suffix = [](const auto& m, bool engine, S s = S::Stock)
-            { return std::string(WeightsBSuffix(m, engine, s)); };
+            const auto suffix = [&](const auto& m, bool engine, S s = S::Stock)
+            { return WeightsBSuffix(m, facts(engine, s), s); };
             CHECK(suffix(fp8, true) == " (no INT8 file)" && suffix(int8, true).empty() && suffix(both, true).empty());
             CHECK(suffix(fp8, false).empty() && suffix(int8, false) == " (no file for this model)");
             // the entry follows the line under the list, whatever is in the folder by now
-            CHECK(suffix(fp8, true, S::InUse).empty() && suffix(int8, true, S::NoInt8File) == " (no INT8 file)");
+            CHECK(suffix(fp8, true, S::InUse).empty() && suffix(int8, true, S::NoFile) == " (no INT8 file)");
             CHECK(suffix(fp8, true, S::Damaged).empty());
+            ModelBFacts four = facts(true, S::Stock); // an NVFP4 set reads its own file only
+            four.kind = Kind::Nvfp4;
+            DlssNr::WeightsRules::Models nvfp4;
+            nvfp4.b4 = true;
+            CHECK(WeightsBSuffix(int8, four, S::Stock) == " (no NVFP4 file)" && WeightsBSuffix(nvfp4, four, S::Stock).empty());
+            CHECK(suffix(nvfp4, true) == " (no INT8 file)");
+            four.state = S::Damaged;
+            CHECK(UseOfModelB({ 2 }, four).notInUse == "NVFP4 file damaged");
 
             // the forwarder's warning is about passes on the DLL
             CHECK(!ForwarderLineCounts({ 2 }, false, true, true, facts(true, S::InUse)));
@@ -414,14 +516,79 @@ int main()
             std::string other = i8;
             other.replace(other.find("engine=int8"), 11, std::string("engine=") + kind);
             CHECK(ParseManifest(other).valid);
-            CHECK(noB(other + b)); // Model B is for the INT8 engine only
+            CHECK(noB(other + "packb.1=fp8/a.cubin|1|0\n" + b)); // INT8 files are for the INT8 engine only
         }
+        // The NVFP4 engine has files of its own: all seven, for the same number, or none
+        {
+            std::string four = i8, fp8 = i8;
+            four.replace(four.find("engine=int8"), 11, "engine=nvfp4");
+            fp8.replace(fp8.find("engine=int8"), 11, "engine=fp8");
+            const auto files4 = [](int n, int without)
+            {
+                const std::string at = std::to_string(n);
+                const std::string names[] = { "modelB_fp4.plan",      "fp8b_set" + at + ".bin",   "fp8b_set" + at + ".txt",
+                                              "ffn4b_set" + at + ".bin", "ffn4b_set" + at + ".txt", "split4b_set" + at + ".bin",
+                                              "vit4b_set" + at + ".bin" };
+                std::string text;
+                for (int i = 0; i < 7; ++i)
+                    if (i != without)
+                        text += "fileb." + std::to_string(i + 1) + "=modelB/" + names[i] + "|" + std::to_string(10 + i) + "|" +
+                                std::to_string(i) + "\n";
+                return text;
+            };
+            // the pack's FP8 files that only Model B needs: not one of them = a list whose author forgot them
+            CHECK(noB(four + "model_b=1\n" + files4(1, -1)));
+            CHECK(ParseManifest(four + "model_b=1\n" + files4(1, -1)).modelBWarning.find("packb") != std::string::npos);
+            const std::string plainList = four;
+            four += "packb.1=fp8/k.cubin|40|AB\npackb.2=fp8/k_manifest.txt|50|0\n";
+            {
+                const Manifest m = ParseManifest(four + "model_b=1\n" + files4(1, -1));
+                CHECK(m.hasModelB && m.packB.size() == 2 && m.packB[0].path == "fp8/k.cubin" && m.packB[0].size == 40 &&
+                      m.packB[0].crc == 0xAB && m.files.size() == 1 && m.TotalBytesB() == 90 + 7 * 10 + 21);
+                CHECK(NeededFiles(m, 0).size() == 1); // Model A does not ask for them
+                CHECK(noB(four));                     // packb without model_b
+                CHECK(ParseManifest(four).packB.empty());
+                CHECK(noB(four + "packb.3=FP8/K.cubin|40|AB\nmodel_b=1\n" + files4(1, -1))); // twice
+                CHECK(noB(four + "packb.3=../k|1|0\nmodel_b=1\n" + files4(1, -1)));
+                CHECK(noB(four + "packb.3=fp8/a|1|0|w=1\nmodel_b=1\n" + files4(1, -1)));
+                // one that Model A needs as well may be in both lists
+                CHECK(ParseManifest(four + "file.2=fp8/k.cubin|40|AB\nmodel_b=1\n" + files4(1, -1)).hasModelB);
+            }
+            CHECK(ParseManifest(four + "model_b=1\n" + files4(1, -1)).hasModelB);
+            CHECK(ParseManifest(four + "model_b=7\n" + files4(7, -1)).filesB.size() == 7);
+            for (int i = 0; i < 7; ++i)
+                CHECK(noB(four + "model_b=1\n" + files4(1, i)));
+            CHECK(noB(four + "model_b=2\n" + files4(1, -1)) && noB(four + "model_b=8\n" + files4(8, -1)));
+            CHECK(noB(i8 + "model_b=1\n" + files4(1, -1)));
+            CHECK(noB(fp8 + "model_b=1\n" + files4(1, -1)) && noB(fp8 + b)); // the FP8 engine runs no Model B
+            const Manifest plainFour = ParseManifest(plainList);
+            CHECK(plainFour.valid && !plainFour.hasModelB && plainFour.modelBWarning.empty());
+            // the own records: the four .bin files in the one order, not the order of the list
+            const OwnRecords own = OwnRecordsOf(ParseManifest(four + "model_b=1\n" + files4(1, -1)));
+            CHECK(own.parts.size() == 4 && own.parts[0].path == "modelB/fp8b_set1.bin" &&
+                  own.parts[1].path == "modelB/ffn4b_set1.bin" && own.parts[2].path == "modelB/split4b_set1.bin" &&
+                  own.parts[3].path == "modelB/vit4b_set1.bin" && own.size == 11 + 13 + 15 + 16);
+            CHECK(OwnRecordsOf(plainFour).parts.empty() && OwnRecordsOf(ParseManifest(fp8)).parts.empty());
+            const OwnRecords one = OwnRecordsOf(withB); // a single file is its own size and CRC32
+            CHECK(one.parts.size() == 1 && one.size == 2000 && one.crc == 0xFFu);
+        }
+        CHECK(!KindHoldsWeights(Kind::Nvfp4) && KindHoldsWeightsB(Kind::Nvfp4) && KindHoldsWeightsB(Kind::Int8) &&
+              !KindHoldsWeightsB(Kind::Fp8));
         // a files_from set keeps Model B's files in its own folder (beside the plugin)
         CHECK(ParseManifest(std::string(i8) + "files_from=nvfp4\nhost_version=v0.10.3.2\n" + b).hasModelB);
         // What the page may say while a set that has Model B is being checked or is not latched yet
         CHECK(ModelBShown(true, false) && !ModelBShown(true, true) && !ModelBShown(false, false));
         CHECK(PassLines({ 1u, 2u }, ModelBShown(true, false), true).empty());
         CHECK(PassLines({ 1u, 2u }, ModelBShown(true, true), true).size() == 1);
+        // which plugin runs Model B: one from before the question answers for INT8 only
+        {
+            int (*const both)() = [] { return 3; };
+            int (*const int8Only)() = [] { return 2; };
+            CHECK(PluginRunsModelB(Kind::Int8, true, nullptr) && !PluginRunsModelB(Kind::Nvfp4, true, nullptr));
+            CHECK(PluginRunsModelB(Kind::Int8, true, both) && PluginRunsModelB(Kind::Nvfp4, true, both));
+            CHECK(!PluginRunsModelB(Kind::Fp8, true, both) && !PluginRunsModelB(Kind::Nvfp4, true, int8Only));
+            CHECK(!PluginRunsModelB(Kind::Int8, false, both) && !PluginRunsModelB(Kind::Nvfp4, false, nullptr));
+        }
         CHECK(ModelBOldLine("nr_engine.dll") ==
               "Preset B runs the DLL's own kernels: nr_engine.dll is too old for it. Close the game and copy the "
               "nr_kernels folder again");

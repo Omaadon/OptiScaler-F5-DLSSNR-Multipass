@@ -158,6 +158,7 @@ struct Device {
     std::map<std::pair<uint64_t, unsigned>, Buffer> poolBuffers;
     struct SideNative { Buffer weights; NVDX_ObjectHandle module=nullptr,function=nullptr; };
     std::map<std::pair<unsigned,unsigned>,SideNative> sides;
+    std::map<std::string, Buffer> records;      // LoadRecords(), by file
 };
 // What one command list is in the middle of. An evaluation of the model starts with cc_cb_clear.
 struct FamilyRun {
@@ -558,7 +559,14 @@ uint32_t Word(const State& s, unsigned family, unsigned number) {
     return given >= 0 ? uint32_t(given) : m.defaults[m.slots[number].group];
 }
 
+// Another model's own records of the family (NrFourBitPlan::ModelRecords); 0: Model A's, from the asset folder.
+uint64_t ModelRecords(unsigned family) {
+    const auto* model = NrFourBitPlan::Model();
+    return !model ? 0 : family == Split ? model->split : family == Vit ? model->vit : 0;
+}
+
 bool Wanted(const State& s, unsigned family, unsigned number) {
+    if (family == PrePost && NrFourBitPlan::Model()) return false;     // those records are Model A's
     const auto& options = s.options.family[family];
     return s.enabled && !NrFourBitPlan::Paused(s.paused) && s.manifest[family].loaded && ((options.groups >> s.manifest[family].slots[number].group) & 1) &&
            ((options.slots[number / 64] >> (number % 64)) & 1);
@@ -571,7 +579,7 @@ bool WillReplace(State& s, ID3D12Device* device, unsigned family, unsigned numbe
     try {
         if (!Wanted(s, family, number) || !RuntimeMatches(s, family)) return false;
         auto& d = s.devices[device];
-        LoadWeights(s, d, family, device);
+        if (!ModelRecords(family)) LoadWeights(s, d, family, device);
         const auto kernel=s.manifest[family].slots[number].kernel;
         KernelFor(s, d, device, family, kernel);
         if (const auto gated=s.manifest[family].smallKernels.find(kernel); gated!=s.manifest[family].smallKernels.end())
@@ -593,7 +601,8 @@ void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device
     for (const auto& [at, value] : slot.require)
         if (memcmp(theirs + at, &value, 4)) throw std::runtime_error("the launch uses an input or mode the 4-bit kernel does not implement (parameter " + std::to_string(at) + ")");
     auto& d = s.devices[device];
-    LoadWeights(s, d, family, device);
+    uint64_t base = ModelRecords(family);
+    if (!base) LoadWeights(s, d, family, device);
     alignas(8) unsigned char ours[kMaxParams]{};
     for (const auto& c : slot.map) memcpy(ours + c.dst, theirs + c.src, c.bytes);
     for (const auto& [at, value] : slot.set) memcpy(ours + at, &value, 4);
@@ -604,16 +613,19 @@ void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device
                 const uint64_t own = d.weights[family].buffer.Address() + d.weights[family].blendAt;
                 if (theirsAt) memcpy(ours + c.dst + (kBlendParam - c.src), &own, 8);
             }
-    uint64_t records = s.options.family[family].trained ? d.weights[family].trained : 0;
-    const unsigned set = NrFourBitPlan::WeightSet(s.passSet);
-    if (set != kDefaultSet && family != PrePost) {
-        if (set >= kMaxSets || !s.sets[set].present || !d.weights[family].setAt[set])
-            throw std::runtime_error(std::string(kFamilyName[family]) + "4_set" + std::to_string(set) + ".bin is missing");
-        records = d.weights[family].setAt[set];
-    } else if (s.options.family[family].trained && !records && !s.manifest[family].trainedIsFirst) {
-        throw std::runtime_error(std::string(kFamilyName[family]) + "4_trained.bin is missing");
+    if (!base) {
+        uint64_t records = s.options.family[family].trained ? d.weights[family].trained : 0;
+        const unsigned set = NrFourBitPlan::WeightSet(s.passSet);
+        if (set != kDefaultSet && family != PrePost) {
+            if (set >= kMaxSets || !s.sets[set].present || !d.weights[family].setAt[set])
+                throw std::runtime_error(std::string(kFamilyName[family]) + "4_set" + std::to_string(set) + ".bin is missing");
+            records = d.weights[family].setAt[set];
+        } else if (s.options.family[family].trained && !records && !s.manifest[family].trainedIsFirst) {
+            throw std::runtime_error(std::string(kFamilyName[family]) + "4_trained.bin is missing");
+        }
+        base = d.weights[family].buffer.Address() + records;
     }
-    const uint64_t record = d.weights[family].buffer.Address() + records + slot.offset;
+    const uint64_t record = base + slot.offset;
     memcpy(ours + slot.w, &record, 8);
     memcpy(ours + slot.options, &options, 4);
     NVAPI_CU_KERNEL_LAUNCH_PARAMS launch{};
@@ -1289,6 +1301,32 @@ void EndEvaluation(ID3D12GraphicsCommandList* commands) noexcept {
         s.lists.erase(found);
     } catch (...) {
     }
+}
+
+uint64_t LoadRecords(ID3D12Device* device, Family family, const fs::path& file) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    const auto& m = s.manifest[family];
+    if (!m.loaded) throw std::runtime_error(std::string(kFamilyName[family]) + "4: " + (m.failure.empty() ? "not loaded" : m.failure));
+    auto& buffer = s.devices[device].records[file.string()];
+    if (!buffer) {
+        const auto blob = ReadAsset(file);
+        if (blob.size() != m.blob.size()) throw std::runtime_error(file.filename().string() + " has another size than the records of the " + kFamilyName[family] + " kernels");
+        const uint64_t bytes = (blob.size() + 4096 + 255) / 256 * 256;  // a kernel reads 16 bytes at a time
+        buffer = NrLayer::Upload(device, bytes, CreateBuffer, [&](void* mapped) {
+            memset(mapped, 0, size_t(bytes));
+            memcpy(mapped, blob.data(), blob.size());
+        });
+    }
+    return buffer.Address();
+}
+
+bool Selected(const NrFourBitPlan::Operation& operation) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    const NrFourBitPlan::Scope scope(operation);
+    const auto* t = operation.net.get();
+    return t && t->family >= 0 && t->planSlot >= 0 && Wanted(s, unsigned(t->family), unsigned(t->planSlot));
 }
 
 void ReleaseDevice(ID3D12Device* device) {

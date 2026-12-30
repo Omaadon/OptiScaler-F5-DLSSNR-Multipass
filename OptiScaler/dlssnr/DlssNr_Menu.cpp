@@ -777,14 +777,14 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
         scanned[slot] = current;
         scannedModels[slot] = current.empty() ? DlssNr::WeightsRules::Models {} : ScanWeightsSet(current);
     }
-    // On an INT8 set that runs Model B, the file that counts for Preset B is the INT8 one
+    // On an engine set that runs Model B, the file that counts for Preset B is the one for its kind
     const auto engineB = modelA ? DlssNr::EngineRules::ModelBFacts {} : DlssNr::Engine::ModelBNow(current);
     std::string shown = stock;
     if (!current.empty())
     {
         const auto& models = scannedModels[slot];
-        const char* missing = modelA ? (models.a ? "" : " (no file for this model)")
-                                     : DlssNr::EngineRules::WeightsBSuffix(models, engineB.usable, engineB.state);
+        const std::string missing = modelA ? (models.a ? "" : " (no file for this model)")
+                                           : DlssNr::EngineRules::WeightsBSuffix(models, engineB, engineB.state);
         shown = current + missing;
     }
 
@@ -803,8 +803,9 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
                     sets.push_back({ name, ScanWeightsSet(name) });
                 }
             std::sort(sets.begin(), sets.end(), [](const auto& l, const auto& r) { return l.name < r.name; });
-            // The chosen set got its INT8 file since it was looked at
-            if (engineB.state == DlssNr::EngineRules::WeightsBState::NoInt8File && ScanWeightsSet(current).b8)
+            // The chosen set got its file for the engine set since it was looked at
+            if (engineB.state == DlssNr::EngineRules::WeightsBState::NoFile &&
+                DlssNr::EngineRules::HasWeightsFile(ScanWeightsSet(current), engineB.kind))
                 DlssNr::Engine::RequestRetryB();
         }
 
@@ -816,8 +817,7 @@ static void ModelWeightsCombo(Config* config, bool modelA, const char* cardHelp,
             const auto set = modelA ? sets.end() : std::find_if(sets.begin(), sets.end(), isIt);
             const auto state = name == current ? engineB.state : DlssNr::EngineRules::WeightsBState::Stock;
             const std::string label =
-                set == sets.end() ? name
-                                  : name + DlssNr::EngineRules::WeightsBSuffix(set->models, engineB.usable, state);
+                set == sets.end() ? name : name + DlssNr::EngineRules::WeightsBSuffix(set->models, engineB, state);
             if (ImGui::Selectable(label.c_str(), name == current))
             {
                 // The chosen one picked again: its file is looked at again (put right, or a newer one)
@@ -1490,7 +1490,8 @@ static void RenderKernelsPage(Config* config, float menuResScale)
             for (const auto& text : DlssNr::EngineRules::PassLines(passPresets, modelBShown, dllSmall, dllKnown))
                 line(amber, text);
             if (!in.engine.modelBFile.empty())
-                line(amber, DlssNr::EngineRules::ModelBLine(in.engine.modelBFile));
+                line(amber, DlssNr::EngineRules::ModelBLine(in.engine.modelBFile, in.engine.modelBFileFrom,
+                                                            in.engine.filesVersion));
             else if (in.engine.modelBOld)
                 line(amber, DlssNr::EngineRules::ModelBOldLine(in.engine.dllName));
             else if (in.engine.modelBDidFail)
@@ -1548,8 +1549,8 @@ static void RenderKernelsPage(Config* config, float menuResScale)
                          "weights of the DLL or the kernel set. A set needs a file made for this DLL (the 8-digit "
                          "number in the file name); without one the stock weights run. V7 and V8 can use that "
                          "file too, or one of their own. Can be changed while Neural Rendering is on (a short hitch). "
-                         "On an INT8 kernel set a Preset B weights set needs its INT8 file."
-                : engineChosen ? "On an INT8 kernel set a Preset B weights set needs its INT8 file."
+                         "On an INT8 or NVFP4 kernel set a Preset B weights set needs its INT8 or NVFP4 file."
+                : engineChosen ? "On an INT8 or NVFP4 kernel set a Preset B weights set needs its INT8 or NVFP4 file."
                                : nullptr,
                 setOwnWeights);
             if (setOwnWeights)
@@ -1587,7 +1588,7 @@ static void ModelWeightsCard(Config* config, float menuResScale)
             "weights inside nvngx_dlssnr.dll. A file is used only by the DLL it was made for; otherwise the stock "
             "weights run and OptiScaler.log says why. Changing a set rebuilds Neural Rendering (a short hitch). "
             "DirectX 12 and Vulkan (native or bridged); DirectX 11 only when bridged to DirectX 12. "
-            "On an INT8 kernel set a Preset B weights set needs its INT8 file.");
+            "On an INT8 or NVFP4 kernel set a Preset B weights set needs its INT8 or NVFP4 file.");
         ModelWeightsCombo(config, false, nullptr);
         if (const char* line = ModelWeightsCardWarning(config); line != nullptr)
         {

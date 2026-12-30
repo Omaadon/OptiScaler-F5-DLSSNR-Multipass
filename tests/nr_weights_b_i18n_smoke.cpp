@@ -1,5 +1,5 @@
 // x64 MSVC: cl /std:c++20 /utf-8 /EHsc /W4 /O2 /I. /IOptiScaler tests/nr_weights_b_i18n_smoke.cpp
-// The Preset B weights lines of an INT8 kernel set (EngineRules::WeightsBLine) in the Chinese menu: every state's
+// The Preset B weights lines of an INT8 or NVFP4 kernel set (EngineRules::WeightsBLine) in the Chinese menu: every state's
 // sentence, with the kernel set's name in it, looked up through the real Chinese table and the real lookup rules.
 #include "dlssnr/DlssNr_EngineRules.h"
 #include "menu/i18n_tr.h"
@@ -50,6 +50,7 @@ const char* LookupExact(std::string_view text)
 
 int main()
 {
+    using DlssNr::EngineRules::Kind;
     using DlssNr::EngineRules::WeightsBState;
     int failures = 0;
     const auto check = [&](const std::string& line, const std::string& keeps)
@@ -68,23 +69,37 @@ int main()
         }
         ResetArena();
     };
-    for (const std::string kernelSet : { "INT8 (RTX 30+)", "INT8 (RTX 20)", "INT8 A+B 2" })
+    for (const auto& [kernelSet, kind] : std::vector<std::pair<std::string, Kind>> { { "INT8 (RTX 30+)", Kind::Int8 },
+                                                                                     { "INT8 (RTX 20)", Kind::Int8 },
+                                                                                     { "INT8 A+B 2", Kind::Int8 },
+                                                                                     { "NVFP4 (RTX 50)", Kind::Nvfp4 },
+                                                                                     { "NVFP4 A+B 2", Kind::Nvfp4 } })
         for (int state = (int) WeightsBState::InUse; state <= (int) WeightsBState::CannotStart; ++state)
-            check(DlssNr::EngineRules::WeightsBLine((WeightsBState) state, kernelSet),
-                  state == (int) WeightsBState::Reading ? "INT8" : kernelSet);
+            check(DlssNr::EngineRules::WeightsBLine((WeightsBState) state, kernelSet, kind),
+                  state == (int) WeightsBState::Reading ? DlssNr::EngineRules::KindLabel(kind) : kernelSet);
     // the few words of the Status page's Model row, whole rows of the table
-    for (int state = (int) WeightsBState::NoInt8File; state <= (int) WeightsBState::CannotStart; ++state)
-    {
-        const char* words = DlssNr::EngineRules::WeightsBShort((WeightsBState) state);
-        if (*words == 0 || LookupExact(words) == nullptr)
+    for (const Kind kind : { Kind::Int8, Kind::Nvfp4 })
+        for (int state = (int) WeightsBState::NoFile; state <= (int) WeightsBState::CannotStart; ++state)
         {
-            std::printf("FAIL: state %d, '%s'\n", state, words);
-            ++failures;
+            const std::string words = DlssNr::EngineRules::WeightsBShort((WeightsBState) state, kind);
+            if (words.empty() || LookupExact(words) == nullptr)
+            {
+                std::printf("FAIL: state %d, '%s'\n", state, words.c_str());
+                ++failures;
+            }
         }
-    }
     // the combo's entry and the Status page's row
-    check("RealPhoto-R7 (no INT8 file)", "RealPhoto-R7");
+    DlssNr::EngineRules::ModelBFacts engine;
+    engine.usable = true;
+    for (const Kind kind : { Kind::Int8, Kind::Nvfp4 })
+    {
+        engine.kind = kind;
+        check("Mine" + DlssNr::EngineRules::WeightsBSuffix({}, engine, WeightsBState::Stock), "Mine");
+    }
     check("  Preset B weights", "B");
+    // a file of the pack that only Model B needs
+    check(DlssNr::EngineRules::ModelBLine("k.cubin", "nvfp4", "v0.10.3.2"), "k.cubin");
+    check(DlssNr::EngineRules::ModelBLine("k.bin"), "k.bin");
     std::printf(failures == 0 ? "passed\n" : "%d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

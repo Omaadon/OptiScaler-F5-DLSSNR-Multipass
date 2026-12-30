@@ -2756,7 +2756,7 @@ void SelectWeights(const Config& cfg, bool primary = false)
     // With an engine set latched the Preset A weights name is the engine's (Original, 2xPass, 3xPass): the plugin gets
     // its number, the DLL gets none (a pass the engine does not run uses Base kernels and the stock Preset A weights).
     // The Preset B weights set is still handed to the DLL for the passes it runs; a Preset B pass on the engine uses
-    // that set's INT8 file or the kernel set's own Model B weights (Engine::OnLatch).
+    // that set's file for the engine (INT8, NVFP4) or the kernel set's own Model B weights (Engine::OnLatch).
     const bool engineSet = DlssNr::Engine::EngineSetLatched();
     NoteModelDllVersion();
     DlssNr::Weights::Select(g_nr.weightsSelect, engineSet ? std::string() : cfg.DlssNrWeightsSetA.value_or_default(),
@@ -5309,11 +5309,11 @@ void DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* c
 
         SetExtras(cfg, nullptr, nullptr, 0, 0, 0, 0);
         SelectWeights(cfg, true);
-        // INT8 and FP8 keep each weights name on the GPU until the set's objects of the device are released (hundreds
-        // of MB): after a change of weights the new feature waits for the old ones to go, a few frames without the
-        // pass, instead of holding both. Bounded (Router::HoldCreate), and nothing here is a failure. Model A and Model
-        // B weigh their own weights apart, so the presets of every requested pass are asked (a pass 1 on Preset B does
-        // not stand in for a pass 2 on Preset A).
+        // INT8 and FP8, and NVFP4 for Model B, keep each weights name on the GPU until the set's objects of the device
+        // are released (hundreds of MB): after a change of weights the new feature waits for the old ones to go, a few
+        // frames without the pass, instead of holding both. Bounded (Router::HoldCreate), and nothing here is a
+        // failure. Model A and Model B weigh their own weights apart, so the presets of every requested pass are asked
+        // (a pass 1 on Preset B does not stand in for a pass 2 on Preset A).
         {
             static bool holdLogged = false;
             const auto presets =

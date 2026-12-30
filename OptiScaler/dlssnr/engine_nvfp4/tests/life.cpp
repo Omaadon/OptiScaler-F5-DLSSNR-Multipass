@@ -8,8 +8,13 @@
 //   run      one picture (--in a DX10 .dds, or synthetic) through one feature for --frames frames: GPU time per
 //            evaluation, the last output (--out raw RGB floats) and its CRC32 (run it in several processes to see that
 //            the output does not change). --kind 0|1|2 tells a plugin NVFP4 / INT8 / FP8 (nr_engine_set_kind).
-//   ab       --only a|b|ab --packb <Model B folder> --setb N: Model A and Model B of an INT8 plugin alone or together,
-//            several rounds, output CRC32 of each (B in dB to --ref), GPU time per feature.
+//   ab       --only a|b|ab --packb <Model B folder> --setb N: Model A and Model B of an INT8 or NVFP4 plugin alone or
+//            together, several rounds, output CRC32 of each (B in dB to --ref), GPU time per feature. --packb2 /
+//            --setb2: other Model B records. Each records' picture alone first, then rounds with the ones, the others
+//            and both features alive at once; every picture must be the one its records gave alone. --reuse N: Reuse
+//            bottleneck every N-th frame (NVFP4). A plugin built with NR_ENGINE_TEST_FP8_LAYERS runs Model B all in FP8
+//            inside the 4-bit host: --ref with the picture of the FP8 engine on the same records must give 120 dB
+//            (bit-identical).
 //   multi    --plugins "dll|pack|kind|set;..." several plugin DLLs (one copy each) alive in one process.
 //   sets     --os <OptiScaler folder> --sets "NVFP4 (RTX 50)=Original;INT8 (RTX 30+)=2xPass" the set folders of a
 //   package through
@@ -1740,11 +1745,16 @@ static int ModeRun(Gpu& g, const wchar_t* pack, int set, UINT w, UINT h, int fra
     return bad ? 1 : 0;
 }
 
-// ---- ab: Model A and Model B (the INT8 engine's two networks) alone and together
+// ---- ab: Model A and Model B (the two networks of the INT8 and NVFP4 engines) alone and together
 // --only a|b|ab picks the features; --pack/--set are Model A's, --packb/--setb Model B's folder and weights number.
 // Each round creates the chosen features on one device, runs --frames evaluations of each (A then B inside one frame
 // loop, one command list each), reads the last outputs back (CRC32 of each, B against --ref in dB), releases both
 // behind a fence and releases the device. The CRC32 of every round must be the same.
+// With second Model B records (--packb2 / --setb2, under another number) each records' picture is first made alone on a
+// device that never saw the others. Then the rounds go through: the first ones, the second ones, and both features
+// alive at once and evaluated in turn, with the plugin's device objects kept from round to round. Every picture must be
+// the one its records gave alone, and the two must differ (records that differ and pictures that do not = one of the
+// two ran on the other's).
 static int(__cdecl* gConfigureB)(const wchar_t*, int) = nullptr;
 
 struct AbFeature
@@ -1808,7 +1818,8 @@ static double DbTo(const std::vector<float>& a, const std::vector<float>& ref)
 }
 
 static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& packB, int setB, UINT w, UINT h, int rounds,
-                  int frames, const std::wstring& dds, const std::wstring& only, const std::wstring& outFile)
+                  int frames, const std::wstring& dds, const std::wstring& only, const std::wstring& outFile,
+                  const std::wstring& packB2, int setB2, int reuseEvery)
 {
     const bool wantA = only.find(L'a') != std::wstring::npos, wantB = only.find(L'b') != std::wstring::npos;
     if (!wantA && !wantB)
@@ -1836,19 +1847,30 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
         if (f)
             fclose(f);
     }
-    std::vector<uint32_t> firstCrc(2, 0);
-    bool stable = true;
-    for (int round = 1; round <= rounds; ++round)
+    const bool twoB = wantB && !packB2.empty();
+    if (twoB && setB == setB2)
     {
-        AbFeature feats[2] = { { "Model A" }, { "Model B" } };
-        for (int which = 0; which < 2; ++which)
+        printf("the two Model B records need two weights numbers\n");
+        return 1;
+    }
+    uint32_t firstCrc[3] = {}; // Model A, Model B, Model B on the second records
+    bool stable = true;
+    const int alone = twoB ? 2 : 0; // rounds with one Model B feature and nothing else, on a fresh device
+    for (int round = 1 - alone; round <= rounds; ++round)
+    {
+        const int kind = !twoB ? 1 : round < 1 ? round + 2 : (round - 1) % 3 + 1; // 1 the first, 2 the second, 3 both
+        AbFeature feats[3] = { { "Model A" }, { "Model B" }, { "Model B (second records)" } };
+        const bool runs[3] = { wantA && round >= 1, wantB && (kind & 1) != 0, twoB && (kind & 2) != 0 };
+        for (int which = 0; which < 3; ++which)
         {
-            if (which == 0 ? !wantA : !wantB)
+            if (!runs[which])
                 continue;
             AbFeature& f = feats[which];
+            const bool second = which == 2;
             // the router tells the pack folder (the kernels) for either model, Model B's folder on top
             const bool ok = Eng::configure(pack, set) != 0 &&
-                            (which == 0 || (gConfigureB && gConfigureB(packB.c_str(), setB) != 0));
+                            (which == 0 || (gConfigureB && gConfigureB((second ? packB2 : packB).c_str(),
+                                                                       second ? setB2 : setB) != 0));
             if (!ok)
             {
                 printf("%s configure failed: %s\n", f.name, Eng::error());
@@ -1876,7 +1898,7 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
                 CHECK(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)));
                 CHECK(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a.Get(), nullptr, IID_PPV_ARGS(&l)));
                 l->EndQuery(f.timer.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (UINT) (fr - 1) * 2);
-                Eng::setReuse(0);
+                Eng::setReuse(reuseEvery <= 0 ? 0 : fr > 1 && fr % reuseEvery == 0 ? 1 : 2);
                 if (!Eng::eval(l.Get(), f.feat, nullptr, colour.Get(), nullptr, motion.Get(), f.output.Get(), w, h, w,
                                h, w, h, 0, 0, 0, 0, 0, fr == 1 ? 1 : 0, 1.f, 0, 1.f, 0.f, -1.f, 1, 1.f, 1.f))
                 {
@@ -1895,7 +1917,7 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
             }
         UINT64 freq = 0;
         g.q->GetTimestampFrequency(&freq);
-        for (int which = 0; which < 2; ++which)
+        for (int which = 0; which < 3; ++which)
         {
             AbFeature& f = feats[which];
             if (!f.feat)
@@ -1910,15 +1932,23 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
             std::vector<float> rgb;
             uint32_t crc = 0;
             ReadBackRaw(g, f.output.Get(), w, h, rgb, crc);
-            if (round == 1)
-                firstCrc[which] = crc;
-            else if (crc != firstCrc[which])
+            uint32_t& expected = firstCrc[which];
+            if (expected == 0)
+                expected = crc;
+            else if (crc != expected)
                 stable = false;
             char db[64] = "";
             if (which == 1 && !ref.empty())
                 snprintf(db, sizeof db, ", %.1f dB to the reference", DbTo(rgb, ref));
             printf("round %d %s: median GPU ms (frames 4..) %.3f, output crc32 %08X%s\n", round, f.name,
                    sorted[sorted.size() / 2], crc, db);
+            if (reuseEvery > 0)
+            {
+                unsigned long long saved = 0, restored = 0, dropped = 0;
+                Eng::counters(f.feat, &saved, &restored, &dropped);
+                printf("         Reuse bottleneck: saved %llu, restored %llu, launches left out %llu\n", saved,
+                       restored, dropped);
+            }
             if (!outFile.empty() && round == 1)
             {
                 FILE* o = nullptr;
@@ -1934,7 +1964,15 @@ static int ModeAb(Gpu& g, const wchar_t* pack, int set, const std::wstring& pack
         for (AbFeature& f : feats)
             if (f.feat)
                 Eng::release(f.feat);
-        Eng::releaseDevice(g.dev.Get());
+        if (!twoB || round < 1 || round % 5 == 0 || round == rounds)
+            Eng::releaseDevice(g.dev.Get());
+        printf("round %d: video memory held after it %.1f MB\n", round, g.Memory() / 1048576.0);
+    }
+    if (twoB && firstCrc[1] == firstCrc[2])
+    {
+        printf("both Model B records gave the same picture (%08X): the second feature ran on the first one's\n",
+               firstCrc[1]);
+        stable = false;
     }
     const UINT64 bad = g.Errors(true);
     printf("RESULT ab (%ls): %dx%d rounds %d frames %d; output crc32 stable over rounds: %s; D3D12 debug-layer errors "
@@ -2233,10 +2271,11 @@ static int ModeSets(Gpu& g, const std::wstring& osFolder, const std::wstring& se
 
 int wmain(int argc, wchar_t** argv)
 {
+    setvbuf(stdout, nullptr, _IONBF, 0); // a crash loses no line
     std::wstring engine, pack, mode = L"life";
-    int set = 0, rounds = 10, frames = 16, reuse = 2, kind = 0;
-    std::wstring dds, outFile, csv, plugins, osFolder, sets, packB, only = L"ab";
-    int setB = 0;
+    int set = 0, rounds = 10, frames = 16, reuse = -1, kind = 0; // reuse: life 2, ab off unless given
+    std::wstring dds, outFile, csv, plugins, osFolder, sets, packB, packB2, only = L"ab";
+    int setB = 0, setB2 = 0;
     UINT w = 2560, h = 1440;
     bool debug = true;
     for (int i = 1; i < argc; ++i)
@@ -2279,6 +2318,10 @@ int wmain(int argc, wchar_t** argv)
             packB = nx();
         else if (a == L"--setb")
             setB = _wtoi(nx().c_str());
+        else if (a == L"--packb2")
+            packB2 = nx();
+        else if (a == L"--setb2")
+            setB2 = _wtoi(nx().c_str());
         else if (a == L"--only")
             only = nx();
         else if (a == L"--nodebug")
@@ -2336,7 +2379,8 @@ int wmain(int argc, wchar_t** argv)
     }
     gConfigureB = Eng::configureB;
     int rc = mode == L"ctx"       ? ModeCtx(g)
-             : mode == L"ab"      ? ModeAb(g, pack.c_str(), set, packB, setB, w, h, rounds, frames, dds, only, outFile)
+             : mode == L"ab"      ? ModeAb(g, pack.c_str(), set, packB, setB, w, h, rounds, frames, dds, only, outFile,
+                                           packB2, setB2, reuse)
              : mode == L"run"     ? ModeRun(g, pack.c_str(), set, w, h, frames, dds, outFile, csv)
              : mode == L"formats" ? ModeFormats(g, pack.c_str(), set, w, h, frames)
              : mode == L"router"  ? ModeRouter(g, pack.c_str(), set, w, h, rounds, frames)
@@ -2345,7 +2389,7 @@ int wmain(int argc, wchar_t** argv)
              : mode == L"crop"    ? ModeCrop(g, pack.c_str(), set, w, h, frames)
              : mode == L"fail"    ? ModeFail(g, pack.c_str(), set, w, h)
              : mode == L"weights" ? ModeWeights(g, pack.c_str(), set, rounds, kind, w, h, frames)
-                                  : ModeLife(g, pack.c_str(), set, w, h, rounds, frames, reuse);
+                                  : ModeLife(g, pack.c_str(), set, w, h, rounds, frames, reuse < 0 ? 2 : reuse);
     fflush(stdout);
     ExitProcess(rc);
 }

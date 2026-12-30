@@ -1,14 +1,14 @@
 #pragma once
 // Engine sets: which backend a feature belongs to. The render path calls ONE create / evaluate / release; these decide
 // per call. A pass of a latched, ready engine set that EngineRules::ModelFor gives a model (Preset A: Model A; with an
-// INT8 set that has Model B ready, also Preset B and, on a DLL with the small network, Default) goes to that set's
-// plugin DLL (NVFP4, INT8 or FP8); every other pass, and a pass the engine could not create, goes to the forwarder as
-// before. The plugin is told which model with the preset of its create: 1 = Model A, 2 = Model B. A feature is released
-// by the backend that made it: the router keeps, for each feature, the plugin that created it, because the latched set
-// may have changed since (features parked behind a fence outlive a switch) and every set folder has its own plugin DLL
-// that stays loaded. The same goes for the devices a plugin made objects on and for the buffers it set aside: they are
-// told apart by plugin. Plain code with function pointers for both backends, no config and no D3D12 headers, so
-// tests/nr_engine_router_smoke.cpp runs it with stubs.
+// INT8 or NVFP4 set that has Model B ready, also Preset B and, on a DLL with the small network, Default) goes to that
+// set's plugin DLL (NVFP4, INT8 or FP8); every other pass, and a pass the engine could not create, goes to the
+// forwarder as before. The plugin is told which model with the preset of its create: 1 = Model A, 2 = Model B. A
+// feature is released by the backend that made it: the router keeps, for each feature, the plugin that created it,
+// because the latched set may have changed since (features parked behind a fence outlive a switch) and every set folder
+// has its own plugin DLL that stays loaded. The same goes for the devices a plugin made objects on and for the buffers
+// it set aside: they are told apart by plugin. Plain code with function pointers for both backends, no config and no
+// D3D12 headers, so tests/nr_engine_router_smoke.cpp runs it with stubs.
 //
 // Reuse bottleneck for an engine feature follows [DlssNr] VitEvery where the plugin's kind can do it (Plugin::reuse):
 // the plugin is told, before each evaluation, to compute and keep the ViT result, to reuse the kept one, or to do
@@ -57,9 +57,11 @@ struct Plugin
     ReleaseFn release = nullptr;
     const char* (*error)() = nullptr;
     int (*configure)(const wchar_t* packDir, int weightSet) = nullptr;
-    // Optional (INT8 plugins that can run Model B): the folder of Model B's plan and records, and its weights number.
-    // A plugin without it is a set without Model B.
+    // Optional (INT8 and NVFP4 plugins that can run Model B): the folder of Model B's plan and records, and its weights
+    // number. A plugin without it is a set without Model B.
     int (*configureB)(const wchar_t* folderB, int weightSet) = nullptr;
+    // Optional: the kinds configureB works for, one bit each (EngineRules::PluginRunsModelB)
+    int (*modelBKinds)() = nullptr;
     void (*setReuse)(int mode) = nullptr;
     void (*releaseDevice)(ID3D12Device*) = nullptr;
     // Which plugin this is: features, devices and tickets are matched by it (two sets can have their own copy of the
@@ -69,6 +71,7 @@ struct Plugin
     // Every weights name the plugin used stays on the GPU until its device objects are released (INT8 and FP8: hundreds
     // of MB each), so a create with other weights waits for them to go (HoldCreate)
     bool holdsWeights = false;
+    bool holdsWeightsB = false; // the same for Model B's weights (NVFP4: only those)
     // Optional: sets aside the buffers of Model resolutions no feature uses any more (returns a ticket, 0 = nothing)
     // and frees what a ticket set aside once the GPU is done with every list recorded before it was handed out
     unsigned long long (*retireIdle)(ID3D12Device*, unsigned keep, unsigned recent) = nullptr;
@@ -556,11 +559,10 @@ class Router
         return _features.size();
     }
     // Before a create: true while the create should wait. The create would run on a plugin that keeps every weights
-    // name it used on the GPU (Plugin::holdsWeights), this device holds other weights of that pass's model (Model A and
-    // Model B are weighed apart), and its objects of the device are not released yet (DeviceReleased). The caller skips
-    // the pass for the frame and asks again; after
-    // kHoldLimit it gets false so a feature the game keeps alive cannot hold the pass off for ever (counted in
-    // HoldsGivenUp).
+    // name it used on the GPU (Plugin::holdsWeights, holdsWeightsB for a Model B pass), this device holds other weights
+    // of that pass's model (Model A and Model B are weighed apart), and its objects of the device are not released yet
+    // (DeviceReleased). The caller skips the pass for the frame and asks again; after kHoldLimit it gets false so a
+    // feature the game keeps alive cannot hold the pass off for ever (counted in HoldsGivenUp).
     bool HoldCreate(ID3D12Device* device, int preset,
                     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
                     std::chrono::milliseconds limit = kHoldLimit)
@@ -593,9 +595,10 @@ class Router
         for (const int preset : presets)
         {
             const EngineRules::Net net = EngineRules::ModelFor(FactsLocked(), (unsigned) preset);
-            if (net == EngineRules::Net::None || !_plugin.holdsWeights || device == nullptr)
-                continue;
             const bool modelB = net == EngineRules::Net::B;
+            if (net == EngineRules::Net::None || !(modelB ? _plugin.holdsWeightsB : _plugin.holdsWeights) ||
+                device == nullptr)
+                continue;
             const auto& held = modelB ? _deviceWeightsB : _deviceWeights;
             const auto it = held.find(DeviceKey(_plugin.id, device));
             needed = needed ||

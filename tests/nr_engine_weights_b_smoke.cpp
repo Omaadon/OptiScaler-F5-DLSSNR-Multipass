@@ -153,7 +153,7 @@ static EngineWeightsB::Job MakeJob(const fs::path& os, const std::string& set, c
     job.kernelSet = set;
     job.stockNumber = 3;
     const Bytes stock = Get(job.ownDir / "int8_set3.bin");
-    job.stock = { "modelB/int8_set3.bin", stock.size(), Crc(stock), {} };
+    job.stock = { { { "modelB/int8_set3.bin", stock.size(), Crc(stock), {} } }, stock.size(), Crc(stock) };
     return job;
 }
 
@@ -167,7 +167,7 @@ static int ChildGame(const fs::path& os, const std::string& set)
     if (r.state != WeightsBState::InUse || !r.hold)
         return 2;
     Sleep(300); // the other game is at it meanwhile
-    return Crc(Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin"))) == r.crc ? 0 : 3;
+    return Crc(Get(r.folder / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, r.number)[0])) == r.crc ? 0 : 3;
 }
 
 int main(int argc, char** argv)
@@ -194,8 +194,8 @@ int main(int argc, char** argv)
              EngineRules::Hex8(Crc(a)) + "\r\nmodel_b=3\r\n" + Entry(1, "modelB/modelB_i8.plan", plan) +
              Entry(2, "modelB/int8_set3.bin", stock) + Entry(3, "modelB/int8_set3.txt", list)));
 
-    const std::string diffName = EngineRules::Int8WeightsFile(Crc(stock), ".diff");
-    const std::string listName = EngineRules::Int8WeightsFile(Crc(stock), ".txt");
+    const std::string diffName = EngineRules::WeightsFileName(EngineRules::Kind::Int8, Crc(stock), ".diff");
+    const std::string listName = EngineRules::WeightsFileName(EngineRules::Kind::Int8, Crc(stock), ".txt");
     const auto putSet = [&](const char* name, const Bytes& diff, const Bytes& txt)
     {
         Put(weights / name / diffName, diff);
@@ -258,7 +258,7 @@ int main(int argc, char** argv)
         EngineRules::WeightsBNumbers fourth;
         r = start(fourth);
         CHECK(r.state == WeightsBState::InUse && r.unpacked && unpacks == 2);
-        CHECK(Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin")) == one);
+        CHECK(Get(r.folder / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, r.number)[0]) == one);
         CHECK(r.number == 1 && !fs::exists(cacheOne / "int8_set2.bin"));
         // only the list changed in the weights set (another blend weight): other weights to the plugin, so another
         // folder and another number
@@ -267,7 +267,7 @@ int main(int argc, char** argv)
         r = {};
         r = start(fourth);
         CHECK(r.state == WeightsBState::InUse && r.number != before && r.folder == cacheOf(one, list) &&
-              Get(r.folder / EngineWeightsB::RecordsName(r.number, ".txt")) == list && !fs::exists(cacheOne));
+              Get(r.folder / ("int8_set" + std::to_string(r.number) + ".txt")) == list && !fs::exists(cacheOne));
         Put(weights / "One" / listName, otherBlend);
         // a newer version of the same weights set replaces the older unpacked one, but not while a game runs that one
         const Bytes newer = Records(200000, 9);
@@ -276,13 +276,13 @@ int main(int argc, char** argv)
             const auto otherGame = r;
             r = start(fourth);
             CHECK(r.state == WeightsBState::InUse && r.unpacked && r.folder == cacheOf(newer, otherBlend));
-            CHECK(Get(otherGame.folder / EngineWeightsB::RecordsName(otherGame.number, ".bin")) == one &&
-                  fs::exists(otherGame.folder / EngineWeightsB::RecordsName(otherGame.number, ".txt")) &&
+            CHECK(Get(otherGame.folder / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, otherGame.number)[0]) == one &&
+                  fs::exists(otherGame.folder / ("int8_set" + std::to_string(otherGame.number) + ".txt")) &&
                   fs::exists(otherGame.folder / "modelB_i8.plan"));
         }
         r = start(fourth); // that game ended: gone the next time the set is used
         CHECK(!r.unpacked && !fs::exists(cacheOf(one, list)) &&
-              Get(r.folder / EngineWeightsB::RecordsName(r.number, ".bin")) == newer);
+              Get(r.folder / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, r.number)[0]) == newer);
         r = {};
         Put(weights / "One" / diffName, goodDiff);
         fs::remove_all(cache, ec);
@@ -336,7 +336,7 @@ int main(int argc, char** argv)
             tb.join();
             for (const auto* game1 : { &ra, &rb })
                 CHECK(game1->state == WeightsBState::InUse && game1->hold &&
-                      Get(game1->folder / EngineWeightsB::RecordsName(game1->number, ".bin")) == one);
+                      Get(game1->folder / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, game1->number)[0]) == one);
             ra = {};
             rb = {};
             for (int round = 0; round < 5; ++round)
@@ -838,14 +838,14 @@ int main(int argc, char** argv)
     const int numberOne = g_numberB;
     const std::string keyOne = Engine::KeyPart();
     CHECK(fs::path(g_folderB) == cacheOne && numberOne != 3 && numberOne != 0);
-    CHECK(Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(numberOne, ".bin")) == one);
+    CHECK(Get(fs::path(g_folderB) / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, numberOne)[0]) == one);
     CHECK(keyOne == "|e=1b|w" + std::to_string(numberOne) + ":" + EngineRules::Hex8(Crc(one)) + "." +
                         EngineRules::Hex8(Crc(otherBlend)));
     CHECK(Engine::WeightsBNow("Two") == WeightsBState::Stock); // the setting moved, the check has not looked yet
     choose("Two");
     createB();
     CHECK(Engine::WeightsBNow("Two") == WeightsBState::InUse && g_numberB != numberOne && g_numberB != 3);
-    CHECK(Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(g_numberB, ".bin")) == two);
+    CHECK(Get(fs::path(g_folderB) / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, g_numberB)[0]) == two);
     CHECK(Engine::KeyPart() != keyOne && Engine::Route().PassRunsOnEngine(1));
     choose("One"); // its number is kept for the session
     createB();
@@ -892,10 +892,10 @@ int main(int argc, char** argv)
         isStock();
     };
     Put(weights / "Fp8" / "WEIGHTS_CC_SMALL_FP8.12345678.diff", a);
-    refused("Fp8", WeightsBState::NoInt8File);
-    refused("Missing", WeightsBState::NoInt8File); // no such folder
-    Put(weights / "Other" / EngineRules::Int8WeightsFile(Crc(stock) ^ 1, ".diff"), goodDiff);
-    Put(weights / "Other" / EngineRules::Int8WeightsFile(Crc(stock) ^ 1, ".txt"), list);
+    refused("Fp8", WeightsBState::NoFile);
+    refused("Missing", WeightsBState::NoFile); // no such folder
+    Put(weights / "Other" / EngineRules::WeightsFileName(EngineRules::Kind::Int8, Crc(stock) ^ 1, ".diff"), goodDiff);
+    Put(weights / "Other" / EngineRules::WeightsFileName(EngineRules::Kind::Int8, Crc(stock) ^ 1, ".txt"), list);
     refused("Other", WeightsBState::OtherStock);
     Put(weights / "NoList" / diffName, goodDiff);
     refused("NoList", WeightsBState::Damaged);
@@ -947,7 +947,7 @@ int main(int argc, char** argv)
         choose("One");
         createB();
         CHECK(unpacks == before + 1 && Engine::KeyPart() != key && g_loads == loads &&
-              Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(g_numberB, ".bin")) == newer);
+              Get(fs::path(g_folderB) / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, g_numberB)[0]) == newer);
         Put(weights / "One" / diffName, goodDiff);
         Engine::RequestRetryB();
         choose("One");
@@ -989,7 +989,7 @@ int main(int argc, char** argv)
         choose("One");
         createB();
         CHECK(Engine::KeyPart() != key && g_numberB != number && Get(fs::path(g_folderB) /
-              EngineWeightsB::RecordsName(g_numberB, ".txt")) == list);
+              ("int8_set" + std::to_string(g_numberB) + ".txt")) == list);
         choose("");
         Put(weights / "One" / listName, otherBlend);
     }
@@ -1127,7 +1127,7 @@ int main(int argc, char** argv)
         holdUnpack = false;
         settle("Again");
         createB();
-        CHECK(unpacks == before + 2 && Get(fs::path(g_folderB) / EngineWeightsB::RecordsName(g_numberB, ".bin")) == newer);
+        CHECK(unpacks == before + 2 && Get(fs::path(g_folderB) / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, g_numberB)[0]) == newer);
     }
     // The pass moved to Preset A while its set was being unpacked: the key stays until a pass runs Model B again
     {
@@ -1170,7 +1170,7 @@ int main(int argc, char** argv)
         {
             frame("Away3");
             CHECK(WaitFor([] { return Engine::S().doneB.load(); }));
-            const fs::path records = waiting / EngineWeightsB::RecordsName(Engine::S().resultB.number, ".bin");
+            const fs::path records = waiting / EngineWeightsB::RecordsNames(EngineRules::Kind::Int8, Engine::S().resultB.number)[0];
             CHECK(Engine::S().resultB.folder == waiting && !DeleteFileW(records.c_str()));
             frame("Away3", false);
             CHECK(!DeleteFileW(records.c_str()));
