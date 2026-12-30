@@ -35,7 +35,8 @@ class ScaledUpscaler
     ~ScaledUpscaler();
 
     // Record on the generation's preparation list, inside its barrier capture. Retain the instance through the fence.
-    bool Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer);
+    bool Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer,
+                 ID3D12Resource* sharedOutput = nullptr);
     bool IsInput(ID3D12Resource* resource) const { return resource == _testColor.Get() || resource == _neutral.Get(); }
     void FinishPreparation();
     bool Accepts(UINT width, UINT height) const;

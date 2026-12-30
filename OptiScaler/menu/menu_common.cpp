@@ -21,6 +21,7 @@
 #include <dlssnr/DlssNr.h>
 #include <dlssnr/DlssNr_VulkanRoute.h>
 #include <native/VirtualUpscalerDriver.h>
+#include <resource_tracking/SpatialPass_Dx11.h>
 #include <resource_tracking/SpatialPass_Dx12.h>
 #include <native/NativeLowLatency.h>
 #include <native/NativeDriverDx11.h>
@@ -3553,7 +3554,15 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
-    if (state.api == DX12 || state.swapchainApi == DX12)
+    if (state.swapchainApi == DX11 && state.swapchainInteropApi == SwapchainInteropApi::None && !primaryGpu.usesDxvk)
+    {
+        bool replace = config->ReplaceGameFsr1.value_or_default();
+        if (Ui::Checkbox("Replace Game's FSR1", &replace))
+            config->ReplaceGameFsr1 = replace;
+        if (replace)
+            ImGui::TextDisabled("FSR1: %s", SpatialPassDx11::Status());
+    }
+    else if (state.api == DX12 || state.swapchainApi == DX12)
     {
         bool replace = config->ReplaceGameFsr1.value_or_default();
         if (Ui::Checkbox("Replace Game's FSR1", &replace))

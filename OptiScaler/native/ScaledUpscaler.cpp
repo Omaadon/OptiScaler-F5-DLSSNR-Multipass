@@ -11,7 +11,8 @@ namespace native
 ScaledUpscaler::ScaledUpscaler() = default;
 ScaledUpscaler::~ScaledUpscaler() = default;
 
-bool ScaledUpscaler::Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer)
+bool ScaledUpscaler::Prepare(ID3D12GraphicsCommandList* list, const Key& key, NativeProducer& producer,
+                             ID3D12Resource* sharedOutput)
 try
 {
     auto* device = key.device;
@@ -75,11 +76,23 @@ try
     }
 
     const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
-    const auto output = CD3DX12_RESOURCE_DESC::Tex2D(key.outputFormat, key.outputWidth, key.outputHeight, 1, 1, 1, 0,
-                                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &output,
-                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&_output))))
-        return false;
+    if (sharedOutput)
+    {
+        // Native D3D11 owns the UAV and runs the game's original RCAS immediately afterwards.
+        if (_feature->GetUpscalerType() != Upscaler::FFX || _feature->Version().major != 4)
+            return false;
+        _feature->gameSharpens = true;
+        _output = sharedOutput;
+    }
+    else
+    {
+        const auto output = CD3DX12_RESOURCE_DESC::Tex2D(key.outputFormat, key.outputWidth, key.outputHeight, 1, 1, 1,
+                                                         0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &output,
+                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                   IID_PPV_ARGS(&_output))))
+            return false;
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 };
     if (FAILED(device->CreateDescriptorHeap(&rtvDesc, IID_PPV_ARGS(&_rtvs))))

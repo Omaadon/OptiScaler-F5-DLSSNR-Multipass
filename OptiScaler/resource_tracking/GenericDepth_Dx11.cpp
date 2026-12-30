@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "GenericDepth_Dx11.h"
+#include "SpatialPass_Dx11.h"
 
 #include <Config.h>
 #include <Util.h>
@@ -17,6 +18,7 @@
 #include <menu/rml/ThemedWidgets.h>
 
 #include <d3d11_4.h>
+#include <d3d11on12.h>
 
 #include <atomic>
 #include <mutex>
@@ -101,6 +103,7 @@ thread_local bool t_copying = false;
 
 bool g_installed = false;
 bool g_installFailed = false;
+bool g_spatial = false;
 
 // Only the game's own context is watched (see g_context).
 bool Watched(ID3D11DeviceContext* context)
@@ -250,6 +253,8 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* This, UINT NumV
 
         if (g_core.Active())
             OnBound(This, pDepthStencilView);
+        if (g_spatial)
+            SpatialPassDx11::Bind(This, pDepthStencilView);
     }
 
     o_OMSetRenderTargets(This, NumViews, ppRenderTargetViews, pDepthStencilView);
@@ -268,6 +273,8 @@ void STDMETHODCALLTYPE hkOMSetRenderTargetsAndUAV(ID3D11DeviceContext* This, UIN
         // KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL changes only the UAVs: the depth buffer bound stays bound.
         if (g_core.Active() && NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
             OnBound(This, pDepthStencilView);
+        if (g_spatial && NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+            SpatialPassDx11::Bind(This, pDepthStencilView);
     }
 
     o_OMSetRenderTargetsAndUAV(This, NumRTVs, ppRenderTargetViews, pDepthStencilView, UAVStartSlot, NumUAVs,
@@ -293,6 +300,8 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D11DeviceContext* This, ID3D11
         }
     }
 
+    if (g_spatial && (ClearFlags & D3D11_CLEAR_DEPTH) && Watched(This))
+        SpatialPassDx11::Clear(This, pView, Depth);
     o_ClearDepthStencilView(This, pView, ClearFlags, Depth, Stencil);
 }
 
@@ -301,7 +310,22 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* This, UINT NumViewp
     if (g_core.Active() && NumViewports > 0 && pViewports != nullptr && Watched(This))
         g_core.OnViewport((uint64_t) (size_t) This, pViewports[0].Width);
 
+    if (g_spatial && Watched(This))
+        SpatialPassDx11::Viewport(NumViewports, pViewports);
     o_RSSetViewports(This, NumViewports, pViewports);
+}
+
+// Use the original setter so neither observer mistakes our offset for the game's viewport.
+template <typename Draw, typename... Args>
+void Geometry(Draw draw, ID3D11DeviceContext* context, UINT count, UINT instances, Args... args)
+{
+    D3D11_VIEWPORT original, moved;
+    const bool jitter = g_spatial && Watched(context) && SpatialPassDx11::Geometry(count, instances, original, moved);
+    if (jitter)
+        o_RSSetViewports(context, 1, &moved);
+    draw(context, args...);
+    if (jitter)
+        o_RSSetViewports(context, 1, &original);
 }
 
 void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* This, UINT VertexCount, UINT StartVertexLocation)
@@ -309,10 +333,13 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* This, UINT VertexCount, UINT 
     if (Watched(This))
     {
         g_core.OnDraw((uint64_t) (size_t) This, VertexCount, 1);
-        native::lowlatency::OnFirstSubmit();
+        if (g_installed)
+            native::lowlatency::OnFirstSubmit();
+        if (g_spatial && VertexCount == 3 && !StartVertexLocation && SpatialPassDx11::Replace(This))
+            return;
     }
 
-    o_Draw(This, VertexCount, StartVertexLocation);
+    Geometry(o_Draw, This, VertexCount, 1, VertexCount, StartVertexLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* This, UINT IndexCount, UINT StartIndexLocation,
@@ -321,10 +348,11 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* This, UINT IndexCount,
     if (Watched(This))
     {
         g_core.OnDraw((uint64_t) (size_t) This, IndexCount, 1);
-        native::lowlatency::OnFirstSubmit();
+        if (g_installed)
+            native::lowlatency::OnFirstSubmit();
     }
 
-    o_DrawIndexed(This, IndexCount, StartIndexLocation, BaseVertexLocation);
+    Geometry(o_DrawIndexed, This, IndexCount, 1, IndexCount, StartIndexLocation, BaseVertexLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* This, UINT VertexCountPerInstance, UINT InstanceCount,
@@ -333,10 +361,12 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* This, UINT VertexCou
     if (Watched(This))
     {
         g_core.OnDraw((uint64_t) (size_t) This, VertexCountPerInstance, InstanceCount);
-        native::lowlatency::OnFirstSubmit();
+        if (g_installed)
+            native::lowlatency::OnFirstSubmit();
     }
 
-    o_DrawInstanced(This, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+    Geometry(o_DrawInstanced, This, VertexCountPerInstance, InstanceCount, VertexCountPerInstance, InstanceCount,
+             StartVertexLocation, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* This, UINT IndexCountPerInstance,
@@ -346,11 +376,12 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* This, UINT In
     if (Watched(This))
     {
         g_core.OnDraw((uint64_t) (size_t) This, IndexCountPerInstance, InstanceCount);
-        native::lowlatency::OnFirstSubmit();
+        if (g_installed)
+            native::lowlatency::OnFirstSubmit();
     }
 
-    o_DrawIndexedInstanced(This, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
-                          StartInstanceLocation);
+    Geometry(o_DrawIndexedInstanced, This, IndexCountPerInstance, InstanceCount, IndexCountPerInstance, InstanceCount,
+             StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* This)
@@ -359,7 +390,7 @@ void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* This)
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    o_DrawAuto(This);
+    Geometry(o_DrawAuto, This, 0, 1);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* This, ID3D11Buffer* pBufferForArgs,
@@ -368,7 +399,7 @@ void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* This,
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    o_DrawIndexedInstancedIndirect(This, pBufferForArgs, AlignedByteOffsetForArgs);
+    Geometry(o_DrawIndexedInstancedIndirect, This, 0, 1, pBufferForArgs, AlignedByteOffsetForArgs);
 }
 
 void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* This, ID3D11Buffer* pBufferForArgs,
@@ -377,7 +408,7 @@ void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* This, ID3D11
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    o_DrawInstancedIndirect(This, pBufferForArgs, AlignedByteOffsetForArgs);
+    Geometry(o_DrawInstancedIndirect, This, 0, 1, pBufferForArgs, AlignedByteOffsetForArgs);
 }
 
 void STDMETHODCALLTYPE hkDispatch(ID3D11DeviceContext* This, UINT X, UINT Y, UINT Z)
@@ -471,7 +502,14 @@ bool InstallFailed() { return g_installFailed; }
 
 void Install(ID3D11Device* device)
 {
-    if (device == nullptr || g_installed || !Config::Instance()->DlssNrNativeDepthFinder.value_or_default())
+    if (device == nullptr || g_installed || g_spatial)
+        return;
+    const auto* cfg = Config::Instance();
+    const bool finder = cfg->DlssNrNativeDepthFinder.value_or_default();
+    Microsoft::WRL::ComPtr<ID3D11On12Device> bridge;
+    const bool spatial =
+        cfg->ReplaceGameFsr1.value_or_default() && FAILED(device->QueryInterface(IID_PPV_ARGS(&bridge)));
+    if (!finder && !spatial)
         return;
 
     ID3D11DeviceContext* context = nullptr;
@@ -521,6 +559,14 @@ void Install(ID3D11Device* device)
     DetourAttach(&(PVOID&) o_RSSetViewports, hkRSSetViewports);
     DetourAttach(&(PVOID&) o_ClearDepthStencilView, hkClearDepthStencilView);
 
+    if (spatial && !SpatialPassDx11::Attach(device, realContext))
+    {
+        DetourTransactionAbort();
+        context->Release();
+        g_installFailed = true;
+        LOG_ERROR("FSR1 (D3D11): could not attach the pixel shader hooks");
+        return;
+    }
     const auto result = DetourTransactionCommit();
 
     if (result != NO_ERROR)
@@ -535,6 +581,11 @@ void Install(ID3D11Device* device)
     context->Release();
 
     g_installFailed = false;
+    g_spatial = spatial;
+    if (spatial)
+        SpatialPassDx11::Installed(realContext);
+    if (!finder)
+        return;
     g_core.Start([](const std::string& line) { LOG_INFO("{}", line); });
     g_installed = true;
     LOG_INFO("Depth finder (D3D11): observing the game's depth buffers (immediate context only), after {} frames of "

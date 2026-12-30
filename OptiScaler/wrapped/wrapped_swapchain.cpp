@@ -19,6 +19,7 @@
 #include <menu/menu_overlay_base.h>
 #include <output/SdrToHdr_Dx11Present.h>
 #include <native/NativeDriverDx12.h>
+#include <resource_tracking/SpatialPass_Dx11.h>
 #include <native/DxvkSwapchainRule.h>
 #include <native/NativeLowLatency.h>
 #include <framegen/mfgunlock/MfgUnlock.h>
@@ -749,6 +750,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
                 }
             }
         }
+
+        if (isD3D11 && isCurrent && !libraryChain)
+            SpatialPassDx11::Present(pSwapChain, device);
 
         // Draw overlay, not while the D3D11 bridge resizes (it tears the overlay down on the game's thread)
         if (Dx11wDx12Sync::ResizeInProgress().load() == 0)

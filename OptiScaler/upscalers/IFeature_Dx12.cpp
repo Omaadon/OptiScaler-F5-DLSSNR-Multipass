@@ -435,7 +435,9 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         return false;
     }
 
-    if (Config::Instance()->OverrideSharpness.value_or_default())
+    if (gameSharpens)
+        _sharpness = 0.0f;
+    else if (Config::Instance()->OverrideSharpness.value_or_default())
         _sharpness = Config::Instance()->Sharpness.value_or_default();
     else
         _sharpness = GetSharpness(InParameters);
@@ -455,8 +457,9 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         useRcas = false;
 
     // Need RCAS for MAS
-    if (!useRcas && (Config::Instance()->MotionSharpnessEnabled.value_or_default() &&
-                     Config::Instance()->MotionSharpness.value_or_default() > 0.0f))
+    if (!gameSharpens && !useRcas &&
+        (Config::Instance()->MotionSharpnessEnabled.value_or_default() &&
+         Config::Instance()->MotionSharpness.value_or_default() > 0.0f))
     {
         useRcas = true;
     }
