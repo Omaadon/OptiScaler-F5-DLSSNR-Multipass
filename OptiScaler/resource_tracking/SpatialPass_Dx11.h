@@ -8,7 +8,8 @@ namespace SpatialPassDx11
 bool Attach(void* create, void* set);
 void Installed();
 bool OwnsContext();
-void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked);
+bool BridgeRoute();
+void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow = nullptr);
 void ForgetPresenter(IDXGISwapChain* wrapper);
 const char* Status();
 void Bind(ID3D11DeviceContext* context, ID3D11DepthStencilView* depth);

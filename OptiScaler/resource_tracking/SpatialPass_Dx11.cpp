@@ -563,6 +563,7 @@ struct Bridge
 
 struct Session
 {
+    HWND bridgeWindow = nullptr;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D11Device> game;
     ComPtr<Shader> verified;
@@ -816,16 +817,25 @@ void ForgetPresenter(IDXGISwapChain* wrapper)
     }
 }
 
-void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked)
+bool BridgeRoute()
+{
+    const auto& state = State::Instance();
+    return state.swapchainInteropApi == SwapchainInteropApi::Dx11wDx12 && state.activeFgInput == FGInput::Upscaler &&
+           state.activeFgOutput == FGOutput::FSRFG;
+}
+
+void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked, HWND bridgeWindow)
 {
     if (!installed)
         return;
     const auto& state = State::Instance();
+    const bool native = !bridgeWindow && state.swapchainInteropApi == SwapchainInteropApi::None;
+    const bool bridge = bridgeWindow && BridgeRoute();
     auto* owner = presenter.load();
     if (owner != wrapper)
     {
         // Creation alone can divert the DXGI globals. Only consult them to admit a new presenter.
-        if (owner || !tracked || state.swapchainInteropApi != SwapchainInteropApi::None || state.currentFGSwapchain ||
+        if (owner || !tracked || (!bridge && (!native || state.currentFGSwapchain)) ||
             !presenter.compare_exchange_strong(owner, wrapper))
             return;
         LOG_INFO("FSR1 (D3D11): presenting swap chain {:X}", (size_t) chain);
@@ -854,11 +864,12 @@ void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked)
         return;
     if (!session)
     {
-        if (state.swapchainInteropApi != SwapchainInteropApi::None)
+        if (!native && !bridge)
             return;
         Context* immediate = nullptr;
         const char* error = GenericDepthDx11::WatchSpatialContext(chain, immediate);
         session = new Session;
+        session->bridgeWindow = bridgeWindow;
         if (error)
             return session->Stop(error);
         immediate->GetDevice(&session->game);
@@ -871,11 +882,11 @@ void Present(IDXGISwapChain* chain, IDXGISwapChain* wrapper, bool tracked)
         possible = bound && Bucket(bound.Get()).load(std::memory_order_relaxed);
         status = "Waiting for EASU";
     }
-    if (state.hdrOutputActive || state.swapchainInteropApi != SwapchainInteropApi::None ||
-        state.activeFgInput != FGInput::NoFG || state.activeFgOutput != FGOutput::NoFG ||
-        cfg.OutputScalingEnabled.value_or_default() || cfg.FsrDebugView.value_or_default() ||
+    if (!bridge && (!native || state.activeFgInput != FGInput::NoFG || state.activeFgOutput != FGOutput::NoFG))
+        return session->Stop("Restart with no FG or Upscaler input and FSR FG");
+    if (state.hdrOutputActive || cfg.OutputScalingEnabled.value_or_default() || cfg.FsrDebugView.value_or_default() ||
         cfg.FsrNonLinearPQ.value_or_default() || GenericDepthDx11::GameCallsUpscaler())
-        return session->Stop("Requires native SDR, no FG, no other upscaler or output scaling");
+        return session->Stop("Requires native SDR, no other upscaler or output scaling");
     DXGI_SWAP_CHAIN_DESC desc {};
     if (FAILED(chain->GetDesc(&desc)) ||
         DlssNr::NativeInputColourSpace(chain, desc.BufferDesc.Format) != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)

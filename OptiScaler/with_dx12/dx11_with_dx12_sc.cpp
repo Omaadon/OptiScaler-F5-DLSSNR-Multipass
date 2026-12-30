@@ -11,6 +11,7 @@
 #include <wrapped/wrapped_factory.h>
 #include <native/NativeDriverDx11.h>
 #include <native/NativeLowLatency.h>
+#include <resource_tracking/SpatialPass_Dx11.h>
 
 #include <Util.h>
 #include <Config.h>
@@ -288,6 +289,7 @@ Dx11wDx12SC::Dx11wDx12SC(IDXGISwapChain* real, IDXGISwapChain4* fgSC, ID3D11Devi
 
 Dx11wDx12SC::~Dx11wDx12SC()
 {
+    SpatialPassDx11::ForgetPresenter(this);
     MenuOverlayDx::CleanupRenderTarget(true, _handle);
     _ReleaseInteropObjects();
 
@@ -485,7 +487,9 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     }
 
     // The FG library's swapchain isn't the current one, game's frames are counted here
-    if (State::Instance().currentSwapchain == this || State::Instance().currentWrappedSwapchain == this)
+    const bool tracked =
+        State::Instance().currentSwapchain == this || State::Instance().currentWrappedSwapchain == this;
+    if (tracked)
         State::Instance().frameCount++;
 
     // Optical F5Low's low latency (native/NativeLowLatency.h): Reflex markers around the game's present, on the game's
@@ -522,12 +526,12 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
                       _CopyDx11SharedToDx12FGBackBuffer(dx11Index);
     }
 
-    // Overwrites the raw copy just made above with native input's processed picture, when that option is on; a no-op
-    // otherwise. Runs here, before FG takes the frame: this is the only present this game gets once Dx11wDx12SC
-    // exists, so it is also where the D3D11 depth finder's own frame close has to happen (NativeMotionDx11::
-    // OnFGPresent does that), same placement rule Story F used on the D3D12 side. Without a fresh copy the frame close
-    // still runs but its picture is dropped (the FG back buffer holds no new frame to overwrite).
-    if (frameCopied)
+    // The hidden D3D11 chain has the game's context. Only this wrapper presents a game frame, even when FG is off.
+    const bool spatial = SpatialPassDx11::OwnsContext();
+    SpatialPassDx11::Present(_real, this, tracked && State::Instance().currentFGSwapchain == _fgSwapChain, _handle);
+    if (spatial || SpatialPassDx11::OwnsContext())
+        NativeMotionDx11::CloseFrame(_real);
+    else if (frameCopied)
         _ApplyNativeInputToFGBackBuffer();
     else
         NativeMotionDx11::OnFGPresent(_real, _dx11Device);

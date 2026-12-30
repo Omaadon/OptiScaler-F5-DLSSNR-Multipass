@@ -3554,7 +3554,9 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
-    if (state.swapchainApi == DX11 && state.swapchainInteropApi == SwapchainInteropApi::None && !primaryGpu.usesDxvk)
+    if (((state.swapchainApi == DX11 && state.swapchainInteropApi == SwapchainInteropApi::None) ||
+         SpatialPassDx11::BridgeRoute()) &&
+        !primaryGpu.usesDxvk)
     {
         bool replace = config->ReplaceGameFsr1.value_or_default();
         if (Ui::Checkbox("Replace Game's FSR1", &replace))
