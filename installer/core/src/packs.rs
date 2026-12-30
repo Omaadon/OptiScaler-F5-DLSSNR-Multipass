@@ -8,7 +8,8 @@ use crate::manifest::{Entry, InstalledPack, Manifest};
 use crate::mapping::{self, map_pack};
 use crate::nvfp4;
 use crate::package::{Package, StagedPack, StagedPackage};
-use crate::paths;
+use crate::plan::engine_set;
+use crate::{paths, sets};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -202,6 +203,21 @@ pub fn in_game(m: &Manifest, game_dir: &Path, offered: &[PackOffer]) -> Vec<Inst
         }
     }
     out
+}
+
+/// Is a file of a pack that is in the game gone? Its own recorded files, a set's engine dll, and wilsjo2's files the
+/// set's list names. Only whether they are there is looked at: the files are too large to hash for a page.
+pub fn lacks_files(m: &Manifest, game_dir: &Path, p: &InstalledPack) -> bool {
+    let gone = |rel: &str| std::fs::symlink_metadata(paths::join(game_dir, rel)).is_err();
+    let prefix = format!("{}{}/", mapping::PACK_SOURCE, p.id);
+    let recorded = m.entries.iter().any(|e| {
+        let Entry::Add { path, source, .. } = e else { return false };
+        let engine = p.kind == Kind::Kernels && engine_set(path).is_some_and(|s| s.eq_ignore_ascii_case(&p.name));
+        (source.starts_with(&prefix) || engine) && gone(path)
+    });
+    recorded
+        || p.kind != Kind::Weights
+            && sets::read(game_dir, &p.name).is_some_and(|s| s.from_nvfp4() && s.files.iter().any(|f| gone(&format!("{}/{}", nvfp4::FOLDER, f.0))))
 }
 
 /// Put a downloaded pack among the unpacked release files, so the install treats it like any other: listed, recorded,

@@ -650,6 +650,8 @@ struct InGame {
     kind: packs::Kind,
     /// The page offers another version of it.
     other: bool,
+    /// A file of it is gone from the game.
+    missing: bool,
 }
 
 #[derive(Serialize)]
@@ -668,11 +670,13 @@ async fn extras_info(state: tauri::State<'_, State>, manifest_path: String, chan
     tauri::async_runtime::spawn_blocking(move || -> Result<ExtrasInfo> {
         let m = Manifest::load(&path)?;
         let offered = offer.as_ref().map(|o| o.packs.as_slice()).unwrap_or_default();
-        let packs = packs::in_game(&m, &Manifest::game_dir_of(&path)?, offered)
+        let game_dir = Manifest::game_dir_of(&path)?;
+        let packs = packs::in_game(&m, &game_dir, offered)
             .into_iter()
             .map(|p| {
                 let other = offered.iter().any(|o| o.id == p.id && o.kind != packs::Kind::Builtin && !o.sha256.eq_ignore_ascii_case(&p.sha256));
-                InGame { id: p.id, name: p.name, kind: p.kind, other }
+                let missing = packs::lacks_files(&m, &game_dir, &p);
+                InGame { id: p.id, name: p.name, kind: p.kind, other, missing }
             })
             .collect();
         let older_game = offer.as_ref().is_some_and(|o| change::older(&o.name, &m.release) == Some(true));

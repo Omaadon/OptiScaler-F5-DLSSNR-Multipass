@@ -6,7 +6,7 @@ use f5setup_core::hashing::{sha256_bytes, sha256_file};
 use f5setup_core::nvfp4::Need;
 use f5setup_core::package::{StagedFile, StagedPack};
 use f5setup_core::packs::{self, Kind, PackOffer};
-use f5setup_core::plan::IniSetting;
+use f5setup_core::plan::{Choice, IniSetting};
 use f5setup_core::settings::{self, faults, Request};
 use f5setup_core::snapshot::snapshot;
 use f5setup_core::*;
@@ -314,7 +314,7 @@ fn taking_extras_out_gives_the_folder_without_them_back() {
     // offline: no list at all
     let p = fx.extras(&[], &[], &["int8-rtx20", "weights"]);
     assert!(p.add.is_empty() && p.delete.len() == 6);
-    assert!(has_note(&p, RTX20));
+    assert!(has_note(&p, &format!("If the release has its own version of \"{RTX20}\"")));
     assert_eq!(fx.shot(), bare);
     assert!(fx.ids().is_empty());
 }
@@ -375,17 +375,30 @@ fn a_set_the_game_uses_keeps_its_files_and_one_that_goes_is_named() {
 }
 
 #[test]
-fn a_set_of_the_players_own_keeps_all_of_wilsjos_files() {
+fn a_set_of_the_players_own_keeps_what_its_list_names() {
     let mut fx = installed();
     fx.extras(&all(), &["int8-rtx30"], &[]);
     fx.write("OptiScaler/nr_kernels/Mine/set.txt", &set_list("int8", true, &[ONLY_INT8]));
     fx.write(&fx.set_file(INT8, "mine.bin"), "by hand");
     let p = fx.extras(&all(), &[], &["int8-rtx30"]);
-    assert!(fx.nvfp4(SHARED) && fx.nvfp4(ONLY_INT8));
-    assert!(has_note(&p, "\"Mine\""), "{:?}", p.notes);
+    assert!(!fx.nvfp4(SHARED) && fx.nvfp4(ONLY_INT8), "{:?}", p.delete);
+    assert!(p.notes.iter().all(|n| !n.contains("all stay")), "{:?}", p.notes);
     // a file added by hand stays in the folder of a set that goes
     assert_eq!(fx.read(&fx.set_file(INT8, "mine.bin")), "by hand");
     assert!(!fx.there(&fx.set_file(INT8, "set.txt")));
+    // what was left over goes with the next change, and is listed
+    fs::remove_dir_all(fx.game.join("OptiScaler/nr_kernels/Mine")).unwrap();
+    let p = fx.extras(&all(), &["weights"], &[]);
+    assert!(p.delete.contains(&format!("OptiScaler/nvfp4/{}", ONLY_INT8.0)), "{:?}", p.delete);
+    assert!(!fx.there("OptiScaler/nvfp4"));
+
+    // a list that cannot be read keeps everything
+    let mut fx = installed();
+    fx.extras(&all(), &["int8-rtx30"], &[]);
+    fx.write("OptiScaler/nr_kernels/Mine/set.txt", "no equals sign");
+    let p = fx.extras(&all(), &[], &["int8-rtx30"]);
+    assert!(fx.nvfp4(SHARED) && fx.nvfp4(ONLY_INT8));
+    assert!(has_note(&p, "\"Mine\""), "{:?}", p.notes);
 }
 
 #[test]
@@ -509,7 +522,8 @@ fn nothing_is_written_or_deleted_through_a_link() {
 #[test]
 fn a_fault_at_any_step_is_put_right_by_recover() {
     let make = || {
-        let mut fx = installed();
+        // an original that returns when the weights go, while our file over it was changed
+        let mut fx = installed_over(&[("OptiScaler/nr_weights/Real/notes.txt", "the player's notes")]);
         fx.extras(&all(), &["int8-rtx30", "weights"], &[]);
         fx.write("OptiScaler/nr_weights/Real/notes.txt", "changed");
         fx
@@ -540,6 +554,7 @@ fn a_fault_at_any_step_is_put_right_by_recover() {
                 let now: Vec<String> = fx.shot().keys().filter(|k| !k.starts_with("OptiScaler-F5 Backup/")).cloned().collect();
                 assert_eq!(now, done, "step {}", n);
                 assert_eq!(fx.ids(), ["int8-rtx20"], "step {}", n);
+                assert_eq!(fx.read("OptiScaler/nr_weights/Real/notes.txt"), "the player's notes", "step {}", n);
             } else {
                 assert_eq!(fx.shot(), before, "step {} crash {}", n, crash);
                 assert_eq!(fx.ids(), ["int8-rtx30", "weights"], "step {}", n);
@@ -582,4 +597,132 @@ fn configure_offers_what_is_there_and_suits_the_card_and_writes_only_the_two_lin
     f5setup_core::runtime::stub::set(None);
     let want = before.replace("KernelSet=auto", &format!("KernelSet={INT8}")).replace("WeightsSetB=auto", "WeightsSetB=Real");
     assert_eq!(fs::read(fx.game.join("OptiScaler.ini")).unwrap(), want.as_bytes());
+}
+
+#[test]
+fn a_ticked_pack_replaces_a_file_kept_before() {
+    let mut fx = installed();
+    let list = fx.set_file(INT8, "set.txt");
+    let diff = "OptiScaler/nr_weights/Real/WEIGHTS_CC_SMALL_FP8.A.diff";
+    let gone = "OptiScaler/nr_weights/Real/notes.txt";
+    fx.write(&list, "# my list");
+    fx.write(diff, "mine");
+    let mut m = fx.record();
+    m.entries.retain(|e| !matches!(e, Entry::Add { path, .. } if *path == list));
+    m.kept = Some(vec![list.clone(), diff.into(), gone.into()]);
+    m.save(&fx.manifest).unwrap();
+
+    // Keep is the player's to choose, and a kept list is warned about
+    let (ask, picked) = Fx::ask(&all(), &["int8-rtx30"], &[]);
+    let st = fx.stage(&picked);
+    let keep = HashMap::from([(list.clone(), Choice::Keep)]);
+    let p = change::extras_preview(&fx.manifest, &st, &ask, &keep).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("your own set.txt") && w.contains(INT8)), "{:?}", p.warnings);
+
+    let p = fx.extras(&all(), &["int8-rtx30", "weights"], &[]);
+    assert!(p.existing.iter().all(|e| e.choice == Choice::Replace), "{:?}", p.existing);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    assert_ne!(fx.read(&list), "# my list");
+    assert_eq!(fx.read(diff), "weights one");
+    assert!(p.backup.iter().any(|l| l.path == list));
+    assert_eq!(fx.record().kept.unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn files_both_need_stay_when_one_comes_as_the_other_goes() {
+    let mut fx = installed();
+    fx.extras(&all(), &["int8-rtx30"], &[]);
+    let p = fx.extras(&all(), &["fp8-rtx30"], &["int8-rtx30"]);
+    assert!(fx.nvfp4(SHARED) && !fx.nvfp4(ONLY_INT8) && fx.nvfp4(ONLY_FP8), "{:?}", p.delete);
+}
+
+#[test]
+fn a_set_that_comes_keeps_its_engine_when_another_pack_of_its_folder_goes() {
+    let mut fx = installed();
+    let mut other = int8();
+    other.offer.id = "int8-other".into();
+    let both = [int8(), other];
+    fx.extras(&both, &["int8-rtx30"], &[]);
+    fx.extras(&both, &["int8-other"], &["int8-rtx30"]);
+    assert_eq!(fx.read(&fx.set_file(INT8, "nr_engine.dll")), "engine v1");
+    assert_eq!(fx.ids(), ["int8-other"]);
+}
+
+#[test]
+fn engine_dlls_of_two_releases_refuse_a_new_set() {
+    let mut fx = installed();
+    let engine = fx.set_file(FP8, "nr_engine.dll");
+    fx.write(&engine, "another engine");
+    let mut m = fx.record();
+    for e in &mut m.entries {
+        if let Entry::Add { path, sha256, size, .. } = e {
+            if *path == engine {
+                *sha256 = sha256_bytes(b"another engine");
+                *size = 14;
+            }
+        }
+    }
+    m.save(&fx.manifest).unwrap();
+    let e = fx.preview(&all(), &["int8-rtx20"], &[]).unwrap_err();
+    assert_eq!(e.to_string(), "Press Update for this game first, then add extras.");
+}
+
+#[test]
+fn a_change_of_the_record_alone_is_a_change() {
+    let mut fx = installed();
+    for f in [SHARED, ONLY_FP8] {
+        fx.write(&format!("OptiScaler/nvfp4/{}", f.0), f.1);
+    }
+    fx.write("OptiScaler/nvfp4/LICENSE.txt", "his licence");
+    let mut other = fp8();
+    other.offer.id = "fp8-other".into();
+    let both = [fp8(), other];
+    let a = fx.preview(&both, &["fp8-rtx30"], &[]).unwrap();
+    let b = fx.preview(&both, &["fp8-other"], &[]).unwrap();
+    assert!(!a.up_to_date && a.add.is_empty() && a.update.is_empty(), "{:?}", a);
+    assert_ne!(a.token, b.token);
+    fx.extras(&both, &["fp8-rtx30"], &[]);
+    assert_eq!(fx.ids(), ["fp8-rtx30"]);
+}
+
+#[test]
+fn a_releases_set_the_game_uses_stays_ticked() {
+    let mut fx = installed();
+    fx.extras(&all(), &["fp8-rtx30"], &[]);
+    fx.set_ini("KernelSet", FP8);
+    let p = fx.preview(&all(), &[], &["fp8-rtx30"]).unwrap();
+    assert!(p.up_to_date, "{:?}", p);
+    assert_eq!(p.warnings, [format!("\"{FP8}\" stays: the game is set to use it. Choose another kernel set in Configure first.")]);
+    assert!(fx.nvfp4(SHARED) && fx.nvfp4(ONLY_FP8));
+    assert_eq!(fx.ids(), ["fp8-rtx30"]);
+}
+
+#[test]
+fn missing_files_are_told_and_put_back() {
+    let mut fx = installed();
+    fx.extras(&all(), &["int8-rtx30", "fp8-rtx30", "weights"], &[]);
+    let lacking = |fx: &Fx| -> Vec<String> {
+        let m = fx.record();
+        let mut ids: Vec<String> = m.packs.iter().flatten().filter(|p| packs::lacks_files(&m, &fx.game, p)).map(|p| p.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert!(lacking(&fx).is_empty());
+    let nvfp4 = |f: (&str, &str)| format!("OptiScaler/nvfp4/{}", f.0);
+    for gone in [fx.set_file(INT8, "nr_engine.dll"), nvfp4(ONLY_FP8), "OptiScaler/nr_weights/Real/notes.txt".into()] {
+        let data = fx.read(&gone);
+        fs::remove_file(fx.game.join(&gone)).unwrap();
+        let want = if gone.contains("nvfp4") { "fp8-rtx30" } else if gone.contains("weights") { "weights" } else { "int8-rtx30" };
+        assert_eq!(lacking(&fx), [want], "{gone}");
+        let p = fx.extras(&all(), &[want], &[]);
+        assert_eq!(p.missing, std::slice::from_ref(&gone));
+        assert_eq!(fx.read(&gone), data);
+        assert!(lacking(&fx).is_empty(), "{gone}");
+    }
+    // a file of the set's own, and one of wilsjo2's that two sets name
+    fs::remove_file(fx.game.join(fx.set_file(INT8, "modelB/m.bin"))).unwrap();
+    assert_eq!(lacking(&fx), ["int8-rtx30"]);
+    fx.extras(&all(), &["int8-rtx30"], &[]);
+    fs::remove_file(fx.game.join(nvfp4(SHARED))).unwrap();
+    assert_eq!(lacking(&fx), ["fp8-rtx30", "int8-rtx30"]);
 }

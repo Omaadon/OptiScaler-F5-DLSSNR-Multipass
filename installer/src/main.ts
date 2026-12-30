@@ -40,7 +40,7 @@ type UpdateCheck = { installed: string; same: boolean; older: boolean | null };
 type Recovered = { finished: boolean; release: string };
 type UpdatePreview = { from: string; to: string; older: boolean | null; update: string[]; add: string[]; delete: string[]; restore: string[]; backup: Line2[]; missing: string[]; stays: Line2[]; existing: Existing[]; left_out: Skipped[]; warnings: string[]; notes: string[]; up_to_date: boolean; game_running: boolean; token: string };
 type PackState = { id: string; blocked: string | null; downloaded: boolean };
-type InGame = { id: string; name: string; kind: Pack["kind"]; other: boolean };
+type InGame = { id: string; name: string; kind: Pack["kind"]; other: boolean; missing: boolean };
 type ExtrasInfo = { release: string; packs: InGame[]; older_game: boolean };
 
 const view = document.getElementById("view")!;
@@ -1159,7 +1159,8 @@ type ChangeList = {
   apply: string;
   applying: string;
   done: string;
-  said: string;
+  said: (p: UpdatePreview) => string; // on the done page, "" for nothing
+  empty: string; // the change list has no file
   brings: string; // why there may be a file of someone else where one of ours would go
   back: () => Promise<void>;
   again: () => void;
@@ -1174,7 +1175,8 @@ function updateList(i: Install, channel: Channel, p: UpdatePreview): ChangeList 
     apply: "Update this game",
     applying: "Updating",
     done: "Updated",
-    said: `The game has ${p.to} now.`,
+    said: () => `The game has ${p.to} now.`,
+    empty: "No file changes. Only the install record moves to the new release.",
     brings: "The new release brings a file where one is already.",
     back: () => screenUpdate(i, channel),
     again: () => void screenUpdatePlan(i, channel),
@@ -1206,11 +1208,11 @@ function drawUpdatePlan(i: Install, c: ChangeList, p: UpdatePreview) {
     ...groupLines(p.update, "UPDATE", "accent"),
     ...groupLines(added, "ADD", "ok"),
     ...p.missing.map((f) => ({ tag: "ADD", color: "ok", text: `${f}   (was missing)` })),
-    ...p.delete.map((f) => ({ tag: "DELETE", color: "orange", text: f })),
+    ...groupLines(p.delete, "DELETE", "orange"),
     ...p.restore.map((f) => ({ tag: "RESTORE", color: "ok", text: `${f}   (the game's own file comes back)` })),
     ...p.backup.map((b) => ({ tag: "BACKUP", color: "warn", text: `${b.path}   (${b.why})` })),
   ];
-  if (!p.up_to_date) nodes.push(bar("Changes"), panel(lines, "No file changes. Only the install record moves to the new release."));
+  if (!p.up_to_date) nodes.push(bar("Changes"), panel(lines, c.empty));
   nodes.push(...p.notes.map((t) => readText(t)));
   if (p.stays.length) nodes.push(bar("Stays as it is", p.stays.length), panel(p.stays.map((s) => ({ tag: "STAYS", color: "warn", text: `${s.path}   (${s.why})` }))));
   if (p.existing.length) {
@@ -1236,7 +1238,7 @@ function drawUpdatePlan(i: Install, c: ChangeList, p: UpdatePreview) {
       prog.finish();
       runtimeFor = "";
       show(
-        [h("div", { class: "big", role: "status" }, c.done), h("p", { class: "path" }, i.exe_path), readText(c.said), ...(note ? [statusWarn(note)] : [])],
+        [h("div", { class: "big", role: "status" }, c.done), h("p", { class: "path" }, i.exe_path), ...(c.said(p) ? [readText(c.said(p))] : []), ...(note ? [statusWarn(note)] : [])],
         [btn("Open log", "", () => void invoke("open_log")), ...c.more, btn("Installed games", "primary", () => void screenInstalled())],
         "installed",
       );
@@ -1353,10 +1355,11 @@ async function screenExtras(i: Install, picks: Picks, error = "") {
       else flip(picks.add, p.id, on);
     });
     rows.push(box);
-    const why = [has ? "In the game." : "", p.blocked ?? ""].filter((t) => t).join(" ");
+    const why = [has ? "In the game." : "", has?.missing ? "Some of its files are missing." : "", p.blocked ?? ""].filter((t) => t).join(" ");
     if (why) rows.push(note(box, p.id, why));
-    if (has?.other && checked && !p.blocked) {
-      const newer = row(`Replace it with the one on this page (${mb(p.size)}).`, p.id, picks.replace.has(p.id), false, (on) => flip(picks.replace, p.id, on), `replace-${p.id}`);
+    if ((has?.other || has?.missing) && checked && !p.blocked) {
+      const size = p.size ? ` (${mb(p.size)})` : ""; // a release's own set has no zip
+      const newer = row(has.other ? `Replace it with the one on this page${size}.` : `Put its missing files back${size}.`, p.id, picks.replace.has(p.id), false, (on) => flip(picks.replace, p.id, on), `replace-${p.id}`);
       newer.classList.add("under-tick");
       rows.push(newer);
     }
@@ -1364,7 +1367,8 @@ async function screenExtras(i: Install, picks: Picks, error = "") {
   }
   for (const p of info.packs.filter((p) => !listed.some((l) => l.id === p.id))) {
     const box = row(p.name, p.id, !picks.remove.has(p.id), false, (on) => flip(picks.remove, p.id, !on));
-    rows.push(box, note(box, p.id, offer ? "In the game. Not on this page." : "In the game."));
+    const state = offer ? "In the game. Not on this page." : "In the game.";
+    rows.push(box, note(box, p.id, p.missing ? `${state} Some of its files are missing.` : state));
   }
   const none = offer && !listed.length
     ? [readText(channel === "latest" ? "This release has no extras. The nightly build has them." : "This build has no extras.")]
@@ -1416,7 +1420,8 @@ async function screenExtrasPlan(i: Install, picks: Picks) {
       apply: "Change this game",
       applying: "Changing",
       done: "Extras changed",
-      said: "The extras are used the next time the game starts.",
+      said: (q) => (q.add.length || q.update.length ? "The files are in the game. Choose what it uses in Configure or in the in-game menu." : ""),
+      empty: "No file changes. Only the setup's record changes.",
       brings: "An extra brings a file where one is already.",
       back: () => screenExtras(i, picks),
       again: () => void screenExtrasPlan(i, picks),

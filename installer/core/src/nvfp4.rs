@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// Where the files go in a game, and where both zips have them.
-const FOLDER: &str = "OptiScaler/nvfp4";
+pub(crate) const FOLDER: &str = "OptiScaler/nvfp4";
 /// His licence and the note on where the files are from: installed whenever anything of his is.
 const TEXTS: [(&str, &[u8]); 2] =
     [("LICENSE.txt", include_bytes!("../../rules/nvfp4-LICENSE.txt")), ("README-backup.txt", include_bytes!("../../rules/nvfp4-README.txt"))];

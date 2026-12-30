@@ -310,11 +310,11 @@ impl Walk {
                     self.next.entries.push(add);
                 }
                 (None, Some((now, crc32))) => {
-                    // Without a list of what was kept at install, keeping is the safe default for an update; an extra
-                    // was asked for.
-                    let was_kept = self.m.kept.as_ref().map_or(!self.extras, |k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
+                    // Without a list of what was kept at install, keeping is the safe default for an update. An extra
+                    // was asked for, also over a file kept before.
+                    let was_kept = self.m.kept.as_ref().is_none_or(|k| k.iter().any(|k| k.eq_ignore_ascii_case(path)));
                     let choice = choices.get(path).copied().unwrap_or_else(|| {
-                        if put_back || !(was_kept || hand_added_set(&self.game_dir, path, &dests)) {
+                        if put_back || self.extras || !(was_kept || hand_added_set(&self.game_dir, path, &dests)) {
                             Choice::default_for(path)
                         } else {
                             Choice::Keep
@@ -391,7 +391,9 @@ impl Walk {
         // Choices for files that are no longer in question stay remembered.
         let asked: HashSet<String> = self.pre.existing.iter().map(|e| e.path.to_ascii_lowercase()).collect();
         for k in self.m.kept.iter().flatten() {
-            if !asked.contains(&k.to_ascii_lowercase()) {
+            // with Extras, a file of ours that went in there is no longer the player's kept one
+            let replaced = self.extras && self.ops.iter().any(|o| o.new.is_some() && o.path.eq_ignore_ascii_case(k));
+            if !replaced && !asked.contains(&k.to_ascii_lowercase()) {
                 self.kept.push(k.clone());
             }
         }
@@ -554,7 +556,17 @@ fn nvfp4_needed(w: &Walk, ask: &Extras, staying: &[InstalledPack], new: &[(Strin
     if w.m.packs.is_none() && ask.offered.is_empty() {
         return Ok(Err("without the list of extras the setup cannot tell what else needs them".into()));
     }
-    // A set of the player's own may name any of them.
+    // The set.txt of a set in the game: its nvfp4 files, or false if it cannot be read.
+    let from_set = |set: &str, needed: &mut HashSet<String>| match sets::read(&w.game_dir, set) {
+        Some(list) => {
+            if list.from_nvfp4() {
+                needed.extend(list.files.iter().map(|f| f.0.to_ascii_lowercase()));
+            }
+            true
+        }
+        None => false,
+    };
+    // A set of the player's own needs what its list names.
     let folders: Vec<String> = fs::read_dir(w.game_dir.join("OptiScaler/nr_kernels"))
         .into_iter()
         .flatten()
@@ -568,21 +580,11 @@ fn nvfp4_needed(w: &Walk, ask: &Extras, staying: &[InstalledPack], new: &[(Strin
             continue;
         }
         let ours = w.recorded.contains_key(&key) && on_disk(&w.game_dir, &rel)?.is_some_and(|d| Some(&d.0) == w.hashes.get(&key));
-        if !ours {
+        if !ours && !from_set(set, &mut needed) {
             return Ok(Err(format!("the setup did not put the set \"{}\" there, so it cannot tell what it needs", set)));
         }
     }
     let named = |files: &[nvfp4::Need]| files.iter().map(|f| f.0.to_ascii_lowercase()).collect::<Vec<_>>();
-    // The set.txt of a set in the game: its nvfp4 files, or false if it cannot be read.
-    let from_set = |set: &str, needed: &mut HashSet<String>| match sets::read(&w.game_dir, set) {
-        Some(list) => {
-            if list.from_nvfp4() {
-                needed.extend(list.files.iter().map(|f| f.0.to_ascii_lowercase()));
-            }
-            true
-        }
-        None => false,
-    };
     for p in staying.iter().filter(|p| p.kind != Kind::Weights) {
         let offered = ask.offered.iter().find(|o| o.id == p.id);
         if ask.add.contains(&p.id) {
@@ -681,7 +683,14 @@ fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choic
 
     // What goes: the packs that are taken out, and what a newer pack no longer has.
     let coming: HashSet<String> = new.iter().map(|n| n.0.to_ascii_lowercase()).collect();
-    let taken: Vec<InstalledPack> = in_game.iter().filter(|p| ask.remove.contains(&p.id)).cloned().collect();
+    let mut held: HashSet<String> = HashSet::new(); // packs that are to go but stay
+    // A release's own set has no files of its own to take: while the game uses it, it stays in.
+    let in_use = fs::read(w.game_dir.join(INI)).ok().and_then(|d| ini::get_value(&d, "DlssNr", "KernelSet")).unwrap_or_default();
+    for p in in_game.iter().filter(|p| p.kind == Kind::Builtin && ask.remove.contains(&p.id) && p.name.eq_ignore_ascii_case(&in_use)) {
+        held.insert(p.id.clone());
+        w.pre.warnings.push(format!("\"{}\" stays: the game is set to use it. Choose another kernel set in Configure first.", p.name));
+    }
+    let taken: Vec<InstalledPack> = in_game.iter().filter(|p| ask.remove.contains(&p.id) && !held.contains(&p.id)).cloned().collect();
     let replaced: Vec<&InstalledPack> = in_game.iter().filter(|p| ask.add.contains(&p.id)).collect();
     let folder_of = |name: &str| format!("{}{}/", KERNELS, name.to_ascii_lowercase());
     // an added set keeps its engine dll, also when another pack of the same folder goes
@@ -702,7 +711,6 @@ fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choic
         }
     }
     gone.sort_by_key(|g| g.0.to_ascii_lowercase());
-    let mut held: HashSet<String> = HashSet::new(); // packs with a file that cannot be taken out
     gone.retain(|(path, id)| {
         let link = paths::reparse_ancestor(&w.game_dir, path);
         if let Some(link) = &link {
@@ -716,15 +724,17 @@ fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choic
     // The packs as they will be.
     let mut list: Vec<InstalledPack> = in_game.iter().filter(|p| !ask.remove.contains(&p.id) || held.contains(&p.id)).cloned().collect();
 
-    // wilsjo2's files nothing needs any more, looked at only when something is taken out or replaced.
+    // wilsjo2's files nothing needs any more, also ones an earlier change left.
     let ours: Vec<String> = w.recorded.values().filter(|r| r.1.starts_with(NVFP4_SOURCE) && r.0.to_ascii_lowercase().starts_with(NVFP4)).map(|r| r.0.clone()).collect();
-    if !ours.is_empty() && !(taken.is_empty() && replaced.is_empty()) {
+    if !ours.is_empty() {
         let mut staying = list.clone();
         for sp in staged.packs.iter().filter(|sp| !staying.iter().any(|p| p.id == sp.id)).collect::<Vec<_>>() {
             staying.push(InstalledPack { id: sp.id.clone(), name: sp.name.clone(), kind: sp.kind, sha256: sp.sha256.clone() });
         }
         match nvfp4_needed(&w, ask, &staying, &new, &going)? {
-            Err(why) => w.pre.notes.push(format!("wilsjo2's nvfp4 files all stay: {}.", why)),
+            // worth saying only when something leaves the game
+            Err(why) if !(taken.is_empty() && replaced.is_empty()) => w.pre.notes.push(format!("wilsjo2's nvfp4 files all stay: {}.", why)),
+            Err(_) => {}
             Ok(needed) => {
                 let used = |path: &str| needed.contains(&path.to_ascii_lowercase()[NVFP4.len()..]);
                 let (texts, files): (Vec<String>, Vec<String>) = ours.into_iter().partition(|p| nvfp4::is_text(p));
@@ -748,6 +758,18 @@ fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choic
         w.take_out(path)?;
     }
     w.pre.warnings.extend(warnings);
+    let own_lists: Vec<String> = w
+        .pre
+        .stays
+        .iter()
+        .filter_map(|l| match l.path.split('/').collect::<Vec<_>>()[..] {
+            [_, k, set, file] if k.eq_ignore_ascii_case("nr_kernels") && file.eq_ignore_ascii_case("set.txt") && coming.contains(&l.path.to_ascii_lowercase()) => Some(set.to_string()),
+            _ => None,
+        })
+        .collect();
+    for set in own_lists {
+        w.pre.warnings.push(format!("You keep your own set.txt of \"{}\". The set then runs with your list and may not work.", set));
+    }
 
     for sp in &staged.packs {
         let prefix = format!("{}{}/", PACK_SOURCE, sp.id);
@@ -761,7 +783,7 @@ fn extras_work(manifest_path: &Path, staged: &StagedPackage, ask: &Extras, choic
     w.next.packs = (w.m.packs.is_some() || !ask.offered.is_empty()).then_some(list);
 
     for p in taken.iter().filter(|p| p.kind == Kind::Kernels && !held.contains(&p.id)) {
-        w.pre.notes.push(format!("A version of \"{}\" that comes with OptiScaler-F5 returns with the next Update.", p.name));
+        w.pre.notes.push(format!("If the release has its own version of \"{}\", it returns with the next Update.", p.name));
     }
     let other = w.pre.existing.iter().filter(|e| e.choice == Choice::Keep && e.path.to_ascii_lowercase().starts_with(NVFP4) && !nvfp4::is_text(&e.path)).count();
     if other > 0 {

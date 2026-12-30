@@ -61,10 +61,14 @@ Installed games has four more buttons per game, each with a change list first an
   version. A tick means the pack is in the game. The release in the game, your OptiScaler.ini and the Neural Rendering
   file stay. A new kernel set gets a copy of the `nr_engine.dll` the release put into the game's other sets, never the
   pack's own; if there is none, the setup asks for an Update first. Taking out a kernel set takes its whole folder's
-  files the setup put there (a version of it that comes with the release returns with the next Update); a file you
+  files the setup put there (if the release has its own version of it, that returns with the next Update); a file you
   added stays, one you changed goes to the backup folder, and a file the game had before comes back. wilsjo2's files go
-  only when nothing left needs them, and all stay when the setup cannot tell (a kernel set of your own, or an older
-  install while there is no network). Taking packs out works without the network.
+  only when nothing left needs them (leftovers go with the next change and are listed), and all stay when the setup
+  cannot tell (a kernel set whose list cannot be read, or an older install while there is no network). A kernel set of
+  your own keeps the files its list names. A file a ticked pack brings replaces yours by default (the original goes to
+  the backup folder); you can still keep yours. A release's own set that the game is set to use stays ticked until you
+  choose another one in Configure. If files of a pack are missing from the game, the page says so and offers to put
+  them back. Taking packs out works without the network.
 - **Configure...**: settings worth choosing before the game starts (frame generation, Neural Rendering kernel set and
   Preset B weights, plugins, HDR, menu key, log) and the file name OptiScaler-F5 runs under. The two Neural Rendering
   lists offer what is in the game's folder and suits the card; the page after Extras leads there.
