@@ -9,10 +9,11 @@ use crate::package::{Package, StagedFile, StagedPackage};
 use crate::packs::PackOffer;
 use crate::{paths, space};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Where the files go in a game, and where both zips have them.
 const FOLDER: &str = "OptiScaler/nvfp4";
@@ -50,12 +51,41 @@ pub fn needed(picked: &[PackOffer]) -> Vec<Need> {
     picked.iter().flat_map(|p| &p.nvfp4).filter(|f| seen.insert(f.0.to_ascii_lowercase())).cloned().collect()
 }
 
+/// Is this one of his two texts, at its place in a game?
+pub fn is_text(dest: &str) -> bool {
+    TEXTS.iter().any(|t| dest.eq_ignore_ascii_case(&format!("{}/{}", FOLDER, t.0)))
+}
+
+/// The file's CRC32. The page asks on every tick and the files are over 1 GB, so what was read is remembered while the
+/// size and write time stay; `fresh` reads it in any case.
+fn crc_of(at: &Path, size: u64, fresh: bool) -> Option<String> {
+    static SEEN: Mutex<BTreeMap<PathBuf, (u64, SystemTime, String)>> = Mutex::new(BTreeMap::new());
+    let m = fs::metadata(at).ok().filter(|m| m.is_file() && m.len() == size)?;
+    let written = m.modified().ok();
+    if !fresh {
+        if let Some((s, w, crc)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(at) {
+            if *s == size && Some(*w) == written {
+                return Some(crc.clone());
+            }
+        }
+    }
+    let crc = hash_file(at).ok()?.1;
+    if let Some(w) = written {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(at.to_path_buf(), (size, w, crc.clone()));
+    }
+    Some(crc)
+}
+
 /// The files the game does not have yet with this content, the two texts among them if anything else is.
 pub fn missing(game_dir: Option<&Path>, picked: &[PackOffer]) -> Vec<Need> {
+    lacking(game_dir, picked, false)
+}
+
+fn lacking(game_dir: Option<&Path>, picked: &[PackOffer], fresh: bool) -> Vec<Need> {
     let there = |f: &Need| {
         game_dir.is_some_and(|game| {
             let at = paths::join(game, &format!("{}/{}", FOLDER, f.0));
-            fs::metadata(&at).is_ok_and(|m| m.is_file() && m.len() == f.1) && hash_file(&at).is_ok_and(|h| h.1.eq_ignore_ascii_case(&f.2))
+            crc_of(&at, f.1, fresh).is_some_and(|crc| crc.eq_ignore_ascii_case(&f.2))
         })
     };
     let mut out: Vec<Need> = needed(picked).into_iter().filter(|f| !there(f)).collect();
@@ -83,6 +113,14 @@ pub fn download(app: &AppDirs, src: &Source, allowed: fn(&str) -> bool, progress
 /// "I have the file": keep a copy of the player's zip, if it is one of the two known ones.
 pub fn import(app: &AppDirs, src: &Source, from: &Path) -> Result<()> {
     let other = || Error::Plan(format!("This is not {} or wilsjo2's own {}, or the file is damaged.", src.ours.zip, src.original.zip));
+    let dir = app.downloads().join("nvfp4");
+    // copies of a setup that was closed half way; one that is still being written cannot be deleted
+    for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("import-") && name.ends_with(".part") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
     let size = fs::metadata(from).map_err(|e| Error::io("open", from, e))?.len();
     if size != src.ours.size && size != src.original.size {
         return Err(other());
@@ -93,7 +131,6 @@ pub fn import(app: &AppDirs, src: &Source, from: &Path) -> Result<()> {
     if fetch::whole(&to, z.size, &z.sha256)? {
         return Ok(());
     }
-    let dir = app.downloads().join("nvfp4");
     space::need(&dir, size)?;
     fs::create_dir_all(&dir).map_err(|e| Error::io("create download folder", &dir, e))?;
     let part = dir.join(format!("import-{}.part", std::process::id()));
@@ -130,7 +167,8 @@ pub fn state(app: &AppDirs, src: &Source, picked: &[PackOffer], game_dir: Option
 
 /// Unpack what the game is missing, checked file by file, among the release files.
 pub fn add_to_stage(app: &AppDirs, src: &Source, picked: &[PackOffer], game_dir: Option<&Path>, staged: &mut StagedPackage) -> Result<()> {
-    let files = missing(game_dir, picked);
+    // read anew: what is left out here is never looked at again
+    let files = lacking(game_dir, picked, true);
     if files.is_empty() {
         return Ok(());
     }

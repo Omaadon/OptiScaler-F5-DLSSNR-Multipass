@@ -426,7 +426,7 @@ function extrasSection(): Node[] {
           h("div", { class: "row" }, btn(`Download extras (${mb(total)})`, "primary", () => void downloadExtras(offer, missing))),
           readText("Download them to go on, or untick them."),
         ]
-      : tickedPacks().length ? [statusOk("Extras downloaded and checked")] : []),
+      : tickedPacks().length ? [statusOk("Extras downloaded")] : []),
   ];
 }
 

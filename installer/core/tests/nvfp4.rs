@@ -165,6 +165,7 @@ fn a_file_two_sets_need_counts_once_and_one_that_is_right_is_not_asked_for() {
     fx.put("int8/a.cubin", A);
     fx.put("b.cubin", &vec![b'x'; B.len()]);
     assert_eq!(names(nvfp4::missing(Some(&fx.game), &sets())), ["b.cubin", "LICENSE.txt", "README-backup.txt"]);
+    std::thread::sleep(std::time::Duration::from_millis(50)); // so that the write time moves
     fx.put("b.cubin", B);
     assert!(nvfp4::missing(Some(&fx.game), &sets()).is_empty());
     assert_eq!(nvfp4::state(&fx.app, &src, &sets(), Some(&fx.game)).unwrap().game, 0);
@@ -174,6 +175,37 @@ fn a_file_two_sets_need_counts_once_and_one_that_is_right_is_not_asked_for() {
     let mut st = fx.staged();
     nvfp4::add_to_stage(&fx.app, &src, &sets(), Some(&fx.game), &mut st).unwrap();
     assert!(st.files.iter().all(|f| !f.zip_path.contains("nvfp4")));
+}
+
+#[test]
+fn the_page_remembers_a_file_by_size_and_time_but_preparing_reads_it() {
+    let fx = fixture();
+    let src = cached(&fx);
+    let pick = [set("one", &[need("b.cubin", B)])];
+    let texts = [("LICENSE.txt", include_bytes!("../../rules/nvfp4-LICENSE.txt").as_slice()), ("README-backup.txt", include_bytes!("../../rules/nvfp4-README.txt").as_slice())];
+    for (name, data) in texts {
+        fx.put(name, data);
+    }
+    fx.put("b.cubin", B);
+    let page = || nvfp4::state(&fx.app, &src, &pick, Some(&fx.game)).unwrap().game;
+    assert_eq!(page(), 0);
+    let written = fs::metadata(fx.file("b.cubin")).unwrap().modified().unwrap();
+    let change = |to: std::time::SystemTime| {
+        fx.put("b.cubin", &vec![b'x'; B.len()]);
+        fs::OpenOptions::new().write(true).open(fx.file("b.cubin")).unwrap().set_modified(to).unwrap();
+    };
+    change(written);
+    assert_eq!(page(), 0, "not read again");
+    // without the zip, preparing says what to do, and the page then offers it
+    fs::remove_dir_all(fx.app.downloads()).unwrap();
+    let e = nvfp4::add_to_stage(&fx.app, &src, &pick, Some(&fx.game), &mut fx.staged()).unwrap_err().to_string();
+    assert!(e.contains("not downloaded") && e.ends_with("Untick ONE to go on without it."), "{}", e);
+    assert_eq!(page(), B.len() as u64);
+    assert!(!nvfp4::state(&fx.app, &src, &pick, Some(&fx.game)).unwrap().have);
+    // a new write time is enough for the page to look again
+    fx.put("b.cubin", B);
+    change(written + std::time::Duration::from_secs(5));
+    assert_eq!(page(), B.len() as u64);
 }
 
 #[test]
@@ -202,7 +234,11 @@ fn his_own_zip_with_backslashes_works_and_nothing_else_of_it_is_unpacked() {
     assert!(nvfp4::import(&fx.app, &src, &pick).is_err());
     assert!(!fx.app.downloads().join("nvfp4").exists());
     fs::write(&pick, his_zip()).unwrap();
+    let dir = fx.app.downloads().join("nvfp4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("import-1.part"), b"half").unwrap();
     nvfp4::import(&fx.app, &src, &pick).unwrap();
+    assert!(!dir.join("import-1.part").exists());
     nvfp4::import(&fx.app, &src, &pick).unwrap(); // a second time is fine
     fs::remove_file(&pick).unwrap(); // the setup kept its own copy
     let mut st = fx.staged();
@@ -232,7 +268,8 @@ fn a_file_the_game_has_stays_and_survives_remove() {
     // the player keeps theirs, and is told what that may mean
     let mut st = fx.staged();
     nvfp4::add_to_stage(&fx.app, &src, &sets(), Some(&fx.game), &mut st).unwrap();
-    let plan = fx.plan(&st, &[("OptiScaler/nvfp4/b.cubin", Choice::Keep)]);
+    fx.put("LICENSE.txt", b"their own note");
+    let plan = fx.plan(&st, &[("OptiScaler/nvfp4/b.cubin", Choice::Keep), ("OptiScaler/nvfp4/LICENSE.txt", Choice::Keep)]);
     assert!(plan.warnings.iter().any(|w| w.starts_with("You keep other versions of 1 of wilsjo2's nvfp4 files")), "{:?}", plan.warnings);
 }
 
@@ -356,6 +393,8 @@ enum Reply {
     /// The same, from a file that changed meanwhile.
     Changed,
     Redirect,
+    /// A redirect to this port under a name that is not allowed.
+    Away(u16),
     Gone,
 }
 
@@ -394,6 +433,7 @@ fn serve(data: Vec<u8>, replies: Vec<Reply>) -> (String, Arc<Mutex<Vec<Option<u6
                     r
                 }
                 Reply::Redirect => s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {here}/elsewhere\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved").as_bytes()),
+                Reply::Away(port) => s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()),
                 Reply::Gone => s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"),
             };
         }
@@ -481,6 +521,20 @@ fn an_error_answer_leaves_the_part_as_it_was() {
     let d = down(&[Reply::Gone]);
     assert!(d.get().is_err());
     assert!(!d.part().exists());
+}
+
+#[test]
+fn a_resumed_request_sent_to_another_host_is_refused() {
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let d = down(&[Reply::Cut(150_000), Reply::Away(other.local_addr().unwrap().port()), Reply::Ranged]);
+    assert!(d.get().is_err());
+    let e = d.get().unwrap_err().to_string();
+    assert!(e.contains("not GitHub's") && e.contains("goes on where it stopped"), "{}", e);
+    assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(fs::read(d.part()).unwrap(), d.data[..150_000]);
+    d.get().unwrap();
+    d.done();
 }
 
 #[test]

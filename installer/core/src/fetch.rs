@@ -327,6 +327,10 @@ pub(crate) fn save_resumable(to: &Path, size: u64, sha256: &str, url: &str, keep
         let _ = fs::remove_file(&part);
     }
     let got = if length(&part) == size { Ok(()) } else { get_into(url, &part, size, allowed, true, progress) };
+    let got = got.map_err(|e| match e {
+        Error::Plan(why) if length(&part) > 0 => Error::Plan(format!("{} The next try goes on where it stopped.", why)),
+        e => e,
+    });
     let res = got.and_then(|_| {
         if !whole(&part, size, sha256)? {
             let _ = fs::remove_file(&part);
@@ -487,7 +491,7 @@ fn one_request(url: &str, to: &Path, max: u64, resume: Option<u64>, progress: &m
         discard();
         return Err(Error::Plan(match status.code() {
             Some(5 | 6 | 7) => "GitHub could not be reached. Check the internet connection and try again.".into(),
-            Some(18) if resume.is_some() => "The connection broke off. Press the download button again: it goes on where it stopped.".into(),
+            Some(18) if resume.is_some() => "The connection broke off. Try again.".into(),
             Some(23) => "The download could not be saved. Is there enough free space on the drive?".into(),
             Some(28) => "The download stopped moving and was ended. Try again.".into(),
             Some(35 | 51 | 58 | 60) => "The secure connection to GitHub failed. Check the date and time of this PC, and any program that inspects web traffic.".into(),

@@ -263,7 +263,7 @@ impl Plan {
                     };
                     existing.push(Existing { path: dest.clone(), choice, sha256: sha_old.clone(), is_proxy: dest.eq_ignore_ascii_case(proxy) });
                     if choice == Choice::Keep {
-                        kept_nvfp4 += usize::from(source.starts_with(NVFP4_SOURCE));
+                        kept_nvfp4 += usize::from(source.starts_with(NVFP4_SOURCE) && !crate::nvfp4::is_text(dest));
                         kept.push(dest);
                         continue;
                     }
