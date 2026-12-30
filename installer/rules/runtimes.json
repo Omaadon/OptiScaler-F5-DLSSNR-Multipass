@@ -78,7 +78,7 @@
       "zip_size": 252509271,
       "zip_sha256": "1DEDA1964011E66BADE5D02B92F84F2A490E0E747B1D0D17DDFD2873B4C0DC86",
       "name": "V7c",
-      "about": "V7b with one more register setting for RTX 30. Not tested on an RTX 30 card yet.",
+      "about": "V7b with one more register setting for RTX 30.",
       "kind": "test",
       "url": "https://github.com/janblade/dlssnr-runtimes/releases/download/310.9.16/nvngx_dlssnr_v7c.zip"
     },
@@ -125,7 +125,7 @@
       "zip_size": 246023199,
       "zip_sha256": "33A34811E1F117F7DEBC6942593ED0F48340362D4F5EB6C86178339336913F6A",
       "name": "V8c",
-      "about": "V8b with one more register setting for RTX 30. Not tested on an RTX 30 card yet.",
+      "about": "V8b with one more register setting for RTX 30.",
       "kind": "test",
       "url": "https://github.com/janblade/dlssnr-runtimes/releases/download/310.9.16/nvngx_dlssnr_v8c.zip"
     }
