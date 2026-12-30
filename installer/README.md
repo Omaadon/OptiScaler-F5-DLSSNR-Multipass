@@ -26,6 +26,12 @@ or to a release zip you already have. The setup goes online only when you pick a
 size and SHA-256 GitHub lists before it uses the file. Downloads stay in `%LOCALAPPDATA%\OptiScaler-F5\downloads`
 (about 200 MB per release or Neural Rendering file); you can delete that folder any time. The setup itself is never copied into a game.
 
+With Latest or Nightly, step 2 also lists that release's **Extras**: more kernel sets for Neural Rendering and our
+model weights, each with its download and unpacked size. A set your card cannot run is greyed out with the reason.
+Kernel sets go to `OptiScaler\nr_kernels`, weights to `OptiScaler\nr_weights`; Remove takes them out again. The
+downloads stay in the folder below, one per channel and pack. Sets that need wilsjo2's nvfp4 files cannot be ticked
+yet. A `set.txt` you added to by hand (its folder has a `modelB` folder we do not bring) is kept by default.
+
 "Kind of game" in step 2 picks a preset (DirectX 12, DirectX 11 and Vulkan, each with or without an upscaler in the
 game, and dxvk): the settings that game needs, the same ones the guides give. Neural Rendering needs NVIDIA's
 `nvngx_dlssnr.dll`, which is not in the release. Under "Neural Rendering file" the setup suggests the version for your
@@ -79,6 +85,11 @@ after. Use a fixture folder, never a real game.
   - `fetch` asks GitHub for the latest release or the nightly and downloads the release zip with Windows' curl.exe: https
     and GitHub's hosts only (every redirect is checked), size and SHA-256 compared before the file gets its name. One zip
     per channel stays in `%LOCALAPPDATA%/OptiScaler-F5/downloads`.
+  - `packs` is the optional kernel sets and weights: reads the release's `Optional-Packs.json` (not trusted), says which
+    packs suit the card, and unpacks a downloaded one among the release files. A kernels pack may only write into its
+    own set's folder, a weights pack only into `OptiScaler/nr_weights`, and neither brings a program apart from a set's
+    `nr_engine.dll`. A kernels pack wins over the release's file of the same path; any other double path is an error.
+  - `space` asks for free space before a download and before files are written.
   - `runtime` is the Neural Rendering file: the built-in list `rules/runtimes.json` (a copy of the one in the
     dlssnr-runtimes repo; sizes and SHA-256 are fixed here), the card's generation, and switching it in a game.
   - `mapping` is the one table that says which release file goes where (documented at the top of the file); the setup exe itself is always skipped.

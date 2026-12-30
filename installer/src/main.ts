@@ -28,7 +28,8 @@ type ConfigureInfo = { rules: { groups: { name: string; settings: ConfigSetting[
 type SettingsRequest = { kind: "preset"; preset: string; addons: string[]; keep: string[] } | { kind: "configure"; values: IniSetting[]; proxy: string };
 type SettingsPreview = { changes: { section: string; key: string; from: string | null; to: string | null }[]; proxy_from: string; proxy_to: string; proxy_replaces: boolean; proxy_restores: boolean; backs_up_ini: boolean; warnings: string[]; game_running: boolean; token: string };
 type Channel = "latest" | "nightly";
-type Offer = { channel: Channel; name: string; date: string; size: number; sha256: string; url: string; file: string | null };
+type Pack = { id: string; name: string; about: string; size: number; unpacked: number; blocked: string | null; downloaded: boolean };
+type Offer = { channel: Channel; name: string; date: string; size: number; sha256: string; url: string; file: string | null; packs: Pack[] };
 type Runtime = { id: string; name: string; about: string; kind: "original" | "modified" | "test"; gpus: string[]; zip: string; zip_size: number; url: string; downloaded: boolean };
 type RuntimeInfo = { items: Runtime[]; card: string | null; recommended: string | null };
 type RuntimeNow = { present: boolean; ours: boolean; id: string | null; elsewhere: boolean };
@@ -183,8 +184,10 @@ function panel(lines: Line[], emptyText = ""): HTMLElement {
   }
   return box;
 }
-/** Group long folders (5 or more files, at least two levels deep) into one expandable line. */
-function groupLines(paths: string[], tag: string, color: string): Line[] {
+/** Group long folders (5 or more files, at least two levels deep) into one expandable line. Paths in `extra` come from
+ * an optional pack and are marked. */
+function groupLines(paths: string[], tag: string, color: string, extra = new Set<string>()): Line[] {
+  const mark = (p: string) => (extra.has(p) ? "   (Extras)" : "");
   const byDir = new Map<string, string[]>();
   for (const p of paths) {
     const i = p.lastIndexOf("/");
@@ -200,9 +203,10 @@ function groupLines(paths: string[], tag: string, color: string): Line[] {
     if (files && files.length >= 5) {
       if (done.has(dir)) continue;
       done.add(dir);
-      out.push({ tag, color, text: `${dir}   ${n(files.length, "file")}`, children: files.map((f) => ({ tag, color, text: f.slice(dir.length) })) });
+      const from = files.some((f) => extra.has(f)) ? "   (with Extras)" : "";
+      out.push({ tag, color, text: `${dir}   ${n(files.length, "file")}${from}`, children: files.map((f) => ({ tag, color, text: f.slice(dir.length) + mark(f) })) });
     } else {
-      out.push({ tag, color, text: p });
+      out.push({ tag, color, text: p + mark(p) });
     }
   }
   return out;
@@ -257,9 +261,10 @@ async function loadPresets(): Promise<Presets> {
 }
 
 /** A labelled tick box. */
-function tick(text: string, checked: boolean, onchange: (on: boolean) => void): HTMLElement {
+function tick(text: string, checked: boolean, onchange: (on: boolean) => void, disabled = false): HTMLElement {
   const c = h("input", { type: "checkbox" }) as HTMLInputElement;
   c.checked = checked;
+  c.disabled = disabled;
   c.onchange = () => onchange(c.checked);
   return h("label", { class: "tick" }, c, h("span", {}, text));
 }
@@ -351,6 +356,51 @@ async function downloadRelease(o: Offer) {
   const error = await downloading(o.name, o.size, async () => { o.file = await invoke<string>("download_release", { channel: o.channel }); }, "setup");
   if (error && error !== "cancelled") { delete offers[o.channel]; source = detected?.kind === "release" ? "folder" : ""; }
   await screenStart(error === "cancelled" ? "" : error);
+}
+
+// ---------- optional packs (Extras) ----------
+const extras = new Set<string>(); // ids of the ticked packs
+
+/** The ticked packs of the release that would be installed. */
+function tickedPacks(): Pack[] {
+  const o = source === "latest" || source === "nightly" ? offers[source] : undefined;
+  return o ? o.packs.filter((p) => extras.has(p.id) && !p.blocked) : [];
+}
+
+function extrasSection(): Node[] {
+  if (source === "folder" || source === "zip") return [readText("Extras (more kernel sets, model weights) are offered with Latest and Nightly.", true)];
+  const offer = source ? offers[source] : undefined;
+  if (!offer?.packs.length) return [];
+  const missing = tickedPacks().filter((p) => !p.downloaded);
+  return [
+    bar("Extras"),
+    ...offer.packs.flatMap((p) => {
+      const box = tick(`${p.name}. ${mb(p.size)} download, ${mb(p.unpacked)} unpacked. ${p.about}`, extras.has(p.id) && !p.blocked, (on) => {
+        if (on) extras.add(p.id);
+        else extras.delete(p.id);
+        const top = view.scrollTop;
+        void screenStart().then(() => { view.scrollTop = top; document.getElementById(`pack-${p.id}`)?.focus({ preventScroll: true }); });
+      }, !!p.blocked);
+      box.querySelector("input")!.id = `pack-${p.id}`;
+      return p.blocked ? [box, readText(p.blocked, true)] : [box];
+    }),
+    ...(missing.length
+      ? [
+          h("div", { class: "row" }, btn(`Download extras (${mb(missing.reduce((a, p) => a + p.size, 0))})`, "primary", () => void downloadExtras(offer, missing))),
+          readText("Download them to go on, or untick them."),
+        ]
+      : tickedPacks().length ? [statusOk("Extras downloaded and checked")] : []),
+  ];
+}
+
+/** One after the other; Cancel or a failure stops at that one. */
+async function downloadExtras(o: Offer, missing: Pack[]) {
+  for (const [i, p] of missing.entries()) {
+    const error = await downloading(`${p.name} (${i + 1} of ${missing.length})`, p.size, () => invoke<void>("download_pack", { channel: o.channel, id: p.id }), "setup");
+    if (error) return screenStart(error === "cancelled" ? "" : error);
+    p.downloaded = true;
+  }
+  await screenStart();
 }
 
 // ---------- the Neural Rendering file (nvngx_dlssnr.dll) ----------
@@ -468,15 +518,23 @@ async function drawStart(error: string) {
     next.disabled = true;
     show([stepStrip(2, 2), bar("Checking"), readText("Opening the release and checking the game folder. This can take a few seconds.")], []);
     try {
-      const plan = await working(() => invoke<Plan>("prepare", { zipPath: releaseZip(), exePath, proxy, preset, addons, runtime: runtimePick || null }));
+      const channel = source === "latest" || source === "nightly" ? source : null;
+      const plan = await working(() => invoke<Plan>("prepare", { zipPath: releaseZip(), exePath, proxy, preset, addons, runtime: runtimePick || null, channel, extras: tickedPacks().map((p) => p.id) }));
       screenPlan(plan);
     } catch (e) {
       const err = asErr(e);
       if (err.code === "already_installed" && err.manifest_path) screenAlreadyInstalled(err.manifest_path);
-      else { runtimes = null; await screenStart(err.message); } // a damaged download is gone from the list
+      else {
+        runtimes = null; // a damaged download is gone from the list
+        if (offer?.packs.length) {
+          const have = await invoke<string[]>("packs_downloaded", { channel: offer.channel }).catch(() => [] as string[]);
+          for (const p of offer.packs) p.downloaded = have.includes(p.id);
+        }
+        await screenStart(err.message);
+      }
     }
   }) as HTMLButtonElement;
-  next.disabled = !exePath || releaseZip() === "" || runtimeMissing();
+  next.disabled = !exePath || releaseZip() === "" || runtimeMissing() || tickedPacks().some((p) => !p.downloaded);
   const sel = h("select", { id: "proxy", "aria-label": "File name in the game folder" }) as HTMLSelectElement;
   for (const p of proxies) {
     const o = h("option", { value: p }, p) as HTMLOptionElement;
@@ -532,6 +590,7 @@ async function drawStart(error: string) {
             bar("Neural Rendering file"),
             ...runtimePicker(rt, runtimePick ?? "", runtimeFound ? KEEP_RUNTIME : "Do not add it", (x) => { runtimePick = x; const top = view.scrollTop; void screenStart().then(() => { view.scrollTop = top; document.getElementById("runtime")?.focus({ preventScroll: true }); }); },
               async (x) => screenStart(await downloadRuntime(x, "setup"))),
+            ...extrasSection(),
           ]
         : []),
     ],
@@ -584,7 +643,7 @@ function screenPlan(plan: Plan) {
   const adds = plan.entries.filter((e) => e.kind === "add") as Extract<Entry, { kind: "add" }>[];
   const backups = plan.entries.filter((e) => e.kind === "backup") as Extract<Entry, { kind: "backup" }>[];
   const inis = plan.entries.filter((e) => e.kind === "ini_set") as Extract<Entry, { kind: "ini_set" }>[];
-  const addLines = groupLines(adds.map((a) => a.path), "ADD", "ok");
+  const addLines = groupLines(adds.map((a) => a.path), "ADD", "ok", new Set(adds.filter((a) => a.source.startsWith("pack:")).map((a) => a.path)));
   // the proxy line says where the program file comes from
   const proxyLine = addLines.find((l) => l.text === plan.proxy_name);
   if (proxyLine) proxyLine.text = `${plan.proxy_name}   (the OptiScaler-F5 program, from OptiScaler.dll)`;
@@ -693,7 +752,7 @@ function screenDone(title: string, lines: Node[], key = "", err = "") {
   show(nodes, [
     btn("Open log", "", () => void invoke("open_log")),
     btn("Installed games", "", () => void screenInstalled()),
-    btn("Set up another game", "primary", () => { exePath = ""; runtimeFor = ""; runtimePick = null; preset = "d3d12"; addons = []; proxy = defaultProxy; proxyPicked = false; void screenStart(); }),
+    btn("Set up another game", "primary", () => { exePath = ""; runtimeFor = ""; runtimePick = null; preset = "d3d12"; addons = []; extras.clear(); proxy = defaultProxy; proxyPicked = false; void screenStart(); }),
   ], "setup");
 }
 
