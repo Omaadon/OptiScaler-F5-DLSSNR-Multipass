@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::hashing::sha256_file;
 use crate::log::{AppDirs, Logger};
 use crate::progress::Progress;
-use crate::manifest::{Entry, Manifest};
+use crate::manifest::{put_back, Entry, Manifest, MANIFEST_NAME};
 use crate::{change, paths, registry};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -253,8 +253,12 @@ pub fn remove_progress(manifest_path: &Path, app: &AppDirs, log: &Logger, decisi
     Ok(rep)
 }
 
-/// Half-written copies of the ini or the record that a crash left behind (see `write_atomic`).
+/// Half-written and set-aside copies of the ini or the record that a crash left behind (see `write_atomic`). A
+/// set-aside copy only goes while the real file is there.
 fn drop_temp_files(game_dir: &Path) {
+    for real in ["OptiScaler.ini", MANIFEST_NAME] {
+        let _ = put_back(&game_dir.join(real)); // drops it if the real file is there, else gives it its name back
+    }
     let Ok(rd) = fs::read_dir(game_dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();

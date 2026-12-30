@@ -159,6 +159,9 @@ impl Manifest {
         if !name_ok {
             return Err(Error::Plan("that is not an OptiScaler-F5 install file".into()));
         }
+        // every command that changes a game starts here, so a save cut off half-way is put right before anything reads
+        put_back(path)?;
+        put_back(&path.with_file_name("OptiScaler.ini"))?;
         let data = std::fs::read(path).map_err(|e| Error::io("read manifest", path, e))?;
         let m: Manifest = serde_json::from_slice(&data)
             .map_err(|e| Error::Data { path: path.display().to_string(), reason: e.to_string() })?;
@@ -170,7 +173,7 @@ impl Manifest {
     }
 
     /// Nothing is trusted on load, and nothing is saved that could not be loaded again.
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         paths::check_file_name(&self.exe)?;
         mapping::check_proxy(&self.proxy_name)?;
         for o in &self.other_proxies {
@@ -214,6 +217,7 @@ impl Manifest {
     /// instance of the app installing into the same folder at the same time).
     pub fn create(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| Error::Apply(e.to_string()))?;
+        put_back(path)?; // a record that only stepped aside still counts as there
         let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -282,14 +286,44 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        let old = path.with_extension(format!("tmp-f5setup-{}-{}-old", std::process::id(), n));
-        paths::retry(|| std::fs::rename(&tmp, path)).or_else(|e| replace_held(&tmp, path, &old, e))
+        paths::retry(|| std::fs::rename(&tmp, path)).or_else(|e| replace_held(&tmp, path, &held_path(path), e))
     })();
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::io("write", path, e));
     }
     Ok(())
+}
+
+/// Where `path` waits while its new version takes its name (`replace_held`): one name per file, so it can be found.
+pub(crate) fn held_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".f5held");
+    path.with_file_name(name)
+}
+
+/// A save that was cut off between moving the old file aside and putting the new one in: the old one gets its name
+/// back. If both are there, the file under its own name wins and the other is left over.
+pub(crate) fn put_back(path: &Path) -> Result<()> {
+    let held = held_path(path);
+    if !std::fs::symlink_metadata(&held).is_ok_and(|m| m.is_file() && !paths::is_reparse(&m)) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&held);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => paths::retry(|| std::fs::rename(&held, path)).map_err(|_| {
+            Error::Plan(format!(
+                "{} is missing: saving it was cut off, and the earlier copy could not be moved back. Close the game, its launcher and any overlay, then rename {} to {}.",
+                path.display(),
+                held.display(),
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Windows can refuse to overwrite a file while something in the system still holds it, for far longer than a retry

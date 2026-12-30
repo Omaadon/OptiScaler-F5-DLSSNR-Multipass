@@ -1,7 +1,7 @@
 //! %LOCALAPPDATA%/OptiScaler-F5/installs.json: one record per game folder we installed into (or started to).
 use crate::error::{Error, Result};
 use crate::log::{now_iso, AppDirs};
-use crate::manifest::write_atomic;
+use crate::manifest::{put_back, write_atomic};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -29,6 +29,7 @@ struct File {
 /// file can never block installing or removing.
 fn load(dirs: &AppDirs) -> Result<File> {
     let p = dirs.installs_json();
+    put_back(&p)?;
     match std::fs::read(&p) {
         Ok(d) => match serde_json::from_slice(&d) {
             Ok(f) => Ok(f),
@@ -73,6 +74,9 @@ pub fn add(dirs: &AppDirs, rec: InstallRecord) -> Result<()> {
 /// What the game folder says now: "complete", "unfinished", "unreadable" (record damaged) or "gone" (no record there).
 pub fn state(r: &InstallRecord) -> &'static str {
     let p = std::path::Path::new(&r.manifest_path);
+    if put_back(p).is_err() {
+        return "unreadable";
+    }
     match std::fs::symlink_metadata(p) {
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => "gone",
         Err(_) => "unreadable",
