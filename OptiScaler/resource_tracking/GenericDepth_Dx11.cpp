@@ -315,10 +315,10 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* This, UINT NumViewp
 
 // Use the original setter so neither observer mistakes our offset for the game's viewport.
 template <typename Draw, typename... Args>
-void Geometry(Draw draw, ID3D11DeviceContext* context, UINT count, UINT instances, Args... args)
+void Geometry(Draw draw, ID3D11DeviceContext* context, SpatialPassDx11::DrawInfo info, Args... args)
 {
     D3D11_VIEWPORT original, moved;
-    const bool jitter = g_spatial && Watched(context) && SpatialPassDx11::Geometry(count, instances, original, moved);
+    const bool jitter = g_spatial && Watched(context) && SpatialPassDx11::Geometry(context, info, original, moved);
     if (jitter)
         o_RSSetViewports(context, 1, &moved);
     draw(context, args...);
@@ -337,7 +337,7 @@ void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* This, UINT VertexCount, UINT 
             return;
     }
 
-    Geometry(o_Draw, This, VertexCount, 1, VertexCount, StartVertexLocation);
+    Geometry(o_Draw, This, { VertexCount, 1, StartVertexLocation }, VertexCount, StartVertexLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* This, UINT IndexCount, UINT StartIndexLocation,
@@ -350,7 +350,8 @@ void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* This, UINT IndexCount,
             native::lowlatency::OnFirstSubmit();
     }
 
-    Geometry(o_DrawIndexed, This, IndexCount, 1, IndexCount, StartIndexLocation, BaseVertexLocation);
+    Geometry(o_DrawIndexed, This, { IndexCount, 1, StartIndexLocation, true }, IndexCount, StartIndexLocation,
+             BaseVertexLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* This, UINT VertexCountPerInstance, UINT InstanceCount,
@@ -363,8 +364,8 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* This, UINT VertexCou
             native::lowlatency::OnFirstSubmit();
     }
 
-    Geometry(o_DrawInstanced, This, VertexCountPerInstance, InstanceCount, VertexCountPerInstance, InstanceCount,
-             StartVertexLocation, StartInstanceLocation);
+    Geometry(o_DrawInstanced, This, { VertexCountPerInstance, InstanceCount, StartVertexLocation },
+             VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* This, UINT IndexCountPerInstance,
@@ -378,8 +379,8 @@ void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* This, UINT In
             native::lowlatency::OnFirstSubmit();
     }
 
-    Geometry(o_DrawIndexedInstanced, This, IndexCountPerInstance, InstanceCount, IndexCountPerInstance, InstanceCount,
-             StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+    Geometry(o_DrawIndexedInstanced, This, { IndexCountPerInstance, InstanceCount, StartIndexLocation, true },
+             IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* This)
@@ -388,7 +389,7 @@ void STDMETHODCALLTYPE hkDrawAuto(ID3D11DeviceContext* This)
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    Geometry(o_DrawAuto, This, 0, 1);
+    Geometry(o_DrawAuto, This, {});
 }
 
 void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* This, ID3D11Buffer* pBufferForArgs,
@@ -397,7 +398,7 @@ void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* This,
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    Geometry(o_DrawIndexedInstancedIndirect, This, 0, 1, pBufferForArgs, AlignedByteOffsetForArgs);
+    Geometry(o_DrawIndexedInstancedIndirect, This, {}, pBufferForArgs, AlignedByteOffsetForArgs);
 }
 
 void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* This, ID3D11Buffer* pBufferForArgs,
@@ -406,7 +407,7 @@ void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* This, ID3D11
     if (Watched(This))
         g_core.OnIndirect((uint64_t) (size_t) This, 1);
 
-    Geometry(o_DrawInstancedIndirect, This, 0, 1, pBufferForArgs, AlignedByteOffsetForArgs);
+    Geometry(o_DrawInstancedIndirect, This, {}, pBufferForArgs, AlignedByteOffsetForArgs);
 }
 
 void STDMETHODCALLTYPE hkDispatch(ID3D11DeviceContext* This, UINT X, UINT Y, UINT Z)

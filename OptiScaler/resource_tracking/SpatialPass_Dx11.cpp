@@ -326,6 +326,92 @@ struct Scene
         return int(buffers.size()) - 1;
     }
 
+    bool SmallSceneDraw(Context* context, const DrawInfo& draw) const
+    {
+        if (draw.instances != 1 || draw.count < 3)
+            return false;
+        D3D11_PRIMITIVE_TOPOLOGY topology {};
+        context->IAGetPrimitiveTopology(&topology);
+        if (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP &&
+            (topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || draw.count % 3))
+            return false;
+
+        ComPtr<ID3D11DepthStencilState> state;
+        context->OMGetDepthStencilState(&state, nullptr);
+        CD3D11_DEPTH_STENCIL_DESC depth(D3D11_DEFAULT); // A null state enables writes with LESS.
+        if (state)
+            state->GetDesc(&depth);
+        if (!depth.DepthEnable || depth.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ALL)
+            return false;
+        const auto test = depth.DepthFunc;
+        if (buffers[bound].reversed ? test != D3D11_COMPARISON_GREATER && test != D3D11_COMPARISON_GREATER_EQUAL
+                                    : test != D3D11_COMPARISON_LESS && test != D3D11_COMPARISON_LESS_EQUAL)
+            return false;
+
+        // The game can rebind the same resource through a read-only view.
+        ComPtr<ID3D11DepthStencilView> dsv;
+        context->OMGetRenderTargets(0, nullptr, &dsv);
+        if (!dsv)
+            return false;
+        D3D11_DEPTH_STENCIL_VIEW_DESC desc {};
+        dsv->GetDesc(&desc);
+        if ((desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) || desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ||
+            desc.Texture2D.MipSlice)
+            return false;
+
+        // A later pass may use this stencil mask with the game's original viewport.
+        if (depth.StencilEnable && depth.StencilWriteMask != 0 && !(desc.Flags & D3D11_DSV_READ_ONLY_STENCIL))
+        {
+            const auto writesStencil = [](const D3D11_DEPTH_STENCILOP_DESC& face)
+            {
+                if (face.StencilFunc != D3D11_COMPARISON_ALWAYS && face.StencilFailOp != D3D11_STENCIL_OP_KEEP)
+                    return true;
+                return face.StencilFunc != D3D11_COMPARISON_NEVER &&
+                       (face.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP ||
+                        face.StencilPassOp != D3D11_STENCIL_OP_KEEP);
+            };
+            if (writesStencil(depth.FrontFace) || writesStencil(depth.BackFace))
+                return false;
+        }
+
+        ComPtr<ID3D11Resource> resource;
+        dsv->GetResource(&resource);
+        if (reinterpret_cast<uint64_t>(resource.Get()) != pick.id)
+            return false;
+
+        D3D11_VIEWPORT views[2];
+        UINT n = UINT(std::size(views));
+        context->RSGetViewports(&n, views);
+        if (n != 1 || views[0] != view)
+            return false;
+
+        ComPtr<ID3D11InputLayout> layout;
+        context->IAGetInputLayout(&layout);
+        if (!layout)
+            return false;
+        ComPtr<ID3D11Buffer> vb;
+        UINT stride = 0, offset = 0;
+        context->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
+        if (!vb || !stride)
+            return false;
+        D3D11_BUFFER_DESC buffer {};
+        vb->GetDesc(&buffer);
+        const UINT64 end = UINT64(draw.first) + draw.count;
+        if (offset >= buffer.ByteWidth || (buffer.ByteWidth - offset) / stride < (draw.indexed ? 1 : end))
+            return false;
+        if (!draw.indexed)
+            return true;
+
+        ComPtr<ID3D11Buffer> ib;
+        DXGI_FORMAT format {};
+        context->IAGetIndexBuffer(&ib, &format, &offset);
+        if (!ib || (format != DXGI_FORMAT_R16_UINT && format != DXGI_FORMAT_R32_UINT))
+            return false;
+        ib->GetDesc(&buffer);
+        const UINT bytes = format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        return offset % bytes == 0 && UINT64(offset) + end * bytes <= buffer.ByteWidth;
+    }
+
     void Snapshot(Context* context)
     {
         const auto score = std::exchange(stretch, 0);
@@ -1130,20 +1216,27 @@ void Viewport(UINT count, const D3D11_VIEWPORT* views)
         session->scene.view = count == 1 && views ? views[0] : D3D11_VIEWPORT {};
 }
 
-bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIEWPORT& moved)
+bool Geometry(Context* context, const DrawInfo& draw, D3D11_VIEWPORT& original, D3D11_VIEWPORT& moved)
 {
-    if (!OwnsContext() || session->seen || (vertices && vertices <= 6 && instances <= 1))
+    if (!OwnsContext() || session->seen)
         return false;
     auto& scene = session->scene;
     if (scene.bound < 0 || scene.view.TopLeftX || scene.view.TopLeftY ||
         std::abs(scene.view.Width - scene.input.w) > 1 || std::abs(scene.view.Height - scene.input.h) > 1)
         return false;
     auto& buffer = scene.buffers[scene.bound];
-    ++buffer.drawcalls;
-    buffer.drawcallsIndirect += vertices == 0;
-    buffer.vertices += UINT64(vertices) * instances;
-    scene.stretch += vertices ? UINT64(vertices) * instances : 1;
+    // Small draws can follow the scene's jitter without voting for its depth buffer.
+    const bool smallDraw = draw.count && draw.count <= 6 && draw.instances <= 1;
+    if (!smallDraw)
+    {
+        ++buffer.drawcalls;
+        buffer.drawcallsIndirect += draw.count == 0;
+        buffer.vertices += UINT64(draw.count) * draw.instances;
+        scene.stretch += draw.count ? UINT64(draw.count) * draw.instances : 1;
+    }
     if (scene.pick.id != buffer.id || !buffer.clears || (!scene.x && !scene.y))
+        return false;
+    if (smallDraw && !scene.SmallSceneDraw(context, draw))
         return false;
     moved = original = scene.view;
     moved.TopLeftX += scene.x;

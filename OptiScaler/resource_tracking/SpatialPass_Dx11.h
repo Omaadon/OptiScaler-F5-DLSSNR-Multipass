@@ -22,5 +22,10 @@ void Clear(ID3D11DeviceContext* context, ID3D11DepthStencilView* depth, float va
 void Viewport(UINT count, const D3D11_VIEWPORT* views);
 using DrawTriangle = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
 bool Replace(ID3D11DeviceContext* context, DrawTriangle draw);
-bool Geometry(UINT vertices, UINT instances, D3D11_VIEWPORT& original, D3D11_VIEWPORT& moved);
+struct DrawInfo
+{
+    UINT count = 0, instances = 1, first = 0;
+    bool indexed = false;
+};
+bool Geometry(ID3D11DeviceContext* context, const DrawInfo& draw, D3D11_VIEWPORT& original, D3D11_VIEWPORT& moved);
 } // namespace SpatialPassDx11
