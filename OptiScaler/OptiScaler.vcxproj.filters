@@ -683,6 +683,9 @@
     <ClInclude Include="native\SpatialPipeline.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="native\SpatialRoute.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="native\SpatialSession.h">
       <Filter>Header Files</Filter>
     </ClInclude>

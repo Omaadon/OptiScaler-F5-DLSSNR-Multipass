@@ -89,6 +89,8 @@ bool Config::Reload(std::filesystem::path iniPath)
 
             readUpscaler("Dx11Upscaler", CodeToUpscaler, Dx11Upscaler, CustomUpscalerDx11);
             ReplaceGameFsr1.set_from_config(readBool("Upscalers", "ReplaceGameFsr1"));
+            ReplaceGameFsr1KeepF5Low.set_from_config(readBool("Upscalers", "ReplaceGameFsr1KeepF5Low"));
+            ReplaceGameFsr1Hdr.set_from_config(readInt("Upscalers", "ReplaceGameFsr1Hdr"));
             readUpscaler("Dx12Upscaler", CodeToUpscalerFfx, Dx12Upscaler, CustomUpscaler);
             readUpscaler("VulkanUpscaler", CodeToUpscalerFfx, VulkanUpscaler, CustomUpscalerVk);
 
@@ -2460,6 +2462,10 @@ bool Config::SaveIni()
         SaveUpscaler("VulkanUpscaler", Instance()->VulkanUpscaler, Instance()->CustomUpscalerVk);
         ini.SetValue("Upscalers", "ReplaceGameFsr1",
                      GetBoolValue(Instance()->ReplaceGameFsr1.value_for_config()).c_str());
+        ini.SetValue("Upscalers", "ReplaceGameFsr1KeepF5Low",
+                     GetBoolValue(Instance()->ReplaceGameFsr1KeepF5Low.value_for_config()).c_str());
+        ini.SetValue("Upscalers", "ReplaceGameFsr1Hdr",
+                     GetIntValue(Instance()->ReplaceGameFsr1Hdr.value_for_config()).c_str());
 
         if (auto regular = Instance()->RRRegularUpscaler.value_for_config(); regular.has_value())
             ini.SetValue("Upscalers", "RRUpscaler", UpscalerToCode(regular.value()).c_str());

@@ -33,6 +33,7 @@ fg_follow_game_smoke
 fg_status_rule_smoke
 fg_queue_reuse_rule_smoke
 fg_window_rule_smoke
+fsr1_route_smoke
 fsr4_asic_rule_smoke
 game_fsrfg_rule_smoke
 gpu_mem_tally_smoke

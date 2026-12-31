@@ -720,6 +720,7 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
     <ClInclude Include="native\ScaledCreation.h" />
     <ClInclude Include="native\ScaledUpscaler.h" />
     <ClInclude Include="native\SpatialPipeline.h" />
+    <ClInclude Include="native\SpatialRoute.h" />
     <ClInclude Include="native\SpatialSession.h" />
     <ClInclude Include="resource_tracking\SpatialPass_Dx11.h" />
     <ClInclude Include="resource_tracking\SpatialPass_Dx12.h" />

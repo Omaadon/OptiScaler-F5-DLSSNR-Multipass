@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "SpatialSession.h"
 #include "ScaledUpscaler.h"
+#include "SpatialRoute.h"
 #include <Config.h>
 #include <State.h>
 #include <d3dx/d3dx12.h>
@@ -386,6 +387,8 @@ static constinit std::atomic<UINT64> hudless {}, feeds {}, missingHud {}, delive
 static constinit std::atomic<const char*> snapshot { "waiting for EASU" };
 static constinit std::atomic<bool> jitter {};
 static constinit std::atomic<const void*> currentInput {};
+// Set at each present for the frames recorded after it: Optical F5Low finishes the frame, and how HDR is read.
+static constinit std::atomic<bool> f5lowFinishes {}, linearPicture {}, pqPicture {};
 bool Owns(const void* feature) { return feature && feature == currentInput.load(); }
 static void Drop(Work* w)
 {
@@ -490,6 +493,8 @@ static void Stop(const char* reason)
 
 static void Feed(List* list, Generation& g, Work& w)
 {
+    if (f5lowFinishes.load())
+        return; // The present step feeds frame generation, from the picture with NR on it.
     auto& state = State::Instance();
     currentInput = static_cast<IFeature*>(g.scaler.Feature());
     state.currentFeature = g.scaler.Feature();
@@ -566,9 +571,9 @@ void Replace(List* list, ListState& s, const Plan& p)
     auto backend = Config::Instance()->Dx12Upscaler.value_or_default();
     if (backend == Upscaler::DLSSD)
         backend = Upscaler::DLSS;
-    const Key key {
-        s.device, backend, width, height, p.box.right, p.box.bottom, p.input.format, p.outputFormat, false
-    };
+    const Key key { s.device,       backend,        width,
+                    height,         p.box.right,    p.box.bottom,
+                    p.input.format, p.outputFormat, linearPicture.load() };
     Generation* g;
     {
         std::lock_guard lock(publication);
@@ -609,6 +614,7 @@ void Replace(List* list, ListState& s, const Plan& p)
     in.pictureFormat = p.input.format;
     in.width = width;
     in.height = height;
+    in.colorSpace = linearPicture.load() ? ColorSpace::ScRgb : pqPicture.load() ? ColorSpace::Pq : ColorSpace::Srgb;
     in.cutHint = g->reset.exchange(false);
     const OpticalFlowDx12::Region region {
         UINT(p.inputRect.left), UINT(p.inputRect.top), width, height, slot, p.jitterX, p.jitterY
@@ -687,6 +693,7 @@ static UINT64 Options()
     add(c.OverlayMenu.value_or_default());
     add(c.OutputScalingEnabled.value_or_default());
     add(c.MagnifierEnabled.value_or_default());
+    add(c.ReplaceGameFsr1Hdr.value_or_default());
     return v;
 }
 
@@ -756,6 +763,11 @@ struct Session
         other->bytes = after.CurrentUsage - std::min(before.CurrentUsage, after.CurrentUsage);
         LOG_INFO("FSR1: rehearsed {}x{} to {}x{}, {} states, local usage delta {} MiB", key.width, key.height,
                  key.outputWidth, key.outputHeight, other->ledger.size, other->bytes >> 20);
+        LOG_INFO("FSR1: picture format {} to {}, HDR screen {}, read as {}", int(key.inputFormat),
+                 int(key.outputFormat), hdr,
+                 key.hdr            ? "linear"
+                 : pqPicture.load() ? "PQ"
+                                    : "SDR");
         return true;
     }
     catch (const std::bad_alloc&)
@@ -807,7 +819,7 @@ struct Session
         // A submitted expired draw might be visible; only a game capture can establish that it was presented.
         Defect(frame, stale.exchange(0), "late submission");
     }
-    bool Advance(Queue* queue, UINT64 frame, UINT64 passes, bool enable, bool highRange)
+    bool Advance(Queue* queue, UINT64 frame, UINT64 passes, bool enable, bool highRange, bool readable)
     {
         Key key;
         UINT count;
@@ -853,7 +865,7 @@ struct Session
             ++frames;
         }
         Rejections(frame);
-        if (enabled && hdr)
+        if (enabled && !readable)
             Stop("hdr-unknown");
         if (!running)
         {
@@ -946,7 +958,27 @@ bool Present(Queue* queue, UINT64 frame, UINT64 passes, bool enabled, bool hdr)
         ++missingHud;
         Drop(missed);
     }
-    const bool own = session->Advance(queue, frame, passes, enabled, hdr);
+    auto& config = *Config::Instance();
+    const auto picture = RoutePicture(hdr, HdrInputFromIni(config.ReplaceGameFsr1Hdr.value_or_default()));
+    linearPicture = picture.linear;
+    pqPicture = picture.pq;
+    const bool finishes = F5LowFinishesFrame({ config.ReplaceGameFsr1KeepF5Low.value_or_default(),
+                                               config.DlssNrNativeMotion.value_or_default(),
+                                               config.DlssNrNativeUpscaler.value_or_default() });
+    if (finishes != f5lowFinishes.exchange(finishes))
+    {
+        LOG_INFO("FSR1: {}", finishes ? "upscale only, Optical F5Low finishes the frame at the present"
+                                      : "the replaced pass feeds frame generation");
+        // The present step names its own feature. Do not keep a generation alive through the one named here.
+        if (finishes)
+        {
+            auto& current = State::Instance().currentFeature;
+            if (Owns(current))
+                current = nullptr;
+            currentInput = nullptr;
+        }
+    }
+    const bool own = session->Advance(queue, frame, passes, enabled, hdr, picture.replace);
     const bool transition = !own || session->switching;
     jitter = own && session->running && passes && session->active && !session->active->unsafe;
     snapshot = off.load() ? off.load() : !enabled ? "off" : transition ? "transition" : "active";
@@ -989,7 +1021,7 @@ bool Present(Queue* queue, UINT64 frame, UINT64 passes, bool enabled, bool hdr)
             beforeFirst.exchange(0), int(a != nullptr) + int(b != nullptr), b && !b->prepared,
             (a ? a->open.load() : 0) + (b ? b->open.load() : 0), ((a ? a->bytes : 0) + (b ? b->bytes : 0)) >> 20);
     }
-    return own;
+    return own && !finishes;
 }
 void ReusedRect() { ++reused; }
 } // namespace native::fsr1

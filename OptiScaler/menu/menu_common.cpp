@@ -3569,11 +3569,28 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
         bool replace = config->ReplaceGameFsr1.value_or_default();
         if (Ui::Checkbox("Replace Game's FSR1", &replace))
             config->ReplaceGameFsr1 = replace;
-        ShowHelpMarker("Use the game's FSR1 at a render scale below 100%. Requires SDR and Output Scaling off. "
+        ShowHelpMarker("Use the game's FSR1 at a render scale below 100%. Requires Output Scaling off, and SDR "
+                       "unless the HDR input below is set. "
                        "Restart the game after enabling to install the D3D12 hooks.");
         if (replace)
         {
             ImGui::TextDisabled("FSR1: %s", SpatialPassDx12::Status());
+            bool keep = config->ReplaceGameFsr1KeepF5Low.value_or_default();
+            if (Ui::Checkbox("Keep Optical F5Low's NR + frame generation", &keep))
+                config->ReplaceGameFsr1KeepF5Low = keep;
+            ShowHelpMarker(
+                "The replacement only upscales. Neural Rendering and frame generation go on at the present, as "
+                "without it. Needs Optical F5Low's \"NR + frame generation\" mode. Costs a second optical "
+                "flow.");
+            const char* inputs[] = { "Off (SDR only)", "Encoded (PQ)", "Linear" };
+            int input = std::clamp(config->ReplaceGameFsr1Hdr.value_or_default(), 0, 2);
+            ImGui::PushItemWidth(180.f * menuResScale);
+            if (Ui::Combo("HDR input##fsr1", &input, inputs, IM_ARRAYSIZE(inputs)))
+                config->ReplaceGameFsr1Hdr = input;
+            ImGui::PopItemWidth();
+            ShowHelpMarker(
+                "With HDR on: what the picture going into the game's FSR1 holds. The game does not say. Wrong "
+                "colours, banding or heavy shimmer mean the other one is right.");
             if (!currentFeature)
             {
                 const auto selected = config->Dx12Upscaler.value_or_default();

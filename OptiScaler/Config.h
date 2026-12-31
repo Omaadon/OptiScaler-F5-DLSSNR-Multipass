@@ -1323,6 +1323,8 @@ class Config
     CustomOptional<Upscaler, SoftDefault> Dx12Upscaler { Upscaler::XeSS };
     CustomOptional<Upscaler, SoftDefault> VulkanUpscaler { Upscaler::FSR22 };
     CustomOptional<bool> ReplaceGameFsr1 { false };
+    CustomOptional<bool> ReplaceGameFsr1KeepF5Low { false }; // D3D12 (native/SpatialRoute.h)
+    CustomOptional<int> ReplaceGameFsr1Hdr { 0 };            // D3D12: 0 off, 1 encoded, 2 linear
 
     // Output Scaling
     CustomOptional<bool> OutputScalingEnabled { false };

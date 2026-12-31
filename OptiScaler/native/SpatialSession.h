@@ -16,6 +16,7 @@ void Refused(Refusal reason);
 void ReusedRect();
 void Replace(ID3D12GraphicsCommandList* list, ListState& state, const Plan& plan);
 void HandHudless(ID3D12GraphicsCommandList* list, ListState& s);
+// True when the replaced pass also finished the frame, so the caller's present step stands aside (SpatialRoute.h).
 bool Present(ID3D12CommandQueue* queue, UINT64 frame, UINT64 passes, bool enabled, bool hdr);
 const char* Snapshot();
 bool SessionActive();
