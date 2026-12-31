@@ -1,3 +1,5 @@
+> **WoW Forever test branch:** Neural Rendering, a DLSS pass and 3x frame generation in HDR10. See [what it adds and how to use it](docs/wow-forever/README.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/readme/banner-dark.png">
