@@ -830,13 +830,17 @@ struct Session
             count = std::exchange(matches, 0);
             served = std::exchange(fits, false);
         }
+        // Recorded before the HDR input changed: wait for the next frame's pass instead of building for the old one.
+        const bool outdated = count && key.hdr != linearPicture.load();
         if (lost)
         {
             Stop("device removed or Signal failed; retaining all resources");
             Publish(nullptr);
             return false;
         }
-        switching = !running || !passes || (count && !served);
+        switching = !running || !passes || (count && !served) || outdated;
+        if (outdated)
+            count = 0;
         const auto settings = Options();
         if (other && other->Ready() && other->Done() &&
             (other->unsafe || !enable || !other->Fits(key) || other->options != settings ||
