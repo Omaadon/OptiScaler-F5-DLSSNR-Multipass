@@ -15,8 +15,10 @@ This branch is [PR #515](https://github.com/janblade/OptiScaler-F5-DLSSNR-Multip
 
 Two Neural Rendering profiles are in this folder:
 
-- [WoW-Cinematic.ini](WoW-Cinematic.ini): deep shadows, detail and calmer highlights.
+- [WoW-Cinematic.ini](WoW-Cinematic.ini): dark shine, with deep shadows, bright highlights and clean text.
 - [WoW-Glossy.ini](WoW-Glossy.ini): a little brighter and shinier.
+
+**Updated 2026-12-31 (evening):** the first version used Detail 1.5, which broke up small interface text, because Neural Rendering runs on the finished picture, text included. Detail is now 1.0 with lighter sharpening and structure, and the contrast does more of the work. WoW-Glossy got the same change but has not been checked in game yet.
 
 To use one:
 
@@ -34,7 +36,7 @@ RTX 5080, 5120x2160, HDR10, D3D12, DLSS-G 3x.
 
 | Setup | Real / shown fps |
 |---|---|
-| Cinematic look, Orgrimmar gate, daylight | about 36 / 108 |
+| First Cinematic look, Orgrimmar gate, daylight | about 36 / 108 |
 | *Below: older look, another spot, camera still* | |
 | 100% render scale, no replacement | 35.7 / 107 |
 | 67%, FSR1 replacement on | about 36 / 108 |
